@@ -1,0 +1,5618 @@
+import dotenv from 'dotenv';
+import { spawn } from 'child_process';
+import express from 'express';
+import fs from 'fs';
+import net from 'net';
+import os from 'os';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { ProxyAgent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load external .env (next to the portable .exe) before falling back to local .env
+const externalEnvPath = process.env.CRODS_ENV_FILE
+  ? path.resolve(process.env.CRODS_ENV_FILE)
+  : process.env.CRODS_APP_DIR
+    ? path.join(path.resolve(process.env.CRODS_APP_DIR), '.env')
+    : '';
+if (externalEnvPath && fs.existsSync(externalEnvPath)) {
+  dotenv.config({ path: externalEnvPath, override: false });
+}
+dotenv.config({ override: false });
+
+const DATA_DIR = process.env.CRODS_DATA_DIR
+  ? path.resolve(process.env.CRODS_DATA_DIR)
+  : path.resolve(__dirname, 'data');
+const RENDERS_DIR = path.join(DATA_DIR, 'renders');
+const AUDIO_DIR = path.join(DATA_DIR, 'audio');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const STATE_FILE = path.join(DATA_DIR, 'studio_state.json');
+const LEGACY_PROJECT_FILE = path.join(DATA_DIR, 'studio-project.json');
+
+let activeListenPort = Number(process.env.PORT) || 3000;
+const registeredMediaPaths = new Set<string>();
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h === 'localhost' ||
+    h === '127.0.0.1' ||
+    h === '::1' ||
+    h === '[::1]' ||
+    h.endsWith('.local')
+  );
+}
+
+let cachedProxyUrl = '';
+let cachedProxyAgent: ProxyAgent | null = null;
+let proxyInvalidWarned = false;
+
+function resolveProxyUrl(): string | null {
+  const raw = (
+    process.env.HTTPS_PROXY ||
+    process.env.https_proxy ||
+    process.env.HTTP_PROXY ||
+    process.env.http_proxy ||
+    process.env.ALL_PROXY ||
+    process.env.all_proxy ||
+    ''
+  ).trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      if (!proxyInvalidWarned) {
+        proxyInvalidWarned = true;
+        console.warn('[proxy] Игнорируется прокси с неподдерживаемым протоколом:', parsed.protocol);
+      }
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    if (!proxyInvalidWarned) {
+      proxyInvalidWarned = true;
+      console.warn('[proxy] Некорректный формат HTTPS_PROXY / HTTP_PROXY — прокси отключён.');
+    }
+    return null;
+  }
+}
+
+function shouldBypassProxy(hostname: string): boolean {
+  if (isLoopbackHost(hostname)) return true;
+  const noProxy = (process.env.NO_PROXY || process.env.no_proxy || '').trim();
+  if (!noProxy) return false;
+  const host = hostname.toLowerCase();
+  return noProxy
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .some((entry) => entry === '*' || host === entry || (entry.startsWith('.') && host.endsWith(entry)) || host.endsWith(`.${entry}`));
+}
+
+function getProxyAgent(targetUrl: string): ProxyAgent | undefined {
+  const proxyUrl = resolveProxyUrl();
+  if (!proxyUrl) return undefined;
+  try {
+    const target = new URL(targetUrl);
+    if (shouldBypassProxy(target.hostname)) return undefined;
+  } catch {
+    return undefined;
+  }
+  if (cachedProxyUrl !== proxyUrl || !cachedProxyAgent) {
+    cachedProxyUrl = proxyUrl;
+    cachedProxyAgent = new ProxyAgent(proxyUrl);
+  }
+  return cachedProxyAgent;
+}
+
+/**
+ * Outgoing fetch for external API providers that honours HTTPS_PROXY / HTTP_PROXY
+ * while keeping loopback endpoints (Chrome CDP, Ollama, LM Studio) strictly direct.
+ */
+async function providerFetch(url: string, init?: RequestInit): Promise<Response> {
+  const dispatcher = getProxyAgent(url);
+  if (dispatcher) {
+    return (await undiciFetch(url, {
+      ...(init as UndiciRequestInit | undefined),
+      dispatcher,
+    })) as unknown as Response;
+  }
+  return fetch(url, init);
+}
+
+interface AttachmentInput {
+  name: string;
+  type: 'image' | 'video' | 'markdown';
+  mimeType: string;
+  content: string;
+  /**
+   * Local path (relative to the chosen workspace folder) for reference files
+   * that live on disk. Videos are never sent as base64; the model receives the
+   * path so it can reference the file from generated Remotion/ffmpeg code.
+   */
+  workspaceRelPath?: string;
+  /** Duration of a video/audio reference in seconds, when known. */
+  durationSec?: number;
+  /** Size on disk in bytes, when known. */
+  sizeBytes?: number;
+}
+
+interface HistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+type SceneFormat = '9:16' | '16:9' | '1:1';
+type ModelKind = 'text' | 'image' | 'video';
+
+interface LinkedAudioInput {
+  id?: string;
+  label?: string; // "Аудио #1", "Аудио #2"...
+  customName?: string; // User-defined label such as "Приветствие в начале"
+  title: string;
+  fileName?: string;
+  modelId?: string;
+  audioUrl?: string;
+  workspaceRelPath?: string;
+  durationSec?: number;
+  voiceLabel?: string;
+  audioText?: string;
+}
+
+interface LinkedImageInput {
+  id?: string;
+  title: string;
+  fileName?: string;
+  workspaceRelPath?: string;
+  diskPath?: string;
+  previewImageUrl?: string;
+  mediaUrl?: string;
+}
+
+interface LinkedFileInput {
+  id?: string;
+  title: string;
+  fileName?: string;
+  fileExt?: string;
+  workspaceRelPath?: string;
+  fileContent?: string;
+}
+
+interface LinkedVideoRefInput {
+  id?: string;
+  title: string;
+  version?: number;
+  format?: SceneFormat;
+  workspaceRelPath?: string;
+}
+
+interface SceneAudioTrackPlacement {
+  id: string;
+  startSec: number;
+  volume?: number;
+}
+
+interface GenerateRequestBody {
+  prompt: string;
+  modelId: string;
+  modelKind?: ModelKind;
+  format: SceneFormat;
+  currentCode?: string;
+  currentFileContent?: string;
+  runtimeError?: string;
+  attachments?: AttachmentInput[];
+  linkedAudio?: LinkedAudioInput[];
+  linkedImages?: LinkedImageInput[];
+  linkedFiles?: LinkedFileInput[];
+  linkedVideoRefs?: LinkedVideoRefInput[];
+  workspaceFolderPath?: string;
+  workspaceRules?: Array<{ name: string; content: string }>;
+  history?: HistoryTurn[];
+  apiKey?: string;
+  apiBaseUrl?: string;
+  // Legacy field names accepted seamlessly
+  routerAiKey?: string;
+  routerAiEndpoint?: string;
+}
+
+interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+}
+
+interface GenerationTelemetry {
+  promptTokens: number;
+  completionTokens: number;
+  tokensPerSec: number;
+  elapsedSec: number;
+  stage?: string;
+  progressPercent?: number;
+}
+
+type GeneratedResult =
+  | {
+      cardType: 'video';
+      videoSourceType: 'scene';
+      title: string;
+      summary: string;
+      runtime: 'html-gsap' | 'react-motion';
+      code: string;
+      durationSec?: number;
+      audioTracks?: SceneAudioTrackPlacement[];
+    }
+  | {
+      cardType: 'video';
+      videoSourceType: 'media-video';
+      title: string;
+      summary: string;
+      mediaUrl: string;
+    }
+  | {
+      cardType: 'file';
+      title: string;
+      summary: string;
+      fileName: string;
+      fileExt: string;
+      fileContent?: string;
+      previewImageUrl?: string;
+      durationLabel?: string;
+      cutsCount?: number;
+    };
+
+function resolveOpenAiBase(rawInput?: string): string {
+  let raw = (rawInput || 'https://routerai.ru/api/v1').trim().replace(/\/+$/, '');
+  if (!raw) raw = 'https://routerai.ru/api/v1';
+
+  if (raw.endsWith('/chat/completions')) {
+    raw = raw.slice(0, -'/chat/completions'.length);
+  } else if (raw.endsWith('/responses')) {
+    raw = raw.slice(0, -'/responses'.length);
+  } else if (raw.endsWith('/models')) {
+    raw = raw.slice(0, -'/models'.length);
+  } else if (raw.endsWith('/images/generations')) {
+    raw = raw.slice(0, -'/images/generations'.length);
+  } else if (raw.endsWith('/audio/speech')) {
+    raw = raw.slice(0, -'/audio/speech'.length);
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.pathname === '' || parsed.pathname === '/') {
+      raw = `${raw}/v1`;
+    }
+  } catch {
+    // Keep as-is if partial/custom URL
+  }
+
+  return raw;
+}
+
+/**
+ * Validates an OpenAI-compatible LLM provider URL (RouterAI, Google Gemini,
+ * Groq, OpenRouter, OpenAI, and local Ollama / LM Studio on loopback).
+ * Always blocks non-HTTP schemes and cloud metadata hosts.
+ */
+function validateProviderHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Некорректный URL эндпоинта провайдера.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Эндпоинт должен использовать http:// или https://.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)
+  ) {
+    throw new Error('Указанный служебный адрес эндпоинта не разрешён.');
+  }
+  return parsed;
+}
+
+function validateExternalHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Некорректный URL эндпоинта.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Эндпоинт должен использовать http:// или https://.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host.endsWith('.local') ||
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)
+  ) {
+    throw new Error('Указанный внутренний адрес эндпоинта не разрешён.');
+  }
+  return parsed;
+}
+
+/**
+ * Maps native ElevenLabs voice UUIDs onto OpenAI-compatible voice names.
+ * Any other value (RouterAI / OpenAI-compatible voice ids such as "eve",
+ * "Kore", "george") is passed through untouched so the provider can validate it.
+ * Defaulting unknown ids to "onyx" would silently break non-OpenAI providers.
+ */
+/**
+ * Picks a response format the target model actually supports.
+ * RouterAI's Gemini TTS models reject `mp3` (they emit raw PCM, optionally
+ * wrapped as WAV), and HeyGen voices answer in PCM only — asking for mp3 would
+ * fail with a 400 before any audio is produced.
+ */
+function resolveTtsResponseFormat(modelId: string): 'mp3' | 'wav' | 'pcm' {
+  const id = modelId.toLowerCase();
+  if (/google\/.*tts/.test(id)) return 'wav';
+  if (/heygen\//.test(id)) return 'pcm';
+  return 'mp3';
+}
+
+/**
+ * Maps the legacy ElevenLabs voice UUIDs that older builds of the studio
+ * stored onto the voice names RouterAI's elevenlabs/* models actually accept.
+ * Voices that are already valid names (RouterAI's eve/Kore/george/…, OpenAI's
+ * alloy/nova/…) pass through untouched so the provider can validate them.
+ * Defaulting unknown ids to a fixed OpenAI voice would silently break them.
+ */
+function resolveTtsOpenAiVoice(voiceId: string): string {
+  const map: Record<string, string> = {
+    JBFqnCBsd6RMkjVDRZzb: 'george',
+    '21m00Tcm4TlvDq8ikWAM': 'sarah',
+    pNInz6obpgDQGcFmaJgB: 'adam',
+    EXAVITQu4vr4xnSDxMaL: 'bella',
+    ErXwobaYiN019PkySvjV: 'brian',
+    MF3mGyEYCl7XYWbV9V6O: 'jessica',
+    N2lVS1w4EtoT3dr4eOWO: 'callum',
+    XB0fDUnXU5powFXDhCwa: 'lily',
+  };
+  const trimmed = voiceId.trim();
+  return map[trimmed] || trimmed;
+}
+
+function resolveServerTtsKey(): string {
+  return (
+    process.env.TTS_API_KEY ||
+    process.env.PROXYAPI_KEY ||
+    process.env.ROUTERAI_API_KEY ||
+    process.env.ELEVENLABS_API_KEY ||
+    ''
+  ).trim();
+}
+
+/**
+ * Server-side API key for chat / model listing.
+ * Prefers the dedicated OpenAI-compatible key, then RouterAI, then Gemini.
+ * This is what lets the studio work without typing a key in the browser.
+ */
+function resolveServerApiKey(): string {
+  return (
+    process.env.ROUTERAI_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    process.env.PROXYAPI_KEY ||
+    process.env.GEMINI_API_KEY ||
+    ''
+  ).trim();
+}
+
+/** Server-side OpenAI-compatible base URL for chat / model listing. */
+function resolveServerApiBaseUrl(): string {
+  return (process.env.OPENAI_BASE_URL || process.env.ROUTERAI_BASE_URL || 'https://routerai.ru/api/v1')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+/**
+ * Converts a provider price into "per 1M units" (rubles).
+ *
+ * RouterAI reports every per-token price as a fraction of a whole ruble for a
+ * SINGLE token (e.g. 0.00021695908 → 216.96 ₽ per 1M), so multiplying by 1e6 is
+ * always correct for token-billed models.
+ *
+ * Do NOT fall back to a magnitude heuristic such as "scale only when the value
+ * is below 0.01": several real models exceed that threshold per token
+ * (gpt-5.4-pro completion is 0.0234 ₽/token), and guessing would under-report
+ * them by more than a million times. `unit` comes from the provider's
+ * `pricing_units` field and decides the scaling unambiguously.
+ */
+function parseApiPrice(
+  val?: string | number | null,
+  unit?: string | null
+): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+
+  // Non-token units (per image, per 3D model, per second, per request) are
+  // whole-currency amounts and must not be scaled by 1e6.
+  if (unit && unit !== 'token') {
+    return Math.round(n * 100) / 100;
+  }
+
+  // Token-billed: the provider quotes a single token → scale to 1M tokens.
+  return Math.round(n * 1_000_000 * 100) / 100;
+}
+
+/** Currency label for the provider, used by the tariffs table. */
+function resolveProviderCurrency(baseUrl: string): { code: string; label: string } {
+  if (/routerai\.ru|proxyapi\.ru|\.ru(\/|$)/i.test(baseUrl)) {
+    return { code: 'RUB', label: '₽' };
+  }
+  return { code: 'USD', label: '$' };
+}
+
+interface NormalizedModel {
+  id: string;
+  label: string;
+  kind: ModelKind;
+  pricing: {
+    inputPer1M: number | null;
+    cachedPer1M: number | null;
+    outputPer1M: number | null;
+    /** Rubles per produced item (image / 3D model), when billed per unit. */
+    perUnit: number | null;
+    /** Human label for the perUnit price ("изобр." / "3D"). */
+    unitLabel: string | null;
+  };
+  /** Rubles per 1000 characters for speech models (null for chat models). */
+  ttsRatePer1kChars: number | null;
+}
+
+/**
+ * Classifies a model by what it *produces*, never by what it accepts.
+ * RouterAI reports `architecture.modality` as "text+image+video->text", so a
+ * naive substring test on "video" would label every video-*understanding*
+ * chat model as a video generator. Only output modalities may decide.
+ */
+function classifyModelKind(m: {
+  id: string;
+  architecture?: { modality?: string; output_modalities?: string[] };
+}): ModelKind {
+  const outputs = (m.architecture?.output_modalities ?? []).map((s) => s.toLowerCase());
+  const lowerId = m.id.toLowerCase();
+
+  // Output modality is authoritative whenever the provider states it.
+  if (outputs.length > 0) {
+    if (outputs.includes('video')) return 'video';
+    if (outputs.includes('image')) return 'image';
+    // "speech"/"audio" are handled by the TTS path, not as media generators.
+    return 'text';
+  }
+
+  // Fallback for providers that omit architecture entirely.
+  const modality = (m.architecture?.modality ?? '').toLowerCase();
+  const outputsPart = modality.includes('->') ? modality.split('->').pop() ?? '' : '';
+  if (outputsPart.includes('video')) return 'video';
+  if (outputsPart.includes('image')) return 'image';
+  if (/veo|sora|kling|runway|luma/.test(lowerId)) return 'video';
+  if (/flux|nano-banana|dall-e|imagen|midjourney|stable-diffusion/.test(lowerId)) return 'image';
+  return 'text';
+}
+
+type ProviderModelEntry = {
+  id: string;
+  name?: string;
+  architecture?: { modality?: string; output_modalities?: string[] };
+  pricing?: {
+    prompt?: string | number | null;
+    completion?: string | number | null;
+    input_cache_read?: string | number | null;
+    image_output?: string | number | null;
+    model_3d?: string | number | null;
+    request?: string | number | null;
+  };
+  pricing_units?: Record<string, string> | null;
+  price?: { prompt?: string | number | null; completion?: string | number | null };
+};
+
+function normalizeProviderModels(payload: {
+  data?: ProviderModelEntry[];
+  models?: Array<{
+    name?: string;
+    id?: string;
+    displayName?: string;
+  }>;
+}): NormalizedModel[] {
+  const rawList: ProviderModelEntry[] = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.models)
+      ? payload.models.map((gm) => ({
+          id: String(gm?.id || gm?.name || '').replace(/^models\//, ''),
+          name: gm?.displayName || gm?.id || gm?.name,
+        }))
+      : [];
+
+  return rawList
+    .filter((m) => Boolean(m?.id))
+    .map((m) => {
+      const price = m.pricing ?? m.price;
+      const kind = classifyModelKind(m);
+      const units = m.pricing_units ?? {};
+
+      // Image/3D models are billed per produced item, not per token. Their
+      // `image_output` / `model_3d` value is already a whole-currency amount
+      // (e.g. 4.34 rubles per image), so it must not be scaled by 1e6.
+      const perUnitRaw = m.pricing?.image_output ?? m.pricing?.model_3d;
+      let perUnit: number | null = null;
+      let unitLabel: string | null = null;
+      if (perUnitRaw !== undefined && perUnitRaw !== null && perUnitRaw !== '') {
+        const n = Number(perUnitRaw);
+        if (Number.isFinite(n) && n >= 0) {
+          perUnit = Math.round(n * 100) / 100;
+          unitLabel =
+            m.pricing?.model_3d !== undefined && m.pricing?.model_3d !== null ? '3D' : 'изобр.';
+        }
+      }
+
+      return {
+        id: m.id,
+        label: m.name || m.id,
+        kind,
+        pricing: {
+          inputPer1M: parseApiPrice(price?.prompt, units.prompt),
+          cachedPer1M: parseApiPrice(
+            (m.pricing as { input_cache_read?: string | number | null } | undefined)
+              ?.input_cache_read,
+            units.input_cache_read
+          ),
+          outputPer1M: parseApiPrice(price?.completion, units.completion),
+          perUnit,
+          unitLabel,
+        },
+        /** Raw per-1k-char TTS tariff for speech models, when detectable. */
+        ttsRatePer1kChars: resolveModelTtsRate(m.id, price?.prompt, units.prompt),
+      };
+    });
+}
+
+/**
+ * Detects a speech/TTS model's tariff in rubles per 1000 characters.
+ * RouterAI bills TTS per character and reports it as one token, so the
+ * per-token figure scaled by 1e6 is exactly rubles per 1000 characters.
+ */
+function resolveModelTtsRate(
+  id: string,
+  promptPrice?: string | number | null,
+  promptUnit?: string | null
+): number | null {
+  const isSpeech = /speech|tts|elevenlabs\/|voice/i.test(id);
+  if (!isSpeech) return null;
+  if (promptUnit && promptUnit !== 'token') return null;
+  if (promptPrice === undefined || promptPrice === null || promptPrice === '') return null;
+  const n = Number(promptPrice);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const per1k = n * 1_000_000;
+  if (per1k <= 0.01 || per1k > 100_000) return null;
+  return Math.round(per1k * 10000) / 10000;
+}
+
+function resolveServerTtsBaseUrl(): string {
+  return (process.env.TTS_API_BASE_URL || 'https://api.proxyapi.ru/elevenlabs/v1')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+/**
+ * Real RouterAI TTS tariffs in rubles per 1000 characters.
+ * These come from GET /api/v1/models: RouterAI bills speech per character and
+ * reports it as a single token, so `pricing.prompt × 1e6` is exactly the
+ * rubles-per-1000-character price.
+ *   eleven-turbo-v2.5 / eleven-flash-v2.5 → 4.56 ₽
+ *   eleven-multilingual-v2 (v3, v4)        → 9.12 ₽
+ * Replaces the old placeholder of 18 ₽, which overcharged roughly 2–4×.
+ */
+const TTS_RATE_PER_1K_CHARS: Record<string, number> = {
+  'elevenlabs/eleven-turbo-v2.5': 4.56,
+  'elevenlabs/eleven-flash-v2.5': 4.56,
+  'elevenlabs/eleven-turbo-v2': 4.56,
+  'elevenlabs/eleven-flash-v2': 4.56,
+  'elevenlabs/eleven-v4-turbo': 4.56,
+  'elevenlabs/eleven-v3-conversational': 4.56,
+  'elevenlabs/eleven-multilingual-v2': 9.12,
+  'elevenlabs/eleven-v3': 9.12,
+  'elevenlabs/eleven-v4': 9.12,
+  // Legacy bare ids, kept so older saved settings still price correctly.
+  eleven_turbo_v2_5: 4.56,
+  eleven_flash_v2_5: 4.56,
+  eleven_turbo_v2: 4.56,
+  eleven_flash_v2: 4.56,
+  eleven_multilingual_v2: 9.12,
+};
+
+const DEFAULT_TTS_RATE_PER_1K_CHARS = 9.12;
+
+/** Resolves the rubles-per-1000-characters tariff for a TTS model. */
+function resolveTtsRatePer1kChars(modelId: string): number {
+  return TTS_RATE_PER_1K_CHARS[modelId.trim()] ?? DEFAULT_TTS_RATE_PER_1K_CHARS;
+}
+
+/**
+ * Extracts the amount the provider actually charged, when it reports one.
+ * RouterAI may return `cost` / `usage.cost` in the body or a cost header;
+ * a real figure always beats our local tariff estimate.
+ */
+function extractReportedCostRub(
+  headers: Headers,
+  body: unknown
+): number | null {
+  // 1. Response headers (several spellings are in use across gateways).
+  const headerNames = [
+    'x-cost',
+    'x-cost-rub',
+    'x-price',
+    'x-generation-cost',
+    'x-routerai-cost',
+    'x-total-cost',
+  ];
+  for (const name of headerNames) {
+    const raw = headers.get(name);
+    if (raw === null) continue;
+    const n = Number(String(raw).replace(',', '.').replace(/[^\d.-]/g, ''));
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+
+  // 2. JSON body: cost / usage.cost (nested or flat).
+  if (body && typeof body === 'object') {
+    const obj = body as Record<string, unknown>;
+    const candidates: unknown[] = [obj.cost, obj.total_cost, obj.price];
+    const usage = obj.usage;
+    if (usage && typeof usage === 'object') {
+      const u = usage as Record<string, unknown>;
+      candidates.push(u.cost, u.total_cost, u.price);
+    }
+    for (const cand of candidates) {
+      if (cand === undefined || cand === null || cand === '') continue;
+      const n = Number(cand);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+  }
+  return null;
+}
+
+const MEDIA_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+};
+
+function resolvePublicOrigin(req?: express.Request): string {
+  if (req) {
+    const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+    const protoRaw = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim();
+    const proto = protoRaw === 'https' ? 'https' : 'http';
+    if (host) {
+      return `${proto}://${host}`;
+    }
+  }
+  return `http://localhost:${activeListenPort}`;
+}
+
+function readWorkspaceFolderFromSavedState(): string {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return '';
+    const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as {
+      workspaceFolderPath?: unknown;
+    } | null;
+    return typeof parsed?.workspaceFolderPath === 'string'
+      ? parsed.workspaceFolderPath.trim()
+      : '';
+  } catch {
+    return '';
+  }
+}
+
+function resolveLinkedImagesForPrompt(
+  body: GenerateRequestBody,
+  origin: string
+): LinkedImageInput[] {
+  if (!Array.isArray(body.linkedImages) || body.linkedImages.length === 0) {
+    return [];
+  }
+
+  const wsCandidate = (body.workspaceFolderPath || readWorkspaceFolderFromSavedState() || '').trim();
+  const wsRoot =
+    wsCandidate && fs.existsSync(path.resolve(wsCandidate)) && fs.statSync(path.resolve(wsCandidate)).isDirectory()
+      ? path.resolve(wsCandidate)
+      : '';
+
+  if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  }
+
+  return body.linkedImages.map((img, index) => {
+    let resolvedDiskPath = '';
+
+    // 1. Direct diskPath passed from canvas card
+    if (img.diskPath && img.diskPath.trim()) {
+      const candidate = path.resolve(img.diskPath.trim());
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        resolvedDiskPath = candidate;
+      }
+    }
+
+    // 2. Relative path inside active workspace folder
+    if (!resolvedDiskPath && img.workspaceRelPath && img.workspaceRelPath.trim()) {
+      const relClean = img.workspaceRelPath.trim().replace(/^[/\\]+/, '');
+      if (wsRoot) {
+        const candidate = path.resolve(wsRoot, relClean);
+        if (
+          candidate.startsWith(wsRoot + path.sep) &&
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isFile()
+        ) {
+          resolvedDiskPath = candidate;
+        }
+      }
+      if (!resolvedDiskPath) {
+        const candidate = path.resolve(DATA_DIR, relClean);
+        if (
+          candidate.startsWith(DATA_DIR + path.sep) &&
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isFile()
+        ) {
+          resolvedDiskPath = candidate;
+        }
+      }
+    }
+
+    // 3. Existing /api/media?path=... URL
+    if (!resolvedDiskPath && img.previewImageUrl && /\/api\/media\?path=/i.test(img.previewImageUrl)) {
+      try {
+        const parsed = new URL(img.previewImageUrl, origin);
+        const qp = parsed.searchParams.get('path');
+        if (qp) {
+          const candidate = path.resolve(qp);
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            resolvedDiskPath = candidate;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 4. Materialize base64 data:image/... into MEDIA_DIR so the scene has a crisp local HTTP URL
+    if (!resolvedDiskPath && img.previewImageUrl) {
+      const b64Match = /^data:image\/([a-z0-9.+-]+);base64,(.+)$/is.exec(img.previewImageUrl.trim());
+      if (b64Match) {
+        const subtype = b64Match[1].toLowerCase();
+        const ext =
+          subtype === 'jpeg'
+            ? '.jpg'
+            : subtype === 'svg+xml'
+              ? '.svg'
+              : subtype === 'png' || subtype === 'webp' || subtype === 'gif' || subtype === 'avif' || subtype === 'bmp'
+                ? `.${subtype}`
+                : '.png';
+        const buf = Buffer.from(b64Match[2], 'base64');
+        if (buf.length > 0 && buf.length <= 25 * 1024 * 1024) {
+          const rawName = (img.fileName || img.title || `pin_${index + 1}`)
+            .replace(/\.[^.]+$/, '')
+            .replace(/[^a-z0-9_-]+/gi, '_')
+            .replace(/^_+|_+$/g, '')
+            .slice(0, 32) || `pin_${index + 1}`;
+          const fileName = `${rawName}_${Date.now()}_${index + 1}${ext}`;
+          const target = path.resolve(MEDIA_DIR, fileName);
+          if (target.startsWith(MEDIA_DIR + path.sep)) {
+            fs.writeFileSync(target, buf);
+            resolvedDiskPath = target;
+          }
+        }
+      }
+    }
+
+    if (resolvedDiskPath) {
+      registeredMediaPaths.add(resolvedDiskPath);
+      const mediaUrl = `${origin}/api/media?path=${encodeURIComponent(resolvedDiskPath)}`;
+      return {
+        ...img,
+        diskPath: resolvedDiskPath,
+        mediaUrl,
+      };
+    }
+
+    return {
+      ...img,
+      mediaUrl:
+        img.previewImageUrl && /^https?:\/\//i.test(img.previewImageUrl)
+          ? img.previewImageUrl
+          : undefined,
+    };
+  });
+}
+
+function clampDurationSecServer(val: number): number | null {
+  if (!Number.isFinite(val) || val < 1 || val > 120) return null;
+  return Math.round(val * 100) / 100;
+}
+
+function extractDurationSecFromPromptServer(prompt?: string): number | null {
+  if (!prompt || typeof prompt !== 'string') return null;
+  const sanitized = prompt
+    .replace(/\b(?:9:16|16:9|1:1|4:5|4:3|21:9)\b/gi, ' ')
+    .replace(/\b\d{3,4}\s*[x×х]\s*\d{3,4}\b/gi, ' ');
+
+  const secPatterns: RegExp[] = [
+    /(\d+(?:[.,]\d+)?)\s*[-–]?\s*(?:секунд(?:ный|ная|ное|ных|ную|ы|ам|ами)?|сек\.?|seconds?|secs?)(?![а-яёa-z0-9])/i,
+    /(?:длительностью|длиной|хронометраж(?:ем)?|таймингом?|продолжительностью|duration(?:\s+of)?)\s*(?:в\s+|на\s+|около\s+|:|=)?\s*(\d+(?:[.,]\d+)?)\s*(?:с|сек\.?|s|sec)?\b/i,
+    /\bна\s+(\d+(?:[.,]\d+)?)\s*(?:с|сек\.?|секунд[уы]?)\b/i,
+    /(?:^|[\s(])(\d+(?:[.,]\d+)?)\s*(?:с|s)(?=[\s.,;!?)]|$)/i,
+  ];
+
+  for (const re of secPatterns) {
+    const m = re.exec(sanitized);
+    if (!m) continue;
+    const valid = clampDurationSecServer(Number(String(m[1]).replace(',', '.')));
+    if (valid !== null) return valid;
+  }
+
+  const tcMatch = /(?:^|[\s(])(\d{1,2}):([0-5]\d)(?=[\s.,;!?)]|$)/.exec(sanitized);
+  if (tcMatch) {
+    const total = Number(tcMatch[1]) * 60 + Number(tcMatch[2]);
+    const valid = clampDurationSecServer(total);
+    if (valid !== null) return valid;
+  }
+
+  return null;
+}
+
+function extractDurationFromHtmlCode(html: string): number | null {
+  if (!html) return null;
+  const patterns: RegExp[] = [
+    /__sceneDuration\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)/i,
+    /\b(?:DUR|SCENE_DURATION|TOTAL_DURATION|VIDEO_DURATION|CLIP_DURATION)\s*=\s*([0-9]+(?:\.[0-9]+)?)\b/,
+    /--scene-duration\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*s?/i,
+    /data-duration\s*=\s*["']([0-9]+(?:\.[0-9]+)?)/i,
+  ];
+  let best: number | null = null;
+  for (const re of patterns) {
+    const m = re.exec(html);
+    if (!m) continue;
+    const valid = clampDurationSecServer(Number(m[1]));
+    if (valid !== null && (best === null || valid > best)) {
+      best = valid;
+    }
+  }
+  return best;
+}
+
+function resolveSceneDurationSec(
+  explicitFromModel: unknown,
+  htmlCode: string,
+  prompt?: string,
+  linkedAudio?: LinkedAudioInput[]
+): number {
+  const modelNum = Number(explicitFromModel);
+  const validModel = clampDurationSecServer(modelNum);
+  if (validModel !== null) return validModel;
+
+  const fromHtml = extractDurationFromHtmlCode(htmlCode);
+  if (fromHtml !== null) return fromHtml;
+
+  const fromPrompt = extractDurationSecFromPromptServer(prompt);
+  if (fromPrompt !== null) return fromPrompt;
+
+  if (Array.isArray(linkedAudio) && linkedAudio.length > 0) {
+    const maxAudio = linkedAudio.reduce((acc, a) => {
+      const d = Number(a.durationSec);
+      return Number.isFinite(d) && d > acc ? d : acc;
+    }, 0);
+    const validAudio = clampDurationSecServer(Math.ceil(maxAudio * 10) / 10);
+    if (validAudio !== null) return validAudio;
+  }
+
+  return 15;
+}
+
+function ensureSceneDurationEmbedded(htmlCode: string, durationSec: number): string {
+  if (!htmlCode || !Number.isFinite(durationSec) || durationSec <= 0) return htmlCode;
+  if (/__sceneDuration\s*[:=]/.test(htmlCode)) return htmlCode;
+  const tag = `<script>window.__sceneDuration=${durationSec};</script>`;
+  if (/<head[^>]*>/i.test(htmlCode)) {
+    return htmlCode.replace(/<head([^>]*)>/i, (_m, attrs: string) => `<head${attrs}>${tag}`);
+  }
+  if (/<html[^>]*>/i.test(htmlCode)) {
+    return htmlCode.replace(/<html([^>]*)>/i, (_m, attrs: string) => `<html${attrs}><head>${tag}</head>`);
+  }
+  return `${tag}\n${htmlCode}`;
+}
+
+function normalizeExtractedHtmlCode(rawCode: string): string {
+  let code = (rawCode || '').trim();
+  if (!code) return '';
+
+  const fenceMatch = /^```(?:html|htm)?\s*\r?\n([\s\S]*?)```\s*$/i.exec(code);
+  if (fenceMatch) {
+    code = fenceMatch[1].trim();
+  }
+
+  // Unescape double-escaped JSON strings (when model escaped \n and \" twice or we sliced raw JSON)
+  if ((/\\n/.test(code) || /\\"/.test(code)) && !code.includes('\n')) {
+    code = code
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n')
+      .replace(/\\r/g, '\n')
+      .replace(/\\t/g, '\t')
+      .replace(/\\"/g, '"')
+      .replace(/\\\//g, '/')
+      .replace(/\\\\/g, '\\');
+  } else if (/\\"/.test(code) && !/"/.test(code.replace(/\\"/g, ''))) {
+    code = code.replace(/\\"/g, '"').replace(/\\\//g, '/');
+  }
+
+  if (/^&lt;(?:!doctype|html)/i.test(code)) {
+    code = code
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+
+  // If truncated before closing tags, safely close the HTML shell so Chromium renders cleanly
+  if (/<!doctype|<html/i.test(code) && !/<\/html>/i.test(code)) {
+    const openScripts = (code.match(/<script\b/gi) || []).length;
+    const closeScripts = (code.match(/<\/script>/gi) || []).length;
+    if (openScripts > closeScripts) {
+      code += '\n</script>';
+    }
+    if (/<body\b/i.test(code) && !/<\/body>/i.test(code)) {
+      code += '\n</body>';
+    }
+    code += '\n</html>';
+  }
+
+  return code.trim();
+}
+
+function repairLooseJson(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += ch;
+      } else if (ch === '\\') {
+        escaped = true;
+        out += ch;
+      } else if (ch === '"') {
+        inString = false;
+        out += ch;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  // Remove trailing commas before } or ]
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function buildSystemInstruction(format: SceneFormat): string {
+  const formatDesc =
+    format === '9:16'
+      ? '1080x1920px vertical Instagram Reels canvas (9:16 portrait).'
+      : format === '1:1'
+        ? '1080x1080px square canvas (1:1).'
+        : '1440x810px widescreen desktop canvas (16:9 landscape).';
+
+  return `You are an elite creative production AI inside CRODS STUDIO.
+Decide whether the user's request produces:
+A) A motion / web video scene ("cardType": "scene") — standalone HTML/CSS/GSAP/React document.
+B) A project / timeline / cut / subtitle / config file ("cardType": "file") — such as Premiere Pro FCP7 XML (.xml), JSON (.json), Subtitles (.srt), or Markdown (.md). Choose "file" whenever the user asks for Premiere Pro XML, rough cut, timeline XML, SRT subtitles, JSON, or text document.
+
+Target Canvas Format (when cardType === "scene"): ${formatDesc}
+
+RETURN STRICTLY VALID JSON with one of these two shapes:
+Shape A (Motion Scene):
+{
+  "cardType": "scene",
+  "title": "Short Russian title (2-5 words)",
+  "summary": "Concise Russian summary (1-2 sentences)",
+  "runtime": "html-gsap" | "react-motion",
+  "durationSec": 15,
+  "code": "Complete standalone <!DOCTYPE html>...</html> document",
+  "audioTracks": [
+    { "id": "exact audio node id from context", "startSec": 0, "volume": 1.0 }
+  ]
+}
+- Set "durationSec" accurately: match the exact duration requested by the user (e.g. if the user asks for 12 секунд / 12-секундный ролик -> "durationSec": 12), OR match the connected voiceover duration, OR 15 if unspecified. Inside the HTML <script>, ALWAYS declare window.__sceneDuration = <durationSec>; so the player and MP4 renderer stay 100% in sync.
+- CRITICAL VISUAL RULE: At t=0s, the canvas MUST ALREADY show visible background, layout, or focal elements (NEVER render a solid black #000000 screen or hide the entire root container at opacity: 0 waiting for JS/CDN). Prefer gsap.fromTo(...) or visible initial CSS states, and include a fallback so content stays visible if CDN scripts lag.
+- For GSAP scenes, include https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js and set html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }.
+- Never invent or guess external stock image URLs (unsplash.com, picsum.photos).
+- Automatically consider all connected assets listed in [ПОДКЛЮЧЁННЫЕ ПИНЫ] when generating or editing a scene.
+- When [КАРТИНКИ (ФИОЛЕТОВЫЕ ПИНЫ)] provides local image URLs (like http://localhost:.../api/media?path=...), use those EXACT URLs verbatim in <img src="..."> tags and animate them cleanly! Never replace them with bare filenames.
+- When audio tracks (voiceover, background music, or custom SFX) are listed in [ПОДКЛЮЧЁННЫЕ ПИНЫ] (e.g. "Аудио #1", "Музыка", "SFX"), return optional "audioTracks": [{ "id": "...", "startSec": <number>=0, "volume": <0..1.5> }] using the exact node id provided so the local ffmpeg renderer mixes them cleanly at the exact requested timestamps via adelay + amix (e.g. voiceover volume ~0.8, background music / SFX volume ~0.35 placed at visual beat timestamps).
+- If the user links an audio voiceover track, synchronize scene animations and durationSec with the voiceover timing.
+
+Shape B (Project / Cut File):
+{
+  "cardType": "file",
+  "title": "Short Russian title (2-5 words)",
+  "summary": "Concise Russian summary",
+  "fileName": "project_cut.xml",
+  "fileExt": "xml" | "json" | "srt" | "md",
+  "fileContent": "Full valid file content",
+  "durationLabel": "00:42",
+  "cutsCount": 12
+}`;
+}
+
+function stripThinkTags(raw: string): { thinking: string; content: string } {
+  const thinkParts: string[] = [];
+  const cleaned = raw.replace(/<think>([\s\S]*?)<\/think>/gi, (_m, inner: string) => {
+    if (inner.trim()) thinkParts.push(inner.trim());
+    return '';
+  });
+  return {
+    thinking: thinkParts.join('\n\n'),
+    content: cleaned.trim(),
+  };
+}
+
+function unescapeJsonFieldValue(val: string): string {
+  return val
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\//g, '/')
+    .replace(/\\\\/g, '\\');
+}
+
+function normalizeAudioTracks(rawTracks: unknown): SceneAudioTrackPlacement[] | undefined {
+  if (!Array.isArray(rawTracks)) return undefined;
+  const normalized = rawTracks
+    .map((t): SceneAudioTrackPlacement | null => {
+      if (!t || typeof t !== 'object') return null;
+      const obj = t as Record<string, unknown>;
+      const id = String(obj.id || '').trim();
+      if (!id) return null;
+      const rawStart = Number(obj.startSec);
+      const startSec = Number.isFinite(rawStart) ? Math.max(0, Math.min(3600, rawStart)) : 0;
+      const rawVol = Number(obj.volume);
+      const volume = Number.isFinite(rawVol) ? Math.max(0, Math.min(2, rawVol)) : 1;
+      return { id, startSec, volume };
+    })
+    .filter((x): x is SceneAudioTrackPlacement => x !== null);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+function extractRegexFallbackScene(
+  text: string,
+  opts?: { prompt?: string; linkedAudio?: LinkedAudioInput[] }
+): GeneratedResult | null {
+  // 1. Direct HTML document anywhere in the response (JSON with broken quotes, markdown block, or raw HTML)
+  const doctypeMatch =
+    /<!DOCTYPE\s+html[\s\S]*?<\/html>/i.exec(text) ||
+    /<html(?:\s[^>]*)?>[\s\S]*?<\/html>/i.exec(text);
+
+  let rawHtml = doctypeMatch ? doctypeMatch[0] : '';
+
+  // 2. If HTML wasn't closed with </html>, extract from `"code": "` or `<!DOCTYPE html` to end/next key
+  if (!rawHtml) {
+    const codeKeyMatch = /"code"\s*:\s*"([\s\S]+)$/.exec(text);
+    if (codeKeyMatch) {
+      let candidate = codeKeyMatch[1];
+      // Trim trailing JSON structure `" , "audioTracks": ... }` or `"\s*}`
+      const endKeyMatch = /"\s*,\s*"(?:audioTracks|durationSec|title|summary|runtime)"\s*:/.exec(candidate);
+      if (endKeyMatch) {
+        candidate = candidate.slice(0, endKeyMatch.index);
+      } else {
+        candidate = candidate.replace(/"\s*,?\s*\}\s*$/s, '');
+      }
+      rawHtml = candidate;
+    } else {
+      const partialDocMatch = /<!DOCTYPE\s+html[\s\S]+$/i.exec(text) || /<html(?:\s[^>]*)?>[\s\S]+$/i.exec(text);
+      if (partialDocMatch) {
+        rawHtml = partialDocMatch[0].replace(/"\s*,?\s*\}\s*$/s, '');
+      }
+    }
+  }
+
+  const normalizedHtml = normalizeExtractedHtmlCode(rawHtml);
+  if (!normalizedHtml || (!/<[a-z][\s\S]*>/i.test(normalizedHtml) && normalizedHtml.length < 20)) {
+    return null;
+  }
+
+  const titleMatch = /"title"\s*:\s*"((?:\\.|[^"\n])*)"/.exec(text);
+  const summaryMatch = /"summary"\s*:\s*"((?:\\.|[^"\n])*)"/.exec(text);
+  const runtimeMatch = /"runtime"\s*:\s*"(react-motion|html-gsap)"/.exec(text);
+  const durMatch = /"(?:durationSec|duration)"\s*:\s*([0-9]+(?:\.[0-9]+)?)/.exec(text);
+  const audioMatch = /"audioTracks"\s*:\s*(\[[\s\S]*?\])/.exec(text);
+
+  let audioTracks: SceneAudioTrackPlacement[] | undefined;
+  if (audioMatch) {
+    try {
+      audioTracks = normalizeAudioTracks(JSON.parse(audioMatch[1]));
+    } catch {
+      // ignore malformed audioTracks fallback
+    }
+  }
+
+  const durationSec = resolveSceneDurationSec(
+    durMatch ? Number(durMatch[1]) : undefined,
+    normalizedHtml,
+    opts?.prompt,
+    opts?.linkedAudio
+  );
+  const finalHtml = ensureSceneDurationEmbedded(normalizedHtml, durationSec);
+
+  return {
+    cardType: 'video',
+    videoSourceType: 'scene',
+    title: titleMatch ? unescapeJsonFieldValue(titleMatch[1]).trim() || 'Новая видео-сцена' : 'Новая видео-сцена',
+    summary: summaryMatch
+      ? unescapeJsonFieldValue(summaryMatch[1]).trim() || 'Сцена готова к предпросмотру на холсте.'
+      : 'Сцена готова к предпросмотру на холсте.',
+    runtime: runtimeMatch?.[1] === 'react-motion' ? 'react-motion' : 'html-gsap',
+    code: finalHtml,
+    durationSec,
+    ...(audioTracks ? { audioTracks } : {}),
+  };
+}
+
+function extractGeneratedResult(
+  raw: string,
+  opts?: { prompt?: string; linkedAudio?: LinkedAudioInput[] }
+): GeneratedResult {
+  const { content: withoutThink } = stripThinkTags(raw);
+  const cleaned = withoutThink
+    .trim()
+    .replace(/^```(?:json|html|htm)?\s*\r?\n?/i, '')
+    .replace(/\r?\n?```\s*$/i, '')
+    .trim();
+
+  let parsed: Record<string, unknown> | null = null;
+  const tryParseJson = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const obj = JSON.parse(candidate);
+      return obj && typeof obj === 'object' && !Array.isArray(obj)
+        ? (obj as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  parsed = tryParseJson(cleaned);
+  if (!parsed) {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      const sliced = cleaned.slice(start, end + 1);
+      parsed = tryParseJson(sliced) ?? tryParseJson(repairLooseJson(sliced));
+    }
+  }
+  if (!parsed) {
+    parsed = tryParseJson(repairLooseJson(cleaned));
+  }
+
+  if (parsed) {
+    if (parsed.cardType === 'file' && typeof parsed.fileContent === 'string') {
+      const ext = String(parsed.fileExt || 'xml').replace(/^\./, '').toLowerCase();
+      return {
+        cardType: 'file',
+        title: String(parsed.title || 'Файл проекта'),
+        summary: String(parsed.summary || 'Файл создан и сохранён в рабочую папку.'),
+        fileName: String(parsed.fileName || `premiere_cut.${ext}`),
+        fileExt: ext,
+        fileContent: parsed.fileContent,
+        durationLabel: String(parsed.durationLabel || '00:30'),
+        cutsCount: Number(parsed.cutsCount) || 1,
+      };
+    }
+
+    if (typeof parsed.code === 'string' && parsed.code.trim()) {
+      const normalizedHtml = normalizeExtractedHtmlCode(parsed.code);
+      if (normalizedHtml) {
+        const audioTracks = normalizeAudioTracks(parsed.audioTracks);
+        const durationSec = resolveSceneDurationSec(
+          parsed.durationSec ?? parsed.duration,
+          normalizedHtml,
+          opts?.prompt,
+          opts?.linkedAudio
+        );
+        const finalHtml = ensureSceneDurationEmbedded(normalizedHtml, durationSec);
+
+        return {
+          cardType: 'video',
+          videoSourceType: 'scene',
+          title: String(parsed.title || 'Новая видео-сцена'),
+          summary: String(parsed.summary || 'Сцена готова к предпросмотру на холсте.'),
+          runtime: parsed.runtime === 'react-motion' ? 'react-motion' : 'html-gsap',
+          code: finalHtml,
+          durationSec,
+          ...(audioTracks ? { audioTracks } : {}),
+        };
+      }
+    }
+  }
+
+  // Fallback for broken JSON (unescaped quotes inside HTML, literal newlines, or raw HTML blocks)
+  const fallbackScene = extractRegexFallbackScene(cleaned, opts) ?? extractRegexFallbackScene(withoutThink, opts);
+  if (fallbackScene) {
+    return fallbackScene;
+  }
+
+  throw new Error('Модель не вернула корректный HTML-код сцены или содержимое файла.');
+}
+
+function buildTextContext(body: GenerateRequestBody): string {
+  const parts: string[] = [];
+
+  if (body.workspaceRules && body.workspaceRules.length > 0) {
+    parts.push(
+      'АКТИВНЫЕ ПРАВИЛА РАБОЧЕЙ ПАПКИ:\n' +
+        body.workspaceRules
+          .map((r) => `=== ${r.name} ===\n${r.content.slice(0, 8000)}`)
+          .join('\n\n')
+    );
+  }
+
+  if (body.history && body.history.length > 0) {
+    const recent = body.history.slice(-6);
+    parts.push(
+      'Контекст текущего чата:\n' +
+        recent.map((h) => `${h.role === 'user' ? 'Пользователь' : 'Агент'}: ${h.text}`).join('\n')
+    );
+  }
+
+  if (body.attachments && body.attachments.length > 0) {
+    for (const att of body.attachments) {
+      if (att.type === 'markdown') {
+        parts.push(`Прикреплённый файл ${att.name}:\n---\n${att.content.slice(0, 12000)}\n---`);
+      } else if (att.type === 'video') {
+        const dur =
+          typeof att.durationSec === 'number' && att.durationSec > 0
+            ? `${att.durationSec.toFixed(2)} сек`
+            : 'неизвестно';
+        const rel = att.workspaceRelPath || att.name;
+        parts.push(
+          `ВИДЕО-РЕФЕРЕНС (локальный файл, НЕ передавай его как base64):\n` +
+            `  имя файла: ${att.name}\n` +
+            `  путь в рабочей папке: ${rel}\n` +
+            `  длительность: ${dur}\n` +
+            `  mime-тип: ${att.mimeType}\n` +
+            `Используй этот путь в коде сцены (например, <video src="${rel}"> или ` +
+            `staticFile('${rel}') / ffmpeg -i "${rel}") — файл будет прочитан локально при рендере.`
+        );
+      } else if (att.type === 'image' && !att.content) {
+        const rel = att.workspaceRelPath || att.name;
+        parts.push(`ИЗОБРАЖЕНИЕ-РЕФЕРЕНС (локальный файл): ${rel}`);
+      }
+    }
+  }
+
+  const pinTokens: string[] = [];
+
+  if (body.linkedAudio && body.linkedAudio.length > 0) {
+    body.linkedAudio.forEach((a, i) => {
+      const label = a.label || `Аудио #${i + 1}`;
+      const name = a.fileName || a.title;
+      const dur =
+        typeof a.durationSec === 'number' && a.durationSec > 0
+          ? `${a.durationSec.toFixed(1)}s`
+          : '';
+      const custom = (a.customName || '').trim();
+      const combined = `${custom} ${name} ${a.voiceLabel || ''}`.toLowerCase();
+      const isMusicOrSfx =
+        /\b(sfx|music|музык|фон|бит|beat|whoosh|вуш|boom|бум|ambient|эмбиент|трек)\b/i.test(
+          combined
+        ) || (a.modelId === 'local-audio' && !a.audioText);
+      const kindHint = isMusicOrSfx ? 'музыка/SFX' : 'озвучка';
+      const idPart = a.id ? `id="${a.id}"` : '';
+      if (custom) {
+        const meta = [kindHint, name, dur, idPart].filter(Boolean).join(', ');
+        pinTokens.push(`Аудио "${custom}" (${meta})`);
+      } else {
+        const meta = [kindHint, dur, idPart].filter(Boolean).join(', ');
+        pinTokens.push(`${label}: ${name}${meta ? ` (${meta})` : ''}`);
+      }
+    });
+  }
+
+  if (body.linkedImages && body.linkedImages.length > 0) {
+    body.linkedImages.forEach((img, i) => {
+      const name = img.fileName || img.title;
+      pinTokens.push(`Картинка #${i + 1}: ${name}`);
+    });
+  }
+
+  if (body.linkedFiles && body.linkedFiles.length > 0) {
+    body.linkedFiles.forEach((f, i) => {
+      const name = f.fileName || f.title;
+      pinTokens.push(`Файл #${i + 1}: ${name}`);
+    });
+  }
+
+  if (body.linkedVideoRefs && body.linkedVideoRefs.length > 0) {
+    body.linkedVideoRefs.forEach((v, i) => {
+      pinTokens.push(`Видео #${i + 1}: ${v.title} v${v.version ?? 1}`);
+    });
+  }
+
+  if (pinTokens.length > 0) {
+    parts.push(
+      `[ПОДКЛЮЧЁННЫЕ ПИНЫ]: ${pinTokens.join('; ')} — автоматически учитывай все подключённые по пинам ассеты при генерации и правке сцены (для аудио при необходимости возвращай audioTracks: [{id,startSec,volume}]).`
+    );
+
+    if (body.linkedImages && body.linkedImages.length > 0) {
+      const imageLines = body.linkedImages.map((img, i) => {
+        const label = `Картинка #${i + 1}`;
+        const name = img.fileName || img.title;
+        const srcUrl = img.mediaUrl || img.workspaceRelPath || name;
+        const desc = img.title && img.title !== name ? ` — ${img.title}` : '';
+        return `- ${label} (${name}${desc}): вставь в HTML через <img src="${srcUrl}" alt="${name}" />`;
+      });
+      parts.push(
+        `[КАРТИНКИ (ФИОЛЕТОВЫЕ ПИНЫ)]:\n` +
+          imageLines.join('\n') +
+          `\nВАЖНО: используй ТОЧНО эти URL в атрибуте src тега <img> (без изменения пути).`
+      );
+    }
+
+    const wantsTextDetails =
+      /\b(текст|субтитр|транскрипт|сценари|содержим|фраз|слов|xml|srt|json|md|таймкод|озвучк|clipitem|разбер|читай|из файла)\b/i.test(
+        body.prompt || ''
+      );
+    if (wantsTextDetails) {
+      if (body.linkedFiles && body.linkedFiles.length > 0) {
+        const snippets = body.linkedFiles
+          .filter((f) => Boolean(f.fileContent))
+          .map(
+            (f) =>
+              `Содержимое (${f.fileName || f.title}):\n${String(f.fileContent).slice(0, 6000)}`
+          );
+        if (snippets.length > 0) parts.push(snippets.join('\n\n'));
+      }
+      if (body.linkedAudio && body.linkedAudio.length > 0) {
+        const transcripts = body.linkedAudio
+          .filter((a) => Boolean(a.audioText))
+          .map(
+            (a, i) =>
+              `Текст ${a.label || `Аудио #${i + 1}`}: «${String(a.audioText).slice(0, 1200)}»`
+          );
+        if (transcripts.length > 0) parts.push(transcripts.join('\n'));
+      }
+    }
+  }
+
+  const promptDurHint = extractDurationSecFromPromptServer(body.prompt);
+  if (promptDurHint !== null) {
+    parts.push(
+      `[ЦЕЛЕВАЯ ДЛИТЕЛЬНОСТЬ]: Пользователь запросил ${promptDurHint} сек — верни "durationSec": ${promptDurHint} и задай window.__sceneDuration = ${promptDurHint}; внутри HTML.`
+    );
+  } else if (body.linkedAudio && body.linkedAudio.length > 0) {
+    const maxAudioDur = body.linkedAudio.reduce((acc, a) => {
+      const d = Number(a.durationSec);
+      return Number.isFinite(d) && d > acc ? d : acc;
+    }, 0);
+    if (maxAudioDur > 0) {
+      const rounded = Math.ceil(maxAudioDur * 10) / 10;
+      parts.push(
+        `[ЦЕЛЕВАЯ ДЛИТЕЛЬНОСТЬ ПО АУДИО]: Подключена озвучка длительностью ${rounded} сек — синхронизируй анимацию, "durationSec": ${rounded} и window.__sceneDuration = ${rounded};`
+      );
+    }
+  }
+
+  if (body.runtimeError && body.currentCode) {
+    parts.push(
+      `ТРЕБУЕТСЯ ИСПРАВЛЕНИЕ ОШИБКИ В ТЕКУЩЕМ КОДЕ.\nОшибка:\n${body.runtimeError}\n\nТекущий код:\n${body.currentCode.slice(0, 24000)}`
+    );
+  } else if (body.currentCode) {
+    parts.push(
+      `Выбрана для правки видео-сцена (внеси запрошенные изменения):\n${body.currentCode.slice(0, 20000)}`
+    );
+  } else if (body.currentFileContent) {
+    parts.push(
+      `Выбран для правки файл проекта (внеси запрошенные изменения):\n${body.currentFileContent.slice(0, 20000)}`
+    );
+  }
+
+  parts.push(`Запрос пользователя:\n${body.prompt}`);
+  return parts.join('\n\n');
+}
+
+function detectLiveStage(contentSoFar: string, hasThinking: boolean): string {
+  if (hasThinking && contentSoFar.length < 20) {
+    return 'Размышления и проектирование...';
+  }
+  if (/"cardType"\s*:\s*"file"/.test(contentSoFar)) {
+    if (/"fileContent"/.test(contentSoFar)) return 'Запись содержимого файла...';
+    return 'Подготовка файла проекта...';
+  }
+  if (/"code"/.test(contentSoFar)) {
+    return 'Генерация сцены...';
+  }
+  if (contentSoFar.length > 0) {
+    return 'Сборка структуры ответа...';
+  }
+  return 'Генерация сцены...';
+}
+
+function extractPartialSceneCode(contentSoFar: string): string | undefined {
+  const match = /"code"\s*:\s*"/.exec(contentSoFar);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  let i = start;
+  let escaped = false;
+  while (i < contentSoFar.length) {
+    const ch = contentSoFar[i];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '"') {
+      const rawJsonStr = contentSoFar.slice(start - 1, i + 1);
+      try {
+        const decoded = JSON.parse(rawJsonStr) as string;
+        if (decoded && decoded.trim().length > 40) {
+          return normalizeExtractedHtmlCode(decoded);
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+    i++;
+  }
+  return undefined;
+}
+
+interface RenderProgressUpdate {
+  percent: number;
+  renderedFrames?: number;
+  totalFrames?: number;
+  stage: string;
+}
+
+function parseRenderProgressLine(
+  line: string,
+  totalFrames: number,
+  durationSec: number,
+  fps: number,
+  prevFrames: number
+): RenderProgressUpdate | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+
+  // 1. Remotion CLI output: "Rendered 450/900", "Rendered 450 of 900 frames", "Encoding frame 450/900"
+  const remotionFrames =
+    /(?:Rendered|Encoding(?:\s+frame)?)\s+(\d+)\s*(?:\/|of)\s*(\d+)/i.exec(trimmed);
+  if (remotionFrames) {
+    const rendered = Number(remotionFrames[1]);
+    const total = Math.max(1, Number(remotionFrames[2]));
+    const isEncoding = /Encoding/i.test(trimmed);
+    const pct = isEncoding
+      ? Math.min(98, 90 + Math.round((rendered / total) * 8))
+      : Math.min(90, Math.max(1, Math.round((rendered / total) * 90)));
+    return {
+      percent: pct,
+      renderedFrames: rendered,
+      totalFrames: total,
+      stage: isEncoding
+        ? `Сборка видео (${pct}%)...`
+        : `Рендер кадров: ${rendered}/${total} (${pct}%)`,
+    };
+  }
+
+  if (/Stitching\s+frames/i.test(trimmed)) {
+    return { percent: 96, renderedFrames: totalFrames, totalFrames, stage: 'Сборка видео...' };
+  }
+
+  // 2. FFmpeg -progress pipe:1 key=value lines & stderr stats
+  const ffProgressEnd = /^progress=end$/i.exec(trimmed);
+  if (ffProgressEnd) {
+    return { percent: 99, renderedFrames: totalFrames, totalFrames, stage: 'Сборка видео...' };
+  }
+
+  const ffOutTimeUs = /^out_time_(?:ms|us)=(\d+)$/i.exec(trimmed);
+  if (ffOutTimeUs) {
+    const sec = Number(ffOutTimeUs[1]) / 1_000_000;
+    const frames = Math.min(totalFrames, Math.max(prevFrames, Math.round(sec * fps)));
+    const pct = Math.min(98, Math.max(1, Math.round((sec / Math.max(0.1, durationSec)) * 100)));
+    return {
+      percent: pct,
+      renderedFrames: frames,
+      totalFrames,
+      stage: pct >= 95 ? 'Сборка видео...' : `Рендер кадров: ${frames}/${totalFrames} (${pct}%)`,
+    };
+  }
+
+  const ffFramePipe = /^frame=\s*(\d+)$/i.exec(trimmed);
+  if (ffFramePipe) {
+    const frames = Math.min(totalFrames, Number(ffFramePipe[1]));
+    const pct = Math.min(98, Math.max(1, Math.round((frames / Math.max(1, totalFrames)) * 100)));
+    return {
+      percent: pct,
+      renderedFrames: frames,
+      totalFrames,
+      stage: pct >= 95 ? 'Сборка видео...' : `Рендер кадров: ${frames}/${totalFrames} (${pct}%)`,
+    };
+  }
+
+  const ffStderr = /frame=\s*(\d+).*?time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/i.exec(trimmed);
+  if (ffStderr) {
+    const frames = Math.min(totalFrames, Number(ffStderr[1]));
+    const sec =
+      Number(ffStderr[2]) * 3600 + Number(ffStderr[3]) * 60 + Number(ffStderr[4]);
+    const pctByTime = Math.round((sec / Math.max(0.1, durationSec)) * 100);
+    const pctByFrames = Math.round((frames / Math.max(1, totalFrames)) * 100);
+    const pct = Math.min(98, Math.max(1, Math.max(pctByTime, pctByFrames)));
+    return {
+      percent: pct,
+      renderedFrames: frames,
+      totalFrames,
+      stage: pct >= 95 ? 'Сборка видео...' : `Рендер кадров: ${frames}/${totalFrames} (${pct}%)`,
+    };
+  }
+
+  const genericPct = /\b(\d{1,3})%\b/.exec(trimmed);
+  if (genericPct) {
+    const pct = Math.min(98, Math.max(1, Number(genericPct[1])));
+    return {
+      percent: pct,
+      stage: `Рендер видео (${pct}%)...`,
+    };
+  }
+
+  return null;
+}
+
+async function generateMediaWithProvider(
+  body: GenerateRequestBody,
+  apiKey: string,
+  base: string,
+  signal: AbortSignal,
+  onProgress: (payload: { thinkingText: string; telemetry: GenerationTelemetry }) => void
+): Promise<{ result: GeneratedResult; usage: TokenUsage; thinkingText: string; telemetry: GenerationTelemetry }> {
+  const startTime = Date.now();
+  const kind: 'image' | 'video' = body.modelKind === 'video' ? 'video' : 'image';
+  const sizeStr =
+    body.format === '9:16'
+      ? '1024x1792'
+      : body.format === '16:9'
+        ? '1792x1024'
+        : '1024x1024';
+
+  const thinkingLog =
+    kind === 'video'
+      ? `Отправка видео-запроса модели ${body.modelId} (${body.format})...`
+      : `Отправка запроса генерации изображения (${sizeStr}) модели ${body.modelId}...`;
+
+  onProgress({
+    thinkingText: thinkingLog,
+    telemetry: {
+      promptTokens: 0,
+      completionTokens: 0,
+      tokensPerSec: 0,
+      elapsedSec: 0,
+      stage: kind === 'video' ? 'Генерация видео...' : 'Генерация изображения...',
+    },
+  });
+
+  const userContent: Array<Record<string, unknown>> = [
+    { type: 'text', text: buildTextContext(body) },
+  ];
+  if (body.attachments?.length) {
+    for (const att of body.attachments) {
+      if (att.type === 'image') {
+        userContent.push({ type: 'image_url', image_url: { url: att.content } });
+      }
+    }
+  }
+
+  const mediaHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+
+  const chatRes = await providerFetch(`${base}/chat/completions`, {
+    method: 'POST',
+    signal,
+    headers: mediaHeaders,
+    body: JSON.stringify({
+      model: body.modelId,
+      messages: [
+        {
+          role: 'user',
+          content: userContent.length === 1 ? body.prompt : userContent,
+        },
+      ],
+      modalities: kind === 'video' ? ['video', 'text'] : ['image', 'text'],
+      aspect_ratio: body.format,
+    }),
+  });
+
+  if (chatRes.ok) {
+    const data = (await chatRes.json()) as {
+      choices?: Array<{
+        message?: {
+          content?: string;
+          images?: Array<{ image_url?: { url?: string }; url?: string }>;
+          video_url?: string;
+        };
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
+    };
+
+    const msg = data.choices?.[0]?.message;
+    const imgUrl = msg?.images?.[0]?.image_url?.url ?? msg?.images?.[0]?.url;
+    const vidUrl = msg?.video_url;
+    const markdownUrlMatch = msg?.content?.match(/(https?:\/\/\S+|data:image\/\S+)/i)?.[0];
+    const resolvedUrl = vidUrl || imgUrl || markdownUrlMatch;
+    const usage: TokenUsage = {
+      prompt_tokens: data.usage?.prompt_tokens ?? 0,
+      completion_tokens: data.usage?.completion_tokens ?? 0,
+      cached_tokens: data.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+    };
+    const elapsedSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
+    const tokensPerSec =
+      usage.completion_tokens > 0 ? Number((usage.completion_tokens / elapsedSec).toFixed(1)) : 0;
+    const telemetry: GenerationTelemetry = {
+      promptTokens: usage.prompt_tokens,
+      completionTokens: usage.completion_tokens,
+      tokensPerSec,
+      elapsedSec,
+    };
+
+    if (resolvedUrl) {
+      if (vidUrl || kind === 'video') {
+        return {
+          result: {
+            cardType: 'video',
+            videoSourceType: 'media-video',
+            title: body.prompt.slice(0, 32) || 'Сгенерированное видео',
+            summary: `Видео сгенерировано моделью ${body.modelId}.`,
+            mediaUrl: resolvedUrl,
+          },
+          usage,
+          thinkingText: `${thinkingLog}\nВидео получено за ${elapsedSec} сек.`,
+          telemetry,
+        };
+      }
+      const imgFileName = `image_${Date.now()}.png`;
+      return {
+        result: {
+          cardType: 'file',
+          title: imgFileName,
+          summary: `Изображение создано моделью ${body.modelId}.`,
+          fileName: imgFileName,
+          fileExt: 'png',
+          previewImageUrl: resolvedUrl,
+        },
+        usage,
+        thinkingText: `${thinkingLog}\nИзображение готово за ${elapsedSec} сек.`,
+        telemetry,
+      };
+    }
+  }
+
+  const imgRes = await providerFetch(`${base}/images/generations`, {
+    method: 'POST',
+    signal,
+    headers: mediaHeaders,
+    body: JSON.stringify({
+      model: body.modelId,
+      prompt: body.prompt,
+      size: sizeStr,
+      n: 1,
+    }),
+  });
+
+  if (!imgRes.ok) {
+    const errTxt = await imgRes.text();
+    throw new Error(`API генерации медиа (${imgRes.status}): ${errTxt.slice(0, 220)}`);
+  }
+
+  const imgData = (await imgRes.json()) as {
+    data?: Array<{ url?: string; b64_json?: string }>;
+  };
+  const first = imgData.data?.[0];
+  const finalUrl =
+    first?.url || (first?.b64_json ? `data:image/png;base64,${first.b64_json}` : '');
+  if (!finalUrl) {
+    throw new Error('Медиа-модель не вернула изображение.');
+  }
+
+  const elapsedSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
+  const imgFileName = `image_${Date.now()}.png`;
+  return {
+    result: {
+      cardType: 'file',
+      title: imgFileName,
+      summary: `Изображение создано моделью ${body.modelId}.`,
+      fileName: imgFileName,
+      fileExt: 'png',
+      previewImageUrl: finalUrl,
+    },
+    usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+    thinkingText: `${thinkingLog}\nИзображение готово за ${elapsedSec} сек.`,
+    telemetry: {
+      promptTokens: 0,
+      completionTokens: 0,
+      tokensPerSec: 0,
+      elapsedSec,
+    },
+  };
+}
+
+function isResponsesApiPreferredUrl(baseUrl: string): boolean {
+  return /xingchi/i.test(baseUrl);
+}
+
+function isChatCompletionsDisabledError(status: number, errorText: string): boolean {
+  if (status !== 400) return false;
+  if (/chat_completions_disabled/i.test(errorText)) return true;
+  try {
+    const parsed = JSON.parse(errorText) as {
+      code?: unknown;
+      error?: { code?: unknown; type?: unknown; message?: unknown };
+    };
+    const code = String(parsed?.code ?? parsed?.error?.code ?? '').toLowerCase();
+    const msg = String(parsed?.error?.message ?? '').toLowerCase();
+    return code === 'chat_completions_disabled' || msg.includes('chat_completions_disabled');
+  } catch {
+    return false;
+  }
+}
+
+function extractResponsesApiPayload(data: unknown): {
+  rawContent: string;
+  reasoningText: string;
+  usage: { inputTokens: number; outputTokens: number; cachedTokens: number };
+  errorMessage?: string;
+} {
+  const emptyUsage = { inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+  if (!data || typeof data !== 'object') {
+    return { rawContent: '', reasoningText: '', usage: emptyUsage };
+  }
+
+  const outer = data as Record<string, unknown>;
+  const root =
+    outer.response && typeof outer.response === 'object' && !Array.isArray(outer.response)
+      ? (outer.response as Record<string, unknown>)
+      : outer;
+
+  const errObj = root.error ?? outer.error;
+  let errorMessage: string | undefined;
+  if (errObj) {
+    if (typeof errObj === 'string') {
+      errorMessage = errObj;
+    } else if (typeof errObj === 'object') {
+      const msg = (errObj as Record<string, unknown>).message;
+      if (typeof msg === 'string' && msg.trim()) {
+        errorMessage = msg.trim();
+      }
+    }
+  }
+
+  const textParts: string[] = [];
+  const reasoningParts: string[] = [];
+
+  if (Array.isArray(root.output)) {
+    for (const item of root.output) {
+      if (!item || typeof item !== 'object') continue;
+      const outItem = item as Record<string, unknown>;
+      const itemType = String(outItem.type || '').toLowerCase();
+
+      if (itemType === 'reasoning') {
+        if (Array.isArray(outItem.summary)) {
+          for (const s of outItem.summary) {
+            if (s && typeof s === 'object' && typeof (s as Record<string, unknown>).text === 'string') {
+              const t = ((s as Record<string, unknown>).text as string).trim();
+              if (t) reasoningParts.push(t);
+            }
+          }
+        }
+        if (Array.isArray(outItem.content)) {
+          for (const c of outItem.content) {
+            if (c && typeof c === 'object' && typeof (c as Record<string, unknown>).text === 'string') {
+              const t = ((c as Record<string, unknown>).text as string).trim();
+              if (t) reasoningParts.push(t);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (typeof outItem.text === 'string' && outItem.text) {
+        textParts.push(outItem.text);
+      }
+
+      if (typeof outItem.content === 'string' && outItem.content) {
+        textParts.push(outItem.content);
+      } else if (Array.isArray(outItem.content)) {
+        for (const part of outItem.content) {
+          if (typeof part === 'string' && part) {
+            textParts.push(part);
+            continue;
+          }
+          if (!part || typeof part !== 'object') continue;
+          const p = part as Record<string, unknown>;
+          const pType = String(p.type || '').toLowerCase();
+          if (pType === 'reasoning' || pType === 'thinking' || pType === 'summary_text') {
+            if (typeof p.text === 'string' && p.text.trim()) {
+              reasoningParts.push(p.text.trim());
+            }
+            continue;
+          }
+          if (typeof p.text === 'string' && p.text) {
+            textParts.push(p.text);
+          } else if (typeof p.output_text === 'string' && p.output_text) {
+            textParts.push(p.output_text);
+          }
+        }
+      }
+    }
+  }
+
+  const directOutputText =
+    typeof root.output_text === 'string' && root.output_text
+      ? root.output_text
+      : typeof outer.output_text === 'string' && outer.output_text
+        ? outer.output_text
+        : '';
+
+  const rawContent = directOutputText || textParts.join('');
+
+  const usageObj = (root.usage ?? outer.usage) as Record<string, unknown> | undefined;
+  const inputDetails = (usageObj?.input_tokens_details ?? usageObj?.prompt_tokens_details) as
+    | Record<string, unknown>
+    | undefined;
+  const inputTokens = Number(usageObj?.input_tokens ?? usageObj?.prompt_tokens ?? 0) || 0;
+  const outputTokens = Number(usageObj?.output_tokens ?? usageObj?.completion_tokens ?? 0) || 0;
+  const cachedTokens =
+    Number(inputDetails?.cached_tokens ?? usageObj?.cached_tokens ?? 0) || 0;
+
+  return {
+    rawContent,
+    reasoningText: reasoningParts.join('\n\n').trim(),
+    usage: { inputTokens, outputTokens, cachedTokens },
+    errorMessage,
+  };
+}
+
+async function generateTextWithStream(
+  body: GenerateRequestBody,
+  apiKey: string,
+  base: string,
+  signal: AbortSignal,
+  onProgress: (payload: {
+    thinkingText: string;
+    telemetry: GenerationTelemetry;
+    partialCode?: string;
+  }) => void
+): Promise<{
+  result: GeneratedResult;
+  usage: TokenUsage;
+  thinkingText: string;
+  telemetry: GenerationTelemetry;
+}> {
+  const startTime = Date.now();
+  const systemInstruction = buildSystemInstruction(body.format);
+  const textContext = buildTextContext(body);
+
+  const imageAttachments = (body.attachments ?? []).filter(
+    (att) => att.type === 'image' && Boolean(att.content) && /^data:image\//i.test(att.content)
+  );
+
+  const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: textContext }];
+  for (const att of imageAttachments) {
+    // Only inline images that actually carry data; path-only references were
+    // already described in the text context above. Videos are never inlined.
+    userContent.push({
+      type: 'image_url',
+      image_url: { url: att.content },
+    });
+  }
+
+  const messagesPayload = [
+    { role: 'system', content: systemInstruction },
+    {
+      role: 'user',
+      content: userContent.length === 1 ? textContext : userContent,
+    },
+  ];
+
+  const chatCompletionsUrl = `${base}/chat/completions`;
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+  };
+
+  onProgress({
+    thinkingText: '',
+    telemetry: {
+      promptTokens: Math.round((systemInstruction.length + textContext.length) / 4),
+      completionTokens: 0,
+      tokensPerSec: 0,
+      elapsedSec: 0,
+      stage: 'Подключение к API-провайдеру...',
+      progressPercent: 5,
+    },
+  });
+
+  let thinkingBuffer = '';
+  let contentBuffer = '';
+  let tagBuffer = '';
+  let insideThinkTag = false;
+  let lastEmitAt = 0;
+
+  let usagePrompt = Math.round((systemInstruction.length + textContext.length) / 4);
+  let usageCompletion = 0;
+  let usageCached = 0;
+
+  const processContentChunk = (text: string) => {
+    tagBuffer += text;
+    while (tagBuffer.length > 0) {
+      if (!insideThinkTag) {
+        const openIdx = tagBuffer.indexOf('<think>');
+        if (openIdx !== -1) {
+          contentBuffer += tagBuffer.slice(0, openIdx);
+          tagBuffer = tagBuffer.slice(openIdx + '<think>'.length);
+          insideThinkTag = true;
+        } else {
+          // Keep partial '<think>' prefix safe
+          const safeLen = Math.max(0, tagBuffer.length - 7);
+          if (safeLen > 0) {
+            contentBuffer += tagBuffer.slice(0, safeLen);
+            tagBuffer = tagBuffer.slice(safeLen);
+          }
+          break;
+        }
+      } else {
+        const closeIdx = tagBuffer.indexOf('</think>');
+        if (closeIdx !== -1) {
+          thinkingBuffer += tagBuffer.slice(0, closeIdx);
+          tagBuffer = tagBuffer.slice(closeIdx + '</think>'.length);
+          insideThinkTag = false;
+        } else {
+          const safeLen = Math.max(0, tagBuffer.length - 8);
+          if (safeLen > 0) {
+            thinkingBuffer += tagBuffer.slice(0, safeLen);
+            tagBuffer = tagBuffer.slice(safeLen);
+          }
+          break;
+        }
+      }
+    }
+  };
+
+  let emittedPartialCode = false;
+
+  const emitSnapshot = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 110) return;
+    lastEmitAt = now;
+
+    const elapsedRaw = Math.max(0.1, (now - startTime) / 1000);
+    const estTokens =
+      usageCompletion > 0
+        ? usageCompletion
+        : Math.max(1, Math.round((thinkingBuffer.length + contentBuffer.length) / 3.5));
+    const tps = Number((estTokens / elapsedRaw).toFixed(1));
+    let stage = detectLiveStage(contentBuffer, thinkingBuffer.length > 0);
+
+    let progressPercent = 8;
+    if (contentBuffer.length > 10) {
+      progressPercent = Math.min(
+        95,
+        35 + Math.round(60 * (1 - Math.exp(-contentBuffer.length / 3000)))
+      );
+    } else if (thinkingBuffer.length > 0) {
+      progressPercent = Math.min(
+        34,
+        8 + Math.round(26 * (1 - Math.exp(-thinkingBuffer.length / 900)))
+      );
+    }
+
+    let partialCode: string | undefined;
+    if (!emittedPartialCode && contentBuffer.includes('"code"')) {
+      const extracted = extractPartialSceneCode(contentBuffer);
+      if (extracted) {
+        emittedPartialCode = true;
+        partialCode = extracted;
+        progressPercent = Math.max(progressPercent, 90);
+        stage = 'Сцена готова · Финализация...';
+      }
+    }
+
+    onProgress({
+      thinkingText: thinkingBuffer.trim(),
+      partialCode,
+      telemetry: {
+        promptTokens: usagePrompt,
+        completionTokens: estTokens,
+        tokensPerSec: tps,
+        elapsedSec: Number(elapsedRaw.toFixed(1)),
+        stage,
+        progressPercent,
+      },
+    });
+  };
+
+  const finalizeStreamedResult = () => {
+    // Flush remaining tagBuffer
+    if (tagBuffer) {
+      if (insideThinkTag) thinkingBuffer += tagBuffer;
+      else contentBuffer += tagBuffer;
+      tagBuffer = '';
+    }
+
+    if (!contentBuffer.trim()) {
+      throw new Error('Модель завершила поток без результата.');
+    }
+
+    const elapsedSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
+    const finalCompletionTokens =
+      usageCompletion > 0
+        ? usageCompletion
+        : Math.max(1, Math.round((thinkingBuffer.length + contentBuffer.length) / 3.5));
+
+    const usage: TokenUsage = {
+      prompt_tokens: usagePrompt,
+      completion_tokens: finalCompletionTokens,
+      cached_tokens: usageCached,
+    };
+
+    const telemetry: GenerationTelemetry = {
+      promptTokens: usage.prompt_tokens,
+      completionTokens: usage.completion_tokens,
+      tokensPerSec: Number((usage.completion_tokens / elapsedSec).toFixed(1)),
+      elapsedSec,
+      stage: 'Готово',
+      progressPercent: 100,
+    };
+
+    const result = extractGeneratedResult(contentBuffer, {
+      prompt: body.prompt,
+      linkedAudio: body.linkedAudio,
+    });
+    return {
+      result,
+      usage,
+      thinkingText: thinkingBuffer.trim(),
+      telemetry,
+    };
+  };
+
+  const runResponsesApiFlow = async () => {
+    const responsesUrl = `${base}/responses`;
+    const responsesUserContent: string | Array<Record<string, unknown>> =
+      imageAttachments.length === 0
+        ? textContext
+        : [
+            { type: 'input_text', text: textContext },
+            ...imageAttachments.map((att) => ({
+              type: 'input_image',
+              image_url: att.content,
+            })),
+          ];
+    const messagesWithoutSystem = [{ role: 'user', content: responsesUserContent }];
+
+    const responsesHeaders: Record<string, string> = {
+      ...headers,
+      'User-Agent': 'codex_cli_rs/0.1.0',
+      originator: 'codex_cli_rs',
+      'OpenAI-Beta': 'responses=experimental',
+    };
+
+    const doResponsesFetch = (stream: boolean) =>
+      providerFetch(responsesUrl, {
+        method: 'POST',
+        signal,
+        headers: responsesHeaders,
+        body: JSON.stringify({
+          model: body.modelId,
+          instructions: systemInstruction,
+          input: messagesWithoutSystem,
+          store: false,
+          stream,
+        }),
+      });
+
+    let respUpstream = await doResponsesFetch(true);
+    if (
+      !respUpstream.ok &&
+      (respUpstream.status === 400 ||
+        respUpstream.status === 405 ||
+        respUpstream.status === 422 ||
+        respUpstream.status === 501)
+    ) {
+      respUpstream = await doResponsesFetch(false);
+    }
+
+    if (!respUpstream.ok) {
+      const errText = await respUpstream.text();
+      throw new Error(`API Провайдера (${respUpstream.status}): ${errText.slice(0, 240)}`);
+    }
+
+    const respContentType = (respUpstream.headers.get('content-type') || '').toLowerCase();
+
+    // Non-streaming JSON response from /v1/responses
+    if (!respContentType.includes('text/event-stream') || !respUpstream.body) {
+      const data = (await respUpstream.json()) as unknown;
+      const extracted = extractResponsesApiPayload(data);
+      if (extracted.errorMessage && !extracted.rawContent) {
+        throw new Error(`API Провайдера: ${extracted.errorMessage.slice(0, 240)}`);
+      }
+      if (!extracted.rawContent) {
+        throw new Error('Модель вернула пустой ответ.');
+      }
+
+      const stripped = stripThinkTags(extracted.rawContent);
+      const thinkingText = [extracted.reasoningText, stripped.thinking]
+        .filter(Boolean)
+        .join('\n\n')
+        .trim();
+
+      const result = extractGeneratedResult(stripped.content, {
+        prompt: body.prompt,
+        linkedAudio: body.linkedAudio,
+      });
+      const usage: TokenUsage = {
+        prompt_tokens: extracted.usage.inputTokens,
+        completion_tokens:
+          extracted.usage.outputTokens > 0
+            ? extracted.usage.outputTokens
+            : Math.round(extracted.rawContent.length / 3.5),
+        cached_tokens: extracted.usage.cachedTokens,
+      };
+      const elapsedSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
+      const tokensPerSec =
+        usage.completion_tokens > 0 ? Number((usage.completion_tokens / elapsedSec).toFixed(1)) : 0;
+
+      return {
+        result,
+        usage,
+        thinkingText,
+        telemetry: {
+          promptTokens: usage.prompt_tokens,
+          completionTokens: usage.completion_tokens,
+          tokensPerSec,
+          elapsedSec,
+          stage: 'Готово',
+        },
+      };
+    }
+
+    // Streaming SSE response from /v1/responses
+    const reader = respUpstream.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let sseBuffer = '';
+    let receivedDeltaText = false;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+
+      const lines = sseBuffer.split(/\r?\n/);
+      sseBuffer = lines.pop() ?? '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || !line.startsWith('data:')) continue;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') continue;
+
+        let chunk: Record<string, unknown>;
+        try {
+          chunk = JSON.parse(dataStr) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+
+        const eventType = typeof chunk.type === 'string' ? chunk.type : '';
+
+        if (eventType === 'response.failed' || eventType === 'error') {
+          const payload = extractResponsesApiPayload(chunk);
+          throw new Error(
+            `API Провайдера: ${(payload.errorMessage || 'Ошибка потокового ответа Responses API').slice(0, 240)}`
+          );
+        }
+
+        if (eventType === 'response.output_text.delta' && typeof chunk.delta === 'string' && chunk.delta) {
+          receivedDeltaText = true;
+          processContentChunk(chunk.delta);
+          emitSnapshot(false);
+          continue;
+        }
+
+        if (eventType === 'response.content_part.delta') {
+          const deltaObj = chunk.delta as string | { text?: unknown } | undefined;
+          const deltaText =
+            typeof deltaObj === 'string'
+              ? deltaObj
+              : deltaObj && typeof deltaObj.text === 'string'
+                ? deltaObj.text
+                : '';
+          if (deltaText) {
+            receivedDeltaText = true;
+            processContentChunk(deltaText);
+            emitSnapshot(false);
+          }
+          continue;
+        }
+
+        if (
+          (eventType === 'response.reasoning_summary_text.delta' ||
+            eventType === 'response.reasoning_text.delta' ||
+            eventType === 'response.reasoning.delta') &&
+          typeof chunk.delta === 'string' &&
+          chunk.delta
+        ) {
+          thinkingBuffer += chunk.delta;
+          emitSnapshot(false);
+          continue;
+        }
+
+        if (eventType === 'response.output_text.done' && typeof chunk.text === 'string' && chunk.text) {
+          if (!receivedDeltaText && !contentBuffer && !tagBuffer) {
+            processContentChunk(chunk.text);
+            emitSnapshot(false);
+          }
+          continue;
+        }
+
+        if (eventType === 'response.completed' || eventType === 'response.done') {
+          const payload = extractResponsesApiPayload(chunk);
+          if (payload.usage.inputTokens > 0) usagePrompt = payload.usage.inputTokens;
+          if (payload.usage.outputTokens > 0) usageCompletion = payload.usage.outputTokens;
+          if (payload.usage.cachedTokens > 0) usageCached = payload.usage.cachedTokens;
+          if (payload.reasoningText && !thinkingBuffer) {
+            thinkingBuffer = payload.reasoningText;
+          }
+          if (!receivedDeltaText && !contentBuffer && !tagBuffer && payload.rawContent) {
+            processContentChunk(payload.rawContent);
+            emitSnapshot(false);
+          }
+          continue;
+        }
+
+        // Defensive fallback if proxy emits chat.completion-style delta over /responses
+        const choices = chunk.choices as
+          | Array<{ delta?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } }>
+          | undefined;
+        const delta = choices?.[0]?.delta;
+        if (delta) {
+          const reason = delta.reasoning_content ?? delta.reasoning;
+          if (typeof reason === 'string' && reason) {
+            thinkingBuffer += reason;
+          }
+          if (typeof delta.content === 'string' && delta.content) {
+            receivedDeltaText = true;
+            processContentChunk(delta.content);
+          }
+          emitSnapshot(false);
+        }
+      }
+    }
+
+    return finalizeStreamedResult();
+  };
+
+  if (isResponsesApiPreferredUrl(base)) {
+    return runResponsesApiFlow();
+  }
+
+  const doFetch = (opts: { stream: boolean; includeUsage: boolean; jsonFormat: boolean }) =>
+    providerFetch(chatCompletionsUrl, {
+      method: 'POST',
+      signal,
+      headers,
+      body: JSON.stringify({
+        model: body.modelId,
+        messages: messagesPayload,
+        temperature: 0.7,
+        ...(opts.stream ? { stream: true } : {}),
+        ...(opts.stream && opts.includeUsage ? { stream_options: { include_usage: true } } : {}),
+        ...(opts.jsonFormat ? { response_format: { type: 'json_object' } } : {}),
+      }),
+    });
+
+  const checkChatCompletionsDisabled = async (resCandidate: Response): Promise<boolean> => {
+    if (resCandidate.status !== 400) return false;
+    try {
+      const errTextPeek = await resCandidate.clone().text();
+      return isChatCompletionsDisabledError(resCandidate.status, errTextPeek);
+    } catch {
+      return false;
+    }
+  };
+
+  let upstream = await doFetch({ stream: true, includeUsage: true, jsonFormat: true });
+  if (await checkChatCompletionsDisabled(upstream)) {
+    return runResponsesApiFlow();
+  }
+  if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+    upstream = await doFetch({ stream: true, includeUsage: false, jsonFormat: true });
+    if (await checkChatCompletionsDisabled(upstream)) {
+      return runResponsesApiFlow();
+    }
+  }
+  if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
+    upstream = await doFetch({ stream: true, includeUsage: false, jsonFormat: false });
+    if (await checkChatCompletionsDisabled(upstream)) {
+      return runResponsesApiFlow();
+    }
+  }
+  if (!upstream.ok && (upstream.status === 400 || upstream.status === 405 || upstream.status === 422)) {
+    upstream = await doFetch({ stream: false, includeUsage: false, jsonFormat: false });
+    if (await checkChatCompletionsDisabled(upstream)) {
+      return runResponsesApiFlow();
+    }
+  }
+
+  if (!upstream.ok) {
+    const errText = await upstream.text();
+    if (isChatCompletionsDisabledError(upstream.status, errText)) {
+      return runResponsesApiFlow();
+    }
+    throw new Error(`API Провайдера (${upstream.status}): ${errText.slice(0, 240)}`);
+  }
+
+  const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+
+  // Fallback path: upstream returned non-streaming JSON
+  if (!contentType.includes('text/event-stream') || !upstream.body) {
+    const data = (await upstream.json()) as {
+      choices?: Array<{
+        message?: { content?: string; reasoning_content?: string; reasoning?: string };
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        cached_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+      };
+    };
+
+    const msg = data.choices?.[0]?.message;
+    const rawContent = msg?.content || '';
+    if (!rawContent) {
+      throw new Error('Модель вернула пустой ответ.');
+    }
+
+    const stripped = stripThinkTags(rawContent);
+    const thinkingText = [msg?.reasoning_content, msg?.reasoning, stripped.thinking]
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+
+    const result = extractGeneratedResult(stripped.content, {
+      prompt: body.prompt,
+      linkedAudio: body.linkedAudio,
+    });
+    const usage: TokenUsage = {
+      prompt_tokens: data.usage?.prompt_tokens ?? 0,
+      completion_tokens: data.usage?.completion_tokens ?? Math.round(rawContent.length / 3.5),
+      cached_tokens:
+        data.usage?.prompt_tokens_details?.cached_tokens ?? data.usage?.cached_tokens ?? 0,
+    };
+    const elapsedSec = Math.max(0.1, Number(((Date.now() - startTime) / 1000).toFixed(1)));
+    const tokensPerSec =
+      usage.completion_tokens > 0 ? Number((usage.completion_tokens / elapsedSec).toFixed(1)) : 0;
+
+    return {
+      result,
+      usage,
+      thinkingText,
+      telemetry: {
+        promptTokens: usage.prompt_tokens,
+        completionTokens: usage.completion_tokens,
+        tokensPerSec,
+        elapsedSec,
+        stage: 'Готово',
+      },
+    };
+  }
+
+  // Streaming SSE path
+  const reader = upstream.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+
+  let sseBuffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    sseBuffer += decoder.decode(value, { stream: true });
+
+    const lines = sseBuffer.split(/\r?\n/);
+    sseBuffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data:')) continue;
+      const dataStr = line.slice(5).trim();
+      if (dataStr === '[DONE]') continue;
+
+      try {
+        const chunk = JSON.parse(dataStr) as {
+          choices?: Array<{
+            delta?: {
+              content?: string;
+              reasoning_content?: string;
+              reasoning?: string;
+            };
+          }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            cached_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+          };
+        };
+
+        if (chunk.usage) {
+          if (typeof chunk.usage.prompt_tokens === 'number') {
+            usagePrompt = chunk.usage.prompt_tokens;
+          }
+          if (typeof chunk.usage.completion_tokens === 'number') {
+            usageCompletion = chunk.usage.completion_tokens;
+          }
+          const cached =
+            chunk.usage.prompt_tokens_details?.cached_tokens ?? chunk.usage.cached_tokens;
+          if (typeof cached === 'number') {
+            usageCached = cached;
+          }
+        }
+
+        const delta = chunk.choices?.[0]?.delta;
+        if (delta) {
+          const reason = delta.reasoning_content ?? delta.reasoning;
+          if (typeof reason === 'string' && reason) {
+            thinkingBuffer += reason;
+          }
+          if (typeof delta.content === 'string' && delta.content) {
+            processContentChunk(delta.content);
+          }
+          emitSnapshot(false);
+        }
+      } catch {
+        // Ignore partial or malformed keep-alive chunk
+      }
+    }
+  }
+
+  return finalizeStreamedResult();
+}
+
+// ============================================================================
+//  Headless HTML-scene renderer (Chrome DevTools Protocol -> ffmpeg)
+//
+//  Renders a generated HTML/GSAP/CSS scene frame-by-frame:
+//    1. locate a Chromium browser (Chrome / Edge) — also Puppeteer caches
+//    2. launch it headless with remote debugging on a free localhost port
+//    3. set the device metrics to the scene's exact pixel size
+//    4. for each frame, scrub the scene clock and capture a JPEG
+//    5. stream the frames into ffmpeg (image2pipe) to produce an .mp4
+//
+//  CDP is spoken over Node's built-in WebSocket, so no extra dependency is
+//  needed (no Puppeteer / Playwright install).
+// ============================================================================
+
+interface BrowserInfo {
+  path: string;
+  label: string;
+}
+
+/**
+ * Finds every installed Chromium-based browser, best candidate first.
+ *
+ * Chrome is listed before Edge on purpose: when Chrome refuses to start — a
+ * bare `spawn EPERM` is common on locked-down Windows setups — the renderer
+ * walks this whole list and falls back to Edge on its own.
+ */
+function resolveBrowserCandidates(): BrowserInfo[] {
+  const envOverride = (process.env.CHROME_PATH || process.env.BROWSER_PATH || '').trim();
+  const candidates: Array<{ p: string; label: string }> = [];
+  if (envOverride) candidates.push({ p: envOverride, label: 'CHROME_PATH' });
+
+  const win = process.platform === 'win32';
+  if (win) {
+    const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const local = process.env['LOCALAPPDATA'] || '';
+    for (const [p, label] of [
+      [path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'), 'Google Chrome'],
+      [path.join(pf86, 'Google\\Chrome\\Application\\chrome.exe'), 'Google Chrome'],
+      [local ? path.join(local, 'Google\\Chrome\\Application\\chrome.exe') : '', 'Google Chrome'],
+      [path.join(pf86, 'Microsoft\\Edge\\Application\\msedge.exe'), 'Microsoft Edge'],
+      [path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'), 'Microsoft Edge'],
+      [local ? path.join(local, 'Microsoft\\Edge\\Application\\msedge.exe') : '', 'Microsoft Edge'],
+    ] as Array<[string, string]>) {
+      if (p) candidates.push({ p, label });
+    }
+  }
+
+  // Puppeteer / Playwright cached downloads (shared mac/linux/windows layout).
+  const home = os.homedir();
+  const cacheRoots = [
+    path.join(home, '.cache', 'puppeteer', 'chrome'),
+    path.join(home, '.cache', 'ms-playwright'),
+    path.join(home, 'AppData', 'Local', 'ms-playwright'),
+  ];
+  const exeNames = win ? ['chrome.exe', 'msedge.exe'] : ['chrome', 'chromium', 'headless_shell'];
+  for (const root of cacheRoots) {
+    try {
+      if (!fs.existsSync(root)) continue;
+      const stack = [root];
+      let guard = 0;
+      while (stack.length > 0 && guard++ < 500) {
+        const dir = stack.pop()!;
+        let entries: fs.Dirent[] = [];
+        try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+        for (const e of entries) {
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) stack.push(full);
+          else if (exeNames.includes(e.name.toLowerCase())) {
+            candidates.push({ p: full, label: 'Puppeteer/Playwright download' });
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable cache dirs
+    }
+  }
+
+  const nonWin = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+  ];
+  for (const p of nonWin) candidates.push({ p, label: path.basename(p) });
+
+  const resolved: BrowserInfo[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    try {
+      if (!c.p || !fs.existsSync(c.p) || !fs.statSync(c.p).isFile()) continue;
+      const key = c.p.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      resolved.push({ path: c.p, label: c.label });
+    } catch {
+      // keep looking
+    }
+  }
+  return resolved;
+}
+
+/** Asks the OS for a free localhost TCP port. */
+function findFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => (port ? resolve(port) : reject(new Error('no free port'))));
+    });
+  });
+}
+
+/** Fetches the DevTools endpoint JSON (uses the built-in fetch). */
+async function httpGetJson(url: string, timeoutMs = 2000): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Kills a spawned process and all of its descendants (critical for Chromium on Windows). */
+function killProcessTree(proc: ReturnType<typeof spawn> | null | undefined): void {
+  if (!proc || proc.exitCode !== null) return;
+  const pid = proc.pid;
+  if (process.platform === 'win32' && typeof pid === 'number' && pid > 0) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try { proc.kill(); } catch {}
+      });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  try { proc.kill('SIGTERM'); } catch {}
+}
+
+/** Kills a process tree by pid (Windows) or the process itself. */
+function killPidTree(pid: number | null | undefined): void {
+  if (process.platform !== 'win32' || typeof pid !== 'number' || pid <= 0) return;
+  try {
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    killer.on('error', () => {});
+  } catch {
+    // best effort
+  }
+}
+
+/** Minimal CDP client over the built-in WebSocket with per-command timeouts. */
+class CdpClient {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private listeners = new Set<(method: string, params: any) => void>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev: MessageEvent) => {
+      let msg: any;
+      try { msg = JSON.parse(String(ev.data)); } catch { return; }
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject, timer } = this.pending.get(msg.id)!;
+        clearTimeout(timer);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      } else if (msg.method) {
+        for (const l of this.listeners) l(msg.method, msg.params);
+      }
+    });
+    const failAll = (reason: string) => {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
+      this.pending.clear();
+    };
+    ws.addEventListener('close', () => failAll('CDP connection closed'));
+    ws.addEventListener('error', () => failAll('CDP websocket error'));
+  }
+
+  static connect(wsUrl: string, timeoutMs = 10000): Promise<CdpClient> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const timer = setTimeout(() => {
+        try { ws.close(); } catch {}
+        reject(new Error('CDP websocket timeout'));
+      }, timeoutMs);
+      ws.addEventListener('open', () => {
+        clearTimeout(timer);
+        resolve(new CdpClient(ws));
+      });
+      ws.addEventListener('error', () => {
+        clearTimeout(timer);
+        reject(new Error('CDP websocket error'));
+      });
+    });
+  }
+
+  onEvent(fn: (method: string, params: any) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  send(
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+    timeoutMs = 20000
+  ): Promise<any> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`CDP command timeout: ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      const payload: Record<string, unknown> = { id, method, params: params || {} };
+      if (sessionId) payload.sessionId = sessionId;
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(e as Error);
+      }
+    });
+  }
+
+  close(): void {
+    try { this.ws.close(); } catch {}
+  }
+}
+
+/** Reads the port Chrome picked when launched with --remote-debugging-port=0. */
+function readDevToolsActivePort(profileDir: string): { port: number; wsPath: string } | null {
+  try {
+    const file = path.join(profileDir, 'DevToolsActivePort');
+    if (!fs.existsSync(file)) return null;
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    const port = Number((lines[0] || '').trim());
+    if (!Number.isFinite(port) || port <= 0) return null;
+    return { port, wsPath: (lines[1] || '').trim() };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Arguments every headless render browser gets.
+ *
+ * `--no-sandbox` / `--disable-setuid-sandbox` are what stop Windows from
+ * refusing the renderer's IPC (the mojo named-pipe "Access is denied" failure),
+ * and an *unique* `--user-data-dir` keeps this background browser from
+ * colliding with the Chrome/Edge window the studio is already open in — a
+ * second launch against the same profile would just hand off to the running
+ * instance and never expose a DevTools endpoint.
+ */
+function buildHeadlessArgs(opts: {
+  debugPort: number | 0;
+  profileDir: string;
+}): string[] {
+  return [
+    '--headless=new',
+    `--remote-debugging-port=${opts.debugPort}`,
+    `--user-data-dir=${opts.profileDir}`,
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-gpu',
+    '--disable-gpu-sandbox',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--hide-scrollbars',
+    '--mute-audio',
+    '--disable-extensions',
+    '--disable-background-timer-throttling',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding',
+    '--allow-file-access-from-files',
+    '--autoplay-policy=no-user-gesture-required',
+    '--force-device-scale-factor=1',
+    '--window-size=1280,720',
+    'about:blank',
+  ];
+}
+
+/**
+ * Strategies used to create the browser process, most reliable first.
+ *
+ * A bare `spawn(chrome.exe, …)` can occasionally fail with `EPERM` on restricted
+ * Windows setups, so a `cmd.exe /d /s /c` fallback (with `shell: false` and
+ * `windowsVerbatimArguments: true`) is tried after direct spawn, with
+ * `windowsHide: true` so no console window flashes on screen.
+ */
+type LaunchStrategy = {
+  label: string;
+  build(
+    exe: string,
+    browserArgs: string[]
+  ): { command: string; args: string[]; shell: boolean; windowsVerbatimArguments?: boolean };
+};
+
+/** Quotes one command-line token for cmd.exe (only when it needs it). */
+function quoteForShell(token: string): string {
+  return /[\s"^&|<>]/.test(token) ? `"${token.replace(/"/g, '""')}"` : token;
+}
+
+const LAUNCH_STRATEGIES: LaunchStrategy[] = [
+  {
+    label: 'прямой spawn',
+    build: (exe, browserArgs) => ({ command: exe, args: browserArgs, shell: false }),
+  },
+  ...(process.platform === 'win32'
+    ? [
+        {
+          label: 'cmd.exe /c',
+          build: (exe: string, browserArgs: string[]) => ({
+            command: 'cmd.exe',
+            args: [
+              '/d',
+              '/s',
+              '/c',
+              `"${[quoteForShell(exe), ...browserArgs.map(quoteForShell)].join(' ')}"`,
+            ],
+            shell: false,
+            windowsVerbatimArguments: true,
+          }),
+        } satisfies LaunchStrategy,
+      ]
+    : []),
+];
+
+/**
+ * Builds the `spawn()` options for one launch.
+ *
+ * stderr is deliberately redirected into a real file instead of `'pipe'`:
+ * creating a pipe requires a named-pipe handle, which restricted Windows
+ * environments refuse with `EPERM` — and that failure happens synchronously
+ * inside `spawn()`, so the browser never even starts. A file handle works
+ * everywhere and keeps the crash output readable afterwards.
+ */
+function buildLaunchSpawnOptions(stderrPath: string): {
+  options: import('child_process').SpawnOptions;
+  close: () => void;
+} {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(stderrPath, 'w');
+  } catch {
+    fd = null;
+  }
+  const options: import('child_process').SpawnOptions = {
+    stdio: fd === null ? 'ignore' : ['ignore', 'ignore', fd],
+    windowsHide: true,
+    detached: false,
+  };
+  return {
+    options,
+    close: () => {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    },
+  };
+}
+
+/**
+ * Optional Chromium drivers. When `puppeteer`/`playwright` happens to be
+ * installed we prefer asking it for its own bundled browser, because that copy
+ * is known to work with the installed driver version. They are NOT required:
+ * the CDP path below works with a system Chrome/Edge and zero extra packages.
+ */
+async function resolveDriverBrowserPath(): Promise<BrowserInfo | null> {
+  for (const pkg of ['puppeteer', 'puppeteer-core', 'playwright', 'playwright-core']) {
+    try {
+      const mod: any = await import(/* @vite-ignore */ pkg);
+      const exec: string | undefined =
+        (typeof mod?.executablePath === 'function' ? mod.executablePath() : undefined) ||
+        (typeof mod?.default?.executablePath === 'function' ? mod.default.executablePath() : undefined) ||
+        (typeof mod?.chromium?.executablePath === 'function' ? mod.chromium.executablePath() : undefined) ||
+        (typeof mod?.default?.chromium?.executablePath === 'function'
+          ? mod.default.chromium.executablePath()
+          : undefined);
+      if (exec && fs.existsSync(exec)) {
+        return { path: exec, label: `${pkg} (собственный Chromium)` };
+      }
+    } catch {
+      // Package not installed — that is the normal case and costs nothing.
+    }
+  }
+  return null;
+}
+
+/** One launch attempt; resolves with a live CDP client or with a real reason. */
+async function tryLaunchHeadless(
+  browser: BrowserInfo,
+  profileDir: string,
+  autoPort: boolean,
+  strategy: LaunchStrategy
+): Promise<{ ok: true; child: ReturnType<typeof spawn>; cdp: CdpClient; port: number } | { ok: false; error: string }> {
+  // A fresh profile per attempt: reusing one after a failed start would make
+  // the second attempt inherit the first one's broken state.
+  const attemptProfile = fs.mkdtempSync(path.join(profileDir, 'p-'));
+  const requestedPort = autoPort ? 0 : await findFreePort();
+  const browserArgs = buildHeadlessArgs({ debugPort: requestedPort, profileDir: attemptProfile });
+  const stderrPath = path.join(attemptProfile, 'browser-stderr.log');
+
+  const readStderr = (): string => {
+    try {
+      return fs.readFileSync(stderrPath, 'utf8').slice(-4000);
+    } catch {
+      return '';
+    }
+  };
+
+  let exited = false;
+  let exitedAt = 0;
+  let exitInfo = '';
+  let spawnFailed = false;
+  let child: ReturnType<typeof spawn> | null = null;
+  const { command, args, shell, windowsVerbatimArguments } = strategy.build(browser.path, browserArgs);
+  const spawnOptions = buildLaunchSpawnOptions(stderrPath);
+  try {
+    child = spawn(command, args, {
+      ...spawnOptions.options,
+      shell,
+      ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+  } catch (e) {
+    spawnOptions.close();
+    return {
+      ok: false,
+      error: `[${strategy.label}] не удалось создать процесс: ${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+
+  // The fd can be released as soon as the process owns the (inherited) handle.
+  spawnOptions.close();
+
+  child.on('error', (e: Error) => {
+    exited = true;
+    exitedAt = Date.now();
+    spawnFailed = true;
+    exitInfo = `spawn error: ${(e as NodeJS.ErrnoException).code || ''} ${e.message}`.trim();
+  });
+  child.on('exit', (code, signal) => {
+    exited = true;
+    exitedAt = Date.now();
+    exitInfo = `процесс завершился (код ${code ?? '?'}${signal ? `, сигнал ${signal}` : ''})`;
+  });
+
+  // A wrapper (`cmd.exe` / the shell) can exit while the browser it started is
+  // still alive, and a launcher can also report a non-zero code for a browser
+  // that did come up. So an exit is not treated as fatal on its own: DevTools
+  // is polled for a short grace period first.
+  const EXIT_GRACE_MS = 3000;
+  const isFatalStderr = (s: string): boolean =>
+    /FATAL:|Check failed|not recognized as an internal or external command|is not recognized/i.test(s);
+
+  const deadline = Date.now() + 30000;
+  let port = requestedPort;
+  while (Date.now() < deadline) {
+    const stderr = readStderr();
+    if (exited) {
+      // A spawn error means no process ever existed; a crash signature means
+      // the browser died on startup. Neither can recover by waiting.
+      if (spawnFailed || isFatalStderr(stderr) || Date.now() - exitedAt > EXIT_GRACE_MS) {
+        killProcessTree(child);
+        const hint =
+          /Access is denied|platform_channel|mojo/i.test(stderr)
+            ? ' Похоже, системе запрещён IPC-канал браузера: помогите флагами --no-sandbox либо запустите студию от имени пользователя с обычными правами.'
+            : '';
+        return {
+          ok: false,
+          error: `[${strategy.label}] ${exitInfo}${hint}${stderr ? ` :: ${stderr.slice(-500)}` : ''}`,
+        };
+      }
+    }
+
+    await new Promise((r) => setTimeout(r, 250));
+
+    // With --remote-debugging-port=0 Chrome publishes the real port in the
+    // profile's DevToolsActivePort file.
+    if (autoPort) {
+      const active = readDevToolsActivePort(attemptProfile);
+      if (active) port = active.port;
+    }
+    if (!port) continue;
+
+    try {
+      const ver = (await httpGetJson(`http://127.0.0.1:${port}/json/version`)) as {
+        webSocketDebuggerUrl?: string;
+      };
+      if (ver?.webSocketDebuggerUrl) {
+        const cdp = await CdpClient.connect(ver.webSocketDebuggerUrl);
+        return { ok: true, child, cdp, port };
+      }
+    } catch (e) {
+      // Keep polling until the deadline: the endpoint is often up before the
+      // first successful fetch after a cold start.
+      if (/ENOENT|EACCES/i.test(e instanceof Error ? e.message : '')) {
+        killProcessTree(child);
+        return { ok: false, error: `[${strategy.label}] ${e instanceof Error ? e.message : String(e)}` };
+      }
+    }
+  }
+
+  killProcessTree(child);
+  return {
+    ok: false,
+    error: `[${strategy.label}] DevTools не ответил за 30 с${readStderr() ? ` :: ${readStderr().slice(-500)}` : ''}`,
+  };
+}
+
+/**
+ * Launches the browser and waits for its DevTools endpoint.
+ *
+ * Walks every installed Chromium (Chrome first, then Edge), and for each one
+ * walks the launch strategies above, then the port modes. A `spawn EPERM` on
+ * Chrome therefore no longer ends the render: the next combination is tried,
+ * and Edge usually comes up without complaint.
+ */
+async function launchHeadlessBrowser(
+  browsers: BrowserInfo[],
+  profileDir: string
+): Promise<{ child: ReturnType<typeof spawn>; cdp: CdpClient; port: number; browser: BrowserInfo }> {
+  if (!fs.existsSync(profileDir)) fs.mkdirSync(profileDir, { recursive: true });
+
+  const portModes: Array<{ label: string; autoPort: boolean }> = [
+    { label: 'фиксированный отладочный порт', autoPort: false },
+    { label: 'авто-порт (--remote-debugging-port=0)', autoPort: true },
+  ];
+
+  const failures: string[] = [];
+  for (const browser of browsers) {
+    for (const strategy of LAUNCH_STRATEGIES) {
+      for (const mode of portModes) {
+        const result = await tryLaunchHeadless(browser, profileDir, mode.autoPort, strategy);
+        if (result.ok) {
+          console.log(
+            `[render] headless-браузер запущен (${browser.label} · запуск ${strategy.label} · ${mode.label} · порт ${result.port})`
+          );
+          return { child: result.child, cdp: result.cdp, port: result.port, browser };
+        }
+        failures.push(`${browser.label} · ${strategy.label} · ${mode.label}: ${result.error}`);
+      }
+    }
+  }
+
+  throw new Error(
+    `Не удалось запустить headless-браузер. Перебраны все варианты: ${failures.join(' | ')}. ` +
+      'Проверьте, что Chrome или Edge запускается вручную, и при необходимости задайте путь в переменной CHROME_PATH.'
+  );
+}
+
+/**
+ * Injected before any scene script runs.
+ *
+ * Scenes produced by the studio normally use GSAP or CSS/Web-Animations. To
+ * capture a deterministic frame we must be able to freeze and scrub the clock:
+ *   - `window.__setTime(sec)` is honoured when the scene defines it
+ *   - otherwise GSAP's global timeline is paused and seeked
+ *   - otherwise every Web Animation is paused and seeked
+ * `window.__renderReady` lets the host wait until fonts/assets settled.
+ */
+const RENDER_BRIDGE_SCRIPT = `
+(function () {
+  window.__renderReady = false;
+  window.__virtualRenderTimeSec = 0;
+
+  // Capture any scene-generated Web Audio API SFX into an OfflineAudioContext so they
+  // can be rendered synchronously alongside frames and muxed into the final MP4.
+  var capturedOfflineCtx = null;
+  var sfxNodeCount = 0;
+  var NativeOfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  var NativeAudioCtx = window.AudioContext || window.webkitAudioContext;
+
+  function ensureCapturedOfflineCtx() {
+    if (capturedOfflineCtx) return capturedOfflineCtx;
+    if (!NativeOfflineCtx) return null;
+    var targetSec = Math.max(
+      Number(window.__renderTargetDurationSec) || 15,
+      Number(window.__sceneDuration) || 0,
+      30
+    );
+    targetSec = Math.min(120, Math.max(1, targetSec));
+    capturedOfflineCtx = new NativeOfflineCtx(2, Math.ceil(targetSec * 44100), 44100);
+    return capturedOfflineCtx;
+  }
+
+  function createVirtualAudioContext() {
+    var offline = ensureCapturedOfflineCtx();
+    if (!offline) {
+      return NativeAudioCtx ? new NativeAudioCtx() : null;
+    }
+    var origCreateOsc = offline.createOscillator ? offline.createOscillator.bind(offline) : null;
+    var origCreateBuf = offline.createBufferSource ? offline.createBufferSource.bind(offline) : null;
+    var wrapNodeStart = function (node) {
+      if (node && typeof node.start === 'function') {
+        var origStart = node.start.bind(node);
+        node.start = function () {
+          sfxNodeCount++;
+          if (arguments.length === 0 || arguments[0] === undefined) {
+            return origStart(window.__virtualRenderTimeSec || 0);
+          }
+          return origStart.apply(node, arguments);
+        };
+      }
+      return node;
+    };
+
+    var wrapper = {
+      sampleRate: offline.sampleRate,
+      destination: offline.destination,
+      listener: offline.listener,
+      get currentTime() {
+        return Number(window.__virtualRenderTimeSec) || 0;
+      },
+      get state() {
+        return 'running';
+      },
+      resume: function () { return Promise.resolve(); },
+      suspend: function () { return Promise.resolve(); },
+      close: function () { return Promise.resolve(); },
+      createGain: function () { return offline.createGain(); },
+      createBiquadFilter: function () { return offline.createBiquadFilter(); },
+      createDelay: function (maxDelay) { return offline.createDelay(maxDelay); },
+      createDynamicsCompressor: function () { return offline.createDynamicsCompressor(); },
+      createStereoPanner: function () {
+        return offline.createStereoPanner ? offline.createStereoPanner() : offline.createGain();
+      },
+      createPanner: function () { return offline.createPanner(); },
+      createWaveShaper: function () { return offline.createWaveShaper(); },
+      createConvolver: function () { return offline.createConvolver(); },
+      createAnalyser: function () { return offline.createAnalyser(); },
+      createChannelSplitter: function (n) { return offline.createChannelSplitter(n); },
+      createChannelMerger: function (n) { return offline.createChannelMerger(n); },
+      createPeriodicWave: function (r, i, c) { return offline.createPeriodicWave(r, i, c); },
+      createBuffer: function (ch, len, sr) { return offline.createBuffer(ch, len, sr); },
+      decodeAudioData: function (ab, ok, err) { return offline.decodeAudioData(ab, ok, err); },
+      createOscillator: function () {
+        sfxNodeCount++;
+        return origCreateOsc ? wrapNodeStart(origCreateOsc()) : null;
+      },
+      createBufferSource: function () {
+        sfxNodeCount++;
+        return origCreateBuf ? wrapNodeStart(origCreateBuf()) : null;
+      },
+      createMediaElementSource: function () {
+        return offline.createGain();
+      },
+      createConstantSource: function () {
+        sfxNodeCount++;
+        return offline.createConstantSource ? wrapNodeStart(offline.createConstantSource()) : offline.createGain();
+      },
+      addEventListener: function () {},
+      removeEventListener: function () {}
+    };
+    return wrapper;
+  }
+
+  if (NativeOfflineCtx) {
+    var ShimmedAudioContext = function () {
+      return createVirtualAudioContext();
+    };
+    if (NativeAudioCtx && NativeAudioCtx.prototype) {
+      ShimmedAudioContext.prototype = NativeAudioCtx.prototype;
+    }
+    window.AudioContext = ShimmedAudioContext;
+    if ('webkitAudioContext' in window || NativeAudioCtx) {
+      window.webkitAudioContext = ShimmedAudioContext;
+    }
+  }
+
+  window.__exportCapturedSfxWav = function (maxDurationSec) {
+    if (!capturedOfflineCtx || sfxNodeCount === 0) {
+      return Promise.resolve(null);
+    }
+    return capturedOfflineCtx
+      .startRendering()
+      .then(function (rendered) {
+        var sr = rendered.sampleRate || 44100;
+        var channels = Math.min(2, rendered.numberOfChannels || 1);
+        var limitSec = Number(maxDurationSec) > 0 ? Math.min(120, Number(maxDurationSec)) : rendered.duration;
+        var totalSamples = Math.min(rendered.length, Math.max(1, Math.ceil(limitSec * sr)));
+        var ch0 = rendered.getChannelData(0);
+        var ch1 = channels > 1 ? rendered.getChannelData(1) : ch0;
+
+        var peak = 0;
+        for (var i = 0; i < totalSamples; i++) {
+          var a0 = Math.abs(ch0[i]);
+          var a1 = Math.abs(ch1[i]);
+          if (a0 > peak) peak = a0;
+          if (a1 > peak) peak = a1;
+        }
+        if (peak < 1e-5) return null;
+
+        var dataBytes = totalSamples * 4;
+        var buffer = new ArrayBuffer(44 + dataBytes);
+        var view = new DataView(buffer);
+        function writeStr(off, s) {
+          for (var j = 0; j < s.length; j++) view.setUint8(off + j, s.charCodeAt(j));
+        }
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 2, true);
+        view.setUint32(24, sr, true);
+        view.setUint32(28, sr * 4, true);
+        view.setUint16(32, 4, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+
+        var offset = 44;
+        for (var k = 0; k < totalSamples; k++) {
+          var l = Math.max(-1, Math.min(1, ch0[k]));
+          var r = Math.max(-1, Math.min(1, ch1[k]));
+          view.setInt16(offset, l < 0 ? l * 0x8000 : l * 0x7fff, true);
+          view.setInt16(offset + 2, r < 0 ? r * 0x8000 : r * 0x7fff, true);
+          offset += 4;
+        }
+
+        var bytes = new Uint8Array(buffer);
+        var chunks = [];
+        for (var pos = 0; pos < bytes.length; pos += 0x8000) {
+          chunks.push(String.fromCharCode.apply(null, bytes.subarray(pos, pos + 0x8000)));
+        }
+        return {
+          base64: btoa(chunks.join('')),
+          durationSec: totalSamples / sr
+        };
+      })
+      .catch(function () {
+        return null;
+      });
+  };
+
+  // The scene may declare its own length (window.__sceneDuration = 70.9). Keep
+  // that declaration as a floor instead of clobbering it, so a scene with
+  // endless tweens is not mistaken for a 0-second clip.
+  var declaredDuration = 0;
+  try {
+    Object.defineProperty(window, '__sceneDuration', {
+      configurable: true,
+      enumerable: true,
+      get: function () { return declaredDuration; },
+      set: function (v) {
+        var n = Number(v);
+        if (isFinite(n) && n > declaredDuration) declaredDuration = n;
+      }
+    });
+  } catch (e) {
+    window.__sceneDuration = 0;
+  }
+
+  function collectAnimations() {
+    try { return document.getAnimations ? document.getAnimations() : []; } catch (e) { return []; }
+  }
+
+  function collectMedia() {
+    try { return document.querySelectorAll('video, audio'); } catch (e) { return []; }
+  }
+
+  /** Freezes every <audio>/<video> at tSec so their clock cannot drift while frames are captured. */
+  function freezeMediaAt(tSec) {
+    var media = collectMedia();
+    for (var i = 0; i < media.length; i++) {
+      try {
+        var m = media[i];
+        m.pause();
+        var d = m.duration;
+        m.currentTime = isFinite(d) && d > 0 ? Math.min(tSec, Math.max(0, d - 0.02)) : tSec;
+      } catch (e) {}
+    }
+  }
+
+  window.__seekScene = function (tSec) {
+    window.__virtualRenderTimeSec = Math.max(0, Number(tSec) || 0);
+    // 0. Stop the voiceover/video clock first: a playing element would advance
+    //    on its own and make the captured frames non-deterministic.
+    freezeMediaAt(tSec);
+
+    // 1. Scene-provided hook wins (the generator may define it).
+    if (typeof window.__setTime === 'function') {
+      try { window.__setTime(tSec); freezeMediaAt(tSec); return 'hook'; } catch (e) {}
+    }
+
+    // 2. Scene-provided audio/timeline bridge (window.__sceneAudio.seek).
+    var sceneAudio = window.__sceneAudio;
+    if (sceneAudio && typeof sceneAudio.seek === 'function') {
+      try { sceneAudio.seek(tSec); freezeMediaAt(tSec); return 'sceneAudio'; } catch (e) {}
+    }
+
+    // 3. GSAP global timeline + any CSS/Web Animations running alongside it.
+    var g = window.gsap;
+    var usedGsap = false;
+    if (g && g.globalTimeline) {
+      try {
+        g.globalTimeline.pause();
+        g.globalTimeline.time(tSec, false);
+        usedGsap = true;
+      } catch (e) {}
+    }
+
+    // 4. Web Animations (CSS @keyframes / transitions included).
+    var anims = collectAnimations();
+    for (var i = 0; i < anims.length; i++) {
+      try {
+        anims[i].pause();
+        anims[i].currentTime = tSec * 1000;
+      } catch (e) {}
+    }
+
+    // Flush style/layout synchronously so Chromium captures the exact frame.
+    try { if (document.body) void document.body.offsetHeight; } catch (e) {}
+    freezeMediaAt(tSec);
+    return (usedGsap ? 'gsap+' : '') + 'waapi:' + anims.length;
+  };
+
+  window.__measureSceneDuration = function () {
+    var max = declaredDuration;
+    var globals = [window.DUR, window.SCENE_DURATION, window.TOTAL_DURATION, window.VIDEO_DURATION];
+    for (var gi = 0; gi < globals.length; gi++) {
+      var gv = Number(globals[gi]);
+      if (isFinite(gv) && gv > max && gv <= 120) max = gv;
+    }
+
+    try {
+      var durEls = document.querySelectorAll('[data-duration]');
+      for (var di = 0; di < durEls.length; di++) {
+        var dv = Number(durEls[di].getAttribute('data-duration'));
+        if (isFinite(dv) && dv > max && dv <= 120) max = dv;
+      }
+    } catch (e0) {}
+
+    var g = window.gsap;
+    if (g && g.globalTimeline) {
+      try {
+        var d = g.globalTimeline.totalDuration();
+        if (isFinite(d) && d > max && d <= 120) {
+          max = d;
+        } else if (typeof g.globalTimeline.getChildren === 'function') {
+          // Walk individual tweens/timelines so a single repeat:-1 ambient pulse
+          // never turns totalDuration() into Infinity and hides the real scene length.
+          var children = g.globalTimeline.getChildren(true, true, true);
+          for (var ci = 0; ci < children.length; ci++) {
+            var ch = children[ci];
+            if (!ch) continue;
+            var rep = typeof ch.repeat === 'function' ? ch.repeat() : 0;
+            var start = typeof ch.startTime === 'function' ? Number(ch.startTime()) : 0;
+            var td = typeof ch.totalDuration === 'function' ? Number(ch.totalDuration()) : 0;
+            var single = typeof ch.duration === 'function' ? Number(ch.duration()) : 0;
+            var end = rep === -1 || !isFinite(td) || td > 120
+              ? (isFinite(start) ? Math.max(0, start) : 0) + (isFinite(single) && single <= 120 ? single : 0)
+              : (isFinite(start) ? Math.max(0, start) : 0) + td;
+            if (isFinite(end) && end > max && end <= 120) max = end;
+          }
+        }
+      } catch (e) {}
+    }
+
+    var anims = collectAnimations();
+    for (var i = 0; i < anims.length; i++) {
+      try {
+        var e = anims[i].effect;
+        var timing = e && e.getComputedTiming ? e.getComputedTiming() : null;
+        if (!timing) continue;
+        var end = isFinite(timing.endTime) && timing.endTime > 0 ? timing.endTime / 1000 : 0;
+        if (end > max && end <= 120) {
+          max = end;
+        } else if (!isFinite(timing.endTime)) {
+          var iterDur = Number(timing.duration);
+          if (isFinite(iterDur) && iterDur > 0 && iterDur / 1000 <= 120) {
+            max = Math.max(max, iterDur / 1000);
+          }
+        }
+      } catch (e2) {}
+    }
+
+    var media = collectMedia();
+    for (var j = 0; j < media.length; j++) {
+      try {
+        var md = media[j].duration;
+        if (isFinite(md) && md > max && md <= 120) max = md;
+      } catch (e3) {}
+    }
+    declaredDuration = max;
+    return max;
+  };
+
+  function ready() {
+    window.__renderReady = true;
+  }
+  if (document.readyState === 'complete') setTimeout(ready, 60);
+  else window.addEventListener('load', function () { setTimeout(ready, 60); }, { once: true });
+  // Safety net: never block the host longer than 8s on a stubborn page.
+  setTimeout(ready, 8000);
+})();
+`;
+
+interface ResolvedAudioTrackInput {
+  id: string;
+  path: string;
+  startSec: number;
+  volume: number;
+  durationSec: number;
+}
+
+interface SceneRenderOptions {
+  html: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  outputPath: string;
+  /** Legacy single audio track path (used only when audioTracks is empty). */
+  audioInputPath: string | null;
+  audioDurationSec?: number;
+  /** Multi-track audio placements mixed with ffmpeg adelay + amix. */
+  audioTracks?: ResolvedAudioTrackInput[];
+  /** Custom volume (0..2) for embedded Web Audio SFX captured from scene HTML. */
+  sfxVolume?: number;
+  signal: AbortSignal;
+  onRegisterProcess?: (killFn: () => void) => void;
+  onProgress: (p: { percent: number; renderedFrames: number; totalFrames: number; stage: string }) => void;
+}
+
+/** Resolves the ffmpeg binary, honouring FFMPEG_PATH. */
+function resolveFfmpegExecutable(): string {
+  const override = (process.env.FFMPEG_PATH || '').trim();
+  if (override && fs.existsSync(override)) return override;
+  return 'ffmpeg';
+}
+
+/**
+ * Reads a media file's duration in seconds using ffmpeg's stderr header
+ * (no ffprobe dependency — the studio only requires ffmpeg to be installed).
+ * Returns 0 when the duration cannot be determined.
+ */
+async function resolveMediaDurationSec(filePath: string): Promise<number> {
+  return new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    const finish = (sec: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(sec);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish(0);
+    }, 10000);
+    try {
+      child = spawn(resolveFfmpegExecutable(), ['-hide_banner', '-i', filePath], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      });
+    } catch {
+      finish(0);
+      return;
+    }
+    const done = () => {
+      const m = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(out);
+      if (!m) {
+        finish(0);
+        return;
+      }
+      finish(Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]));
+    };
+    child.stderr?.on('data', (c: Buffer) => {
+      out = (out + c.toString('utf8')).slice(-8000);
+    });
+    child.on('error', () => finish(0));
+    child.on('close', done);
+  });
+}
+
+/**
+ * Renders an HTML scene to an .mp4 by screenshotting each frame in headless
+ * Chromium and piping the JPEGs into ffmpeg.
+ */
+async function renderHtmlSceneToMp4(
+  opts: SceneRenderOptions
+): Promise<{ durationSec: number; frames: number; framesToRender: number; capturedSfx?: boolean }> {
+  const {
+    html,
+    width,
+    height,
+    fps,
+    durationSec,
+    outputPath,
+    audioInputPath,
+    signal,
+    onProgress,
+  } = opts;
+
+  // Honest frame count: the whole requested duration is captured at 1/fps
+  // steps. There is deliberately NO frame cap here — capping frames is what
+  // squeezed a 78-second scene into a 2-second clip before.
+  const totalFrames = Math.max(1, Math.ceil(durationSec * fps));
+
+  // Every installed Chromium, best first (Chrome, then Edge, then a
+  // puppeteer/playwright download when one happens to be present). The launch
+  // helper walks this list, so a Chrome `spawn EPERM` falls through to Edge.
+  const browsers = resolveBrowserCandidates();
+  const driverBrowser = await resolveDriverBrowserPath();
+  if (driverBrowser) browsers.unshift(driverBrowser);
+  if (browsers.length === 0) {
+    throw new Error(
+      'Не найден Chrome или Edge для покадрового рендера HTML-сцены. ' +
+        'Установите Google Chrome либо задайте путь в переменной CHROME_PATH.'
+    );
+  }
+
+  // ---- scene file + isolated browser profile in a temp dir ----
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-render-'));
+  const scenePath = path.join(tempDir, 'scene.html');
+  const profileDir = path.join(tempDir, 'profile');
+  fs.mkdirSync(profileDir, { recursive: true });
+
+  // Inject the bridge as the very first script so it exists before scene code.
+  const bridgeTag = `<script>window.__renderTargetDurationSec = ${Math.max(1, Math.min(120, durationSec))};${RENDER_BRIDGE_SCRIPT}</script>`;
+  // Ensure headless file:// render resolves any /api/media?path=... URL against local server directly
+  let documentHtml = html.replace(
+    /(?:https?:\/\/[^"'\s<>]+)?\/api\/media\?path=/gi,
+    `http://127.0.0.1:${activeListenPort}/api/media?path=`
+  );
+  if (/<head[^>]*>/i.test(documentHtml)) {
+    documentHtml = documentHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeTag}`);
+  } else if (/<html[^>]*>/i.test(documentHtml)) {
+    documentHtml = documentHtml.replace(/<html[^>]*>/i, (m) => `${m}\n<head>${bridgeTag}</head>`);
+  } else {
+    documentHtml = `<head>${bridgeTag}</head>` + documentHtml;
+  }
+  // Scene code frequently ends with a bare `</body>`-less tail; Chromium
+  // tolerates that, so nothing else is rewritten here.
+  fs.writeFileSync(scenePath, documentHtml, 'utf8');
+
+  const cleanup = () => {
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+  };
+
+  let child: ReturnType<typeof spawn> | null = null;
+  let cdp: CdpClient | null = null;
+  let browserPid: number | null = null;
+  let ffmpeg: ReturnType<typeof spawn> | null = null;
+  let ffmpegErr = '';
+  const cleanupAll = () => {
+    // When the browser was started through a wrapper (cmd.exe / the shell), the
+    // wrapper's pid is long gone and killing it would leave Chromium orphaned.
+    // Browser.close over CDP shuts the real browser down in every mode; the
+    // socket is closed only after the command has had a moment to flush.
+    const cdpRef = cdp;
+    if (cdpRef) {
+      void cdpRef
+        .send('Browser.close', {}, undefined, 1500)
+        .catch(() => {})
+        .finally(() => {
+          try { cdpRef.close(); } catch {}
+        });
+    }
+    killPidTree(browserPid);
+    killProcessTree(child);
+    killProcessTree(ffmpeg);
+    cleanup();
+    // Retry delayed temp dir cleanup on Windows if Chromium held a file lock briefly.
+    if (fs.existsSync(tempDir)) {
+      setTimeout(() => {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      }, 600);
+    }
+  };
+
+  // Let the cancel endpoint kill running Chromium/FFmpeg immediately even mid-frame.
+  opts.onRegisterProcess?.(cleanupAll);
+
+  try {
+    const launched = await launchHeadlessBrowser(browsers, profileDir);
+    child = launched.child;
+    cdp = launched.cdp;
+    if (signal.aborted) throw new Error('aborted');
+
+    // Ask the browser for its real process id so cleanup stays reliable even
+    // when the launch strategy went through a wrapper process.
+    try {
+      const sysInfo = (await cdp.send('SystemInfo.getProcessInfo', {}, undefined, 5000)) as {
+        processInfo?: Array<{ type?: string; id?: number }>;
+      };
+      const browserProc = sysInfo?.processInfo?.find((p) => p?.type === 'browser');
+      if (typeof browserProc?.id === 'number' && browserProc.id > 0) browserPid = browserProc.id;
+    } catch {
+      // Older engines may not expose SystemInfo; Browser.close above plus the
+      // taskkill of the child tree still cover the normal case.
+    }
+
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    // Fixed viewport = exactly the requested pixel size (1080x1920 for 9:16).
+    await cdp.send(
+      'Emulation.setDeviceMetricsOverride',
+      { width, height, deviceScaleFactor: 1, mobile: false },
+      sessionId
+    );
+
+    // Wait for the page's load event before touching the scene.
+    let loadFired = false;
+    const offLoad = cdp.onEvent((method) => {
+      if (method === 'Page.loadEventFired') loadFired = true;
+    });
+    await cdp.send('Page.navigate', { url: `file:///${scenePath.replace(/\\/g, '/')}` }, sessionId);
+    for (let i = 0; i < 100 && !loadFired; i++) {
+      if (signal.aborted) throw new Error('aborted');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    offLoad();
+
+    // Let the bridge flag readiness (fonts, first paint, CDN scripts).
+    for (let i = 0; i < 90; i++) {
+      if (signal.aborted) throw new Error('aborted');
+      const probe = await cdp.send(
+        'Runtime.evaluate',
+        { expression: 'Boolean(window.__renderReady)', returnByValue: true },
+        sessionId
+      );
+      if (probe?.result?.value === true) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    // Prime every <audio>/<video> the scene embedded: a muted play/pause warms the decoder.
+    try {
+      await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `(function () {
+            var done = [];
+            var media = document.querySelectorAll('video, audio');
+            for (var i = 0; i < media.length; i++) {
+              try {
+                var m = media[i];
+                var wasMuted = m.muted;
+                m.muted = true;
+                var p = m.play();
+                if (p && p.then) {
+                  done.push(p.then(function () { try { m.pause(); m.currentTime = 0; m.muted = wasMuted; } catch (e) {} })
+                                .catch(function () { try { m.muted = wasMuted; } catch (e) {} }));
+                }
+              } catch (e) {}
+            }
+            return done.length;
+          })()`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId
+      );
+    } catch {
+      // Media priming is best-effort.
+    }
+
+    let sceneDuration = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise((r) => setTimeout(r, 200));
+      try {
+        const measured = await cdp.send(
+          'Runtime.evaluate',
+          {
+            expression: '(typeof window.__measureSceneDuration === "function" ? window.__measureSceneDuration() : 0)',
+            returnByValue: true,
+          },
+          sessionId,
+          10000
+        );
+        const value = Number(measured?.result?.value);
+        if (Number.isFinite(value) && value > sceneDuration) sceneDuration = value;
+      } catch {
+        // Fall through with whatever duration we have so far.
+      }
+      if (sceneDuration >= 1) break;
+    }
+
+    const requested = Math.max(1, Math.min(120, durationSec));
+    const measuredScene = Math.max(0, Math.min(sceneDuration, 120));
+    const effectiveDuration = Math.max(requested, measuredScene);
+    const framesToRender = Math.max(totalFrames, Math.ceil(effectiveDuration * fps));
+
+    onProgress({
+      percent: 2,
+      renderedFrames: 0,
+      totalFrames: framesToRender,
+      stage: `Браузер готов (${launched.browser.label} · ${width}×${height}) · ${effectiveDuration.toFixed(1)}с (${framesToRender} кадров)`,
+    });
+
+    const framesFile = path.join(tempDir, 'frames.jpgstream');
+    const framesFd = fs.openSync(framesFile, 'w');
+
+    const progressEvery = Math.max(1, Math.floor(fps / 2));
+    let lastCaptureError = '';
+
+    const captureFrame = async (tSec: number): Promise<void> => {
+      await cdp!.send(
+        'Runtime.evaluate',
+        {
+          expression: `window.__seekScene(${tSec}); new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(function () { resolve(true); }); }); })`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId,
+        15000
+      );
+      const shot = await cdp!.send(
+        'Page.captureScreenshot',
+        { format: 'jpeg', quality: 88, captureBeyondViewport: false, fromSurface: true },
+        sessionId,
+        30000
+      );
+      fs.writeSync(framesFd, Buffer.from(shot.data as string, 'base64'));
+    };
+
+    let captured = 0;
+    for (let frame = 0; frame < framesToRender; frame++) {
+      if (signal.aborted) throw new Error('aborted');
+      const tSec = frame / fps;
+      try {
+        await captureFrame(tSec);
+      } catch (err) {
+        if (signal.aborted) throw err;
+        lastCaptureError = err instanceof Error ? err.message : String(err);
+        try {
+          await new Promise((r) => setTimeout(r, 120));
+          await captureFrame(tSec);
+        } catch {
+          const fallback = await cdp.send(
+            'Page.captureScreenshot',
+            { format: 'jpeg', quality: 80, captureBeyondViewport: false },
+            sessionId,
+            30000
+          );
+          fs.writeSync(framesFd, Buffer.from(fallback.data as string, 'base64'));
+        }
+      }
+      captured++;
+
+      if (frame % progressEvery === 0 || frame === framesToRender - 1) {
+        const pct = Math.min(92, Math.max(3, Math.round((captured / framesToRender) * 92)));
+        onProgress({
+          percent: pct,
+          renderedFrames: captured,
+          totalFrames: framesToRender,
+          stage: `Рендер кадров: ${captured}/${framesToRender} (${pct}%)`,
+        });
+      }
+    }
+    fs.closeSync(framesFd);
+    if (lastCaptureError) {
+      console.warn(`[render] повторное использование кадров после ошибки захвата: ${lastCaptureError}`);
+    }
+
+    // Export any embedded Web Audio API SFX rendered offline in the page before tearing down Chromium.
+    let capturedSfxTrack: ResolvedAudioTrackInput | null = null;
+    try {
+      const sfxRes = await cdp.send(
+        'Runtime.evaluate',
+        {
+          expression: `typeof window.__exportCapturedSfxWav === "function" ? window.__exportCapturedSfxWav(${effectiveDuration}) : null`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId,
+        15000
+      );
+      const val = sfxRes?.result?.value as { base64?: string; durationSec?: number } | null | undefined;
+      if (val && typeof val.base64 === 'string' && val.base64.length > 0) {
+        const sfxPath = path.join(tempDir, 'sfx.wav');
+        fs.writeFileSync(sfxPath, Buffer.from(val.base64, 'base64'));
+        const sfxVol =
+          typeof opts.sfxVolume === 'number' && Number.isFinite(opts.sfxVolume)
+            ? Math.max(0, Math.min(2, opts.sfxVolume))
+            : 0.35;
+        capturedSfxTrack = {
+          id: 'embedded-sfx',
+          path: sfxPath,
+          startSec: 0,
+          volume: sfxVol,
+          durationSec:
+            typeof val.durationSec === 'number' && Number.isFinite(val.durationSec)
+              ? Math.min(effectiveDuration, val.durationSec)
+              : effectiveDuration,
+        };
+      }
+    } catch {
+      // Best-effort SFX capture; never block video encoding
+    }
+
+    // Browser work is finished; release entire process tree before the encode.
+    try { cdp.close(); } catch {}
+    killPidTree(browserPid);
+    killProcessTree(child);
+    cdp = null;
+    child = null;
+    browserPid = null;
+
+    onProgress({
+      percent: 93,
+      renderedFrames: captured,
+      totalFrames: framesToRender,
+      stage: 'Кодирование видео (ffmpeg)...',
+    });
+
+    // ---- encode captured frames into mp4, mixing 0, 1, or N audio tracks ----
+    const tracks: ResolvedAudioTrackInput[] =
+      opts.audioTracks && opts.audioTracks.length > 0
+        ? [...opts.audioTracks]
+        : audioInputPath
+          ? [
+              {
+                id: 'primary',
+                path: audioInputPath,
+                startSec: 0,
+                volume: 1,
+                durationSec: Math.max(0, opts.audioDurationSec ?? 0),
+              },
+            ]
+          : [];
+    if (capturedSfxTrack) {
+      tracks.push(capturedSfxTrack);
+    }
+
+    const hasAudio = tracks.length > 0;
+    const videoDurationSec = framesToRender / fps;
+    const maxAudioEndSec = tracks.reduce(
+      (acc, t) => Math.max(acc, Math.max(0, t.startSec) + Math.max(0, t.durationSec)),
+      0
+    );
+    const muxDurationSec = hasAudio
+      ? Math.max(videoDurationSec, maxAudioEndSec)
+      : videoDurationSec;
+
+    // Hold the final frame when any audio track outlasts the animation.
+    const stretchVideo = hasAudio && maxAudioEndSec > videoDurationSec + 0.05;
+    const videoFilterParts: string[] = [];
+    if (stretchVideo) {
+      videoFilterParts.push(
+        `tpad=stop_mode=clone:stop_duration=${(muxDurationSec - videoDurationSec).toFixed(3)}`
+      );
+    }
+
+    const ffArgs: string[] = [
+      '-y',
+      '-framerate', String(fps),
+      '-f', 'image2pipe',
+      '-vcodec', 'mjpeg',
+      '-i', framesFile,
+    ];
+
+    for (const tr of tracks) {
+      ffArgs.push('-i', tr.path);
+    }
+
+    if (tracks.length === 1) {
+      const tr = tracks[0];
+      const delayMs = Math.max(0, Math.round(tr.startSec * 1000));
+      const vol = Math.max(0, Math.min(2, Number.isFinite(tr.volume) ? tr.volume : 1));
+      const afChain: string[] = [];
+      if (delayMs > 0) afChain.push(`adelay=${delayMs}|${delayMs}`);
+      if (Math.abs(vol - 1) > 0.001) afChain.push(`volume=${vol.toFixed(3)}`);
+      afChain.push(`apad=whole_dur=${muxDurationSec.toFixed(3)}`);
+      if (videoFilterParts.length > 0) {
+        ffArgs.push('-vf', videoFilterParts.join(','));
+      }
+      ffArgs.push('-af', afChain.join(','));
+    } else if (tracks.length >= 2) {
+      const fcParts: string[] = [];
+      let vMap = '0:v';
+      if (videoFilterParts.length > 0) {
+        fcParts.push(`[0:v]${videoFilterParts.join(',')}[vout]`);
+        vMap = '[vout]';
+      }
+      const mixLabels: string[] = [];
+      tracks.forEach((tr, idx) => {
+        const delayMs = Math.max(0, Math.round(tr.startSec * 1000));
+        const vol = Math.max(0, Math.min(2, Number.isFinite(tr.volume) ? tr.volume : 1));
+        const inLabel = `[${idx + 1}:a]`;
+        const outLabel = `[a${idx}]`;
+        const chain: string[] = ['aformat=sample_rates=44100:channel_layouts=stereo'];
+        if (delayMs > 0) chain.push(`adelay=${delayMs}|${delayMs}`);
+        if (Math.abs(vol - 1) > 0.001) chain.push(`volume=${vol.toFixed(3)}`);
+        chain.push(`apad=whole_dur=${muxDurationSec.toFixed(3)}`);
+        fcParts.push(`${inLabel}${chain.join(',')}${outLabel}`);
+        mixLabels.push(outLabel);
+      });
+      fcParts.push(
+        `${mixLabels.join('')}amix=inputs=${tracks.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${muxDurationSec.toFixed(3)}[aout]`
+      );
+      ffArgs.push('-filter_complex', fcParts.join(';'));
+      ffArgs.push('-map', vMap, '-map', '[aout]');
+    } else if (videoFilterParts.length > 0) {
+      ffArgs.push('-vf', videoFilterParts.join(','));
+    }
+
+    ffArgs.push(
+      '-c:v', 'libx264',
+      '-preset', 'medium',
+      '-crf', '20',
+      '-pix_fmt', 'yuv420p',
+      '-r', String(fps),
+      ...(hasAudio ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2'] : []),
+      '-t', muxDurationSec.toFixed(3),
+      '-movflags', '+faststart',
+      outputPath
+    );
+
+    let lastEncodePct = 93;
+    await new Promise<void>((resolve, reject) => {
+      try {
+        ffmpeg = spawn(resolveFfmpegExecutable(), ffArgs, {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
+      } catch (e) {
+        return reject(e as Error);
+      }
+      ffmpeg.stderr?.on('data', (c: Buffer) => {
+        const chunk = c.toString('utf8');
+        ffmpegErr = (ffmpegErr + chunk).slice(-4000);
+        const match = /time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(chunk);
+        if (match && muxDurationSec > 0) {
+          const encodedSec = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+          const ratio = Math.max(0, Math.min(1, encodedSec / muxDurationSec));
+          const pct = Math.min(98, 93 + Math.round(ratio * 5));
+          if (pct > lastEncodePct) {
+            lastEncodePct = pct;
+            onProgress({
+              percent: pct,
+              renderedFrames: captured,
+              totalFrames: framesToRender,
+              stage: `Кодирование видео (ffmpeg): ${Math.round(ratio * 100)}%`,
+            });
+          }
+        }
+      });
+      const onAbort = () => { killProcessTree(ffmpeg); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      ffmpeg.on('error', (e: Error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      });
+      ffmpeg.on('close', (code) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) return reject(new Error('aborted'));
+        if (code !== 0) {
+          return reject(
+            new Error(`ffmpeg завершился с кодом ${code ?? '?'}: ${ffmpegErr.slice(-300) || 'без вывода'}`)
+          );
+        }
+        resolve();
+      });
+    });
+
+    if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size < 512) {
+      throw new Error('ffmpeg создал пустой файл — сцена, вероятно, не отрисовалась.');
+    }
+
+    // Report the real duration of the produced file so the UI shows 01:18
+    // rather than a guess.
+    const finalDurationSec = await resolveMediaDurationSec(outputPath);
+    const reportedDurationSec = finalDurationSec > 0 ? finalDurationSec : muxDurationSec;
+
+    onProgress({ percent: 99, renderedFrames: captured, totalFrames: framesToRender, stage: 'Финализация...' });
+    return {
+      durationSec: reportedDurationSec,
+      frames: captured,
+      framesToRender,
+      capturedSfx: Boolean(capturedSfxTrack),
+    };
+  } finally {
+    cleanupAll();
+  }
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '50mb' }));
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(RENDERS_DIR)) {
+    fs.mkdirSync(RENDERS_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(AUDIO_DIR)) {
+    fs.mkdirSync(AUDIO_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(MEDIA_DIR)) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  }
+  const startupProxy = resolveProxyUrl();
+  if (startupProxy) {
+    try {
+      const p = new URL(startupProxy);
+      console.log(`[proxy] Активен прокси для внешних API: ${p.protocol}//${p.host}`);
+    } catch {
+      // ignore
+    }
+  }
+  app.use('/api/renders', express.static(RENDERS_DIR));
+  app.use('/api/audio', express.static(AUDIO_DIR));
+
+  // Universal local media delivery endpoint for sandboxed iframes (purple-pin images, etc.)
+  app.get('/api/media', (req, res) => {
+    try {
+      const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+      if (!rawPath) {
+        res.status(400).json({ error: 'Параметр path не указан.' });
+        return;
+      }
+
+      const wsRoot = readWorkspaceFolderFromSavedState();
+      const wsResolved =
+        wsRoot && fs.existsSync(path.resolve(wsRoot)) && fs.statSync(path.resolve(wsRoot)).isDirectory()
+          ? path.resolve(wsRoot)
+          : '';
+
+      let candidate = '';
+      if (path.isAbsolute(rawPath)) {
+        candidate = path.resolve(rawPath);
+      } else if (wsResolved) {
+        const wsCand = path.resolve(wsResolved, rawPath.replace(/^[/\\]+/, ''));
+        if (wsCand.startsWith(wsResolved + path.sep) && fs.existsSync(wsCand)) {
+          candidate = wsCand;
+        }
+      }
+      if (!candidate) {
+        const dataCand = path.resolve(DATA_DIR, rawPath.replace(/^[/\\]+/, ''));
+        if (dataCand.startsWith(DATA_DIR + path.sep)) {
+          candidate = dataCand;
+        }
+      }
+
+      if (!candidate || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+        res.status(404).json({ error: 'Медиафайл не найден.' });
+        return;
+      }
+
+      const ext = path.extname(candidate).toLowerCase();
+      const mimeType = MEDIA_MIME_BY_EXT[ext];
+      if (!mimeType) {
+        res.status(403).json({ error: 'Неподдерживаемый тип файла для /api/media.' });
+        return;
+      }
+
+      const isInsideAllowedRoot =
+        candidate.startsWith(DATA_DIR + path.sep) ||
+        (wsResolved !== '' && candidate.startsWith(wsResolved + path.sep)) ||
+        registeredMediaPaths.has(candidate);
+
+      let isReferencedInState = false;
+      if (!isInsideAllowedRoot) {
+        try {
+          if (fs.existsSync(STATE_FILE)) {
+            const stateObj = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as {
+              cards?: Array<{ diskPath?: string; attachedAudioPath?: string }>;
+            } | null;
+            if (Array.isArray(stateObj?.cards)) {
+              isReferencedInState = stateObj.cards.some(
+                (c) =>
+                  (c.diskPath && path.resolve(c.diskPath) === candidate) ||
+                  (c.attachedAudioPath && path.resolve(c.attachedAudioPath) === candidate)
+              );
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!isInsideAllowedRoot && !isReferencedInState) {
+        res.status(403).json({ error: 'Доступ к файлу запрещён.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(candidate);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка чтения медиафайла.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  // Safe status endpoint indicating whether a server-side TTS key exists (never reveals the key)
+  app.get('/api/tts/status', (_req, res) => {
+    const ttsBase = resolveServerTtsBaseUrl();
+    res.json({
+      hasServerKey: Boolean(resolveServerTtsKey()),
+      defaultBaseUrl: ttsBase,
+      currency: resolveProviderCurrency(ttsBase),
+      // Real per-model tariffs so the UI never has to guess the price.
+      ratesPer1kCharsRub: TTS_RATE_PER_1K_CHARS,
+      defaultRatePer1kCharsRub: DEFAULT_TTS_RATE_PER_1K_CHARS,
+    });
+  });
+
+  // Safe config endpoint: tells the client which credentials the server already
+  // holds so the studio can run without manual key entry in the browser.
+  // The key itself is never sent over the wire — only a presence flag.
+  app.get('/api/config', (_req, res) => {
+    const base = resolveServerApiBaseUrl();
+    res.json({
+      hasServerApiKey: Boolean(resolveServerApiKey()),
+      apiBaseUrl: base,
+      currency: resolveProviderCurrency(base),
+      hasServerTtsKey: Boolean(resolveServerTtsKey()),
+      ttsBaseUrl: resolveServerTtsBaseUrl(),
+    });
+  });
+
+  const readStudioState = (): { project: Record<string, unknown> | null; exists: boolean } => {
+    const candidates = [STATE_FILE, LEGACY_PROJECT_FILE];
+    let anyFileExists = false;
+    for (const filePath of candidates) {
+      try {
+        const resolved = path.resolve(filePath);
+        if (!resolved.startsWith(DATA_DIR + path.sep)) continue;
+        if (!fs.existsSync(resolved)) continue;
+        anyFileExists = true;
+        const raw = fs.readFileSync(resolved, 'utf-8');
+        const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const hasValidSchema = parsed.schemaVersion === 4;
+          const hasKnownData =
+            Array.isArray(parsed.cards) ||
+            Array.isArray(parsed.chatSessions) ||
+            Array.isArray(parsed.messages) ||
+            Boolean(parsed.settings && typeof parsed.settings === 'object');
+          if (hasValidSchema || hasKnownData) {
+            return { project: parsed, exists: true };
+          }
+        }
+      } catch {
+        // Ignore corrupted or unreadable state candidate and continue fallback
+      }
+    }
+    return { project: null, exists: anyFileExists };
+  };
+
+  const writeStudioState = (payload: unknown): void => {
+    const resolved = path.resolve(STATE_FILE);
+    if (!resolved.startsWith(DATA_DIR + path.sep)) {
+      throw new Error('Недопустимый путь сохранения состояния');
+    }
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const uniqueSuffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
+    const tmpFile = `${resolved}.${uniqueSuffix}.tmp`;
+    const serialized = JSON.stringify(payload, null, 2);
+    try {
+      const fd = fs.openSync(tmpFile, 'w');
+      try {
+        fs.writeFileSync(fd, serialized, 'utf-8');
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // fsync may be unsupported on some virtual filesystems
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      try {
+        fs.renameSync(tmpFile, resolved);
+      } catch {
+        // Brief Windows AV/indexer lock fallback: retry rename once
+        fs.copyFileSync(tmpFile, resolved);
+        try {
+          fs.unlinkSync(tmpFile);
+        } catch {}
+      }
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {}
+      throw err;
+    }
+  };
+
+  const handleGetStudioState = (_req: express.Request, res: express.Response) => {
+    const { project, exists } = readStudioState();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ project, exists });
+  };
+
+  const handleSaveStudioState = (req: express.Request, res: express.Response) => {
+    try {
+      if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+        res.status(400).json({ error: 'Некорректный формат состояния студии' });
+        return;
+      }
+      writeStudioState(req.body);
+      res.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка сохранения состояния';
+      res.status(500).json({ error: msg });
+    }
+  };
+
+  app.get('/api/project', handleGetStudioState);
+  app.put('/api/project', handleSaveStudioState);
+  app.post('/api/project', handleSaveStudioState);
+  app.get('/api/state', handleGetStudioState);
+  app.put('/api/state', handleSaveStudioState);
+  app.post('/api/state', handleSaveStudioState);
+
+  // Universal OpenAI-compatible GET {baseUrl}/models
+  const handleFetchModels = async (req: express.Request, res: express.Response) => {
+    try {
+      const body = (req.body || {}) as {
+        apiKey?: string;
+        apiBaseUrl?: string;
+        routerAiKey?: string;
+        routerAiEndpoint?: string;
+      };
+      // Fall back to .env credentials so the UI works without manual key entry.
+      const apiKey =
+        (body.apiKey ?? body.routerAiKey ?? '').trim() || resolveServerApiKey();
+      const base = resolveOpenAiBase(
+        (body.apiBaseUrl ?? body.routerAiEndpoint ?? '').trim() || resolveServerApiBaseUrl()
+      );
+
+      const validatedBase = validateProviderHttpUrl(base);
+      const cleanBase = validatedBase.toString().replace(/\/+$/, '');
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        ...(isResponsesApiPreferredUrl(cleanBase)
+          ? {
+              'User-Agent': 'codex_cli_rs/0.1.0',
+              originator: 'codex_cli_rs',
+              'OpenAI-Beta': 'responses=experimental',
+            }
+          : {}),
+      };
+      if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
+      let upstream: Response;
+      try {
+        upstream = await providerFetch(`${cleanBase}/models`, {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (!upstream.ok) {
+        const txt = await upstream.text();
+        res.status(upstream.status).json({
+          error: `Ошибка загрузки моделей (${upstream.status}): ${txt.slice(0, 200)}`,
+        });
+        return;
+      }
+
+      const payload = (await upstream.json()) as Parameters<typeof normalizeProviderModels>[0];
+      res.json({
+        models: normalizeProviderModels(payload),
+        currency: resolveProviderCurrency(cleanBase),
+        source: cleanBase,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Не удалось загрузить список моделей от провайдера';
+      res.status(500).json({ error: msg });
+    }
+  };
+
+  app.post('/api/provider/models', handleFetchModels);
+  app.post('/api/routerai/models', handleFetchModels);
+  // GET variant for quick health/diagnostic checks and direct links.
+  app.get('/api/models', handleFetchModels);
+  app.get('/api/provider/models', handleFetchModels);
+
+  app.post('/api/workspace/scan', (req, res) => {
+    try {
+      const { folderPath } = (req.body || {}) as { folderPath?: string };
+      if (!folderPath?.trim()) {
+        res.status(400).json({ error: 'Укажите путь к рабочей папке.' });
+        return;
+      }
+      const resolved = path.resolve(folderPath.trim());
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+        res.status(404).json({ error: `Папка не найдена: ${resolved}` });
+        return;
+      }
+
+      const rules: Array<{ id: string; name: string; path: string; content: string; enabled: boolean }> = [];
+      const seenPaths = new Set<string>();
+      const PRIORITY_ROOT_FILES = ['DESIGN.md', 'RULES.md', 'CLAUDE.md'];
+
+      const addRootFile = (entryName: string) => {
+        const lower = entryName.toLowerCase();
+        if (seenPaths.has(lower)) return;
+        const full = path.join(resolved, entryName);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return;
+        seenPaths.add(lower);
+        rules.push({
+          id: `rule-${entryName}`,
+          name: entryName,
+          path: entryName,
+          content: fs.readFileSync(full, 'utf-8'),
+          enabled: lower === 'design.md',
+        });
+      };
+
+      for (const name of PRIORITY_ROOT_FILES) {
+        addRootFile(name);
+      }
+
+      for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
+        if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
+          addRootFile(entry.name);
+        }
+      }
+
+      const skillsDir = path.join(resolved, 'skills');
+      if (fs.existsSync(skillsDir) && fs.statSync(skillsDir).isDirectory()) {
+        const walk = (dir: string, relPrefix: string) => {
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            const rel = `${relPrefix}/${entry.name}`;
+            if (entry.isDirectory()) {
+              walk(full, rel);
+            } else if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
+              const lower = rel.toLowerCase();
+              if (seenPaths.has(lower)) continue;
+              seenPaths.add(lower);
+              rules.push({
+                id: `rule-${rel}`,
+                name: entry.name,
+                path: rel,
+                content: fs.readFileSync(full, 'utf-8'),
+                enabled: false,
+              });
+            }
+          }
+        };
+        walk(skillsDir, 'skills');
+      }
+
+      res.json({ folderName: path.basename(resolved), resolvedPath: resolved, rules });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка чтения папки';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/workspace/save-file', async (req, res) => {
+    try {
+      const { folderPath, fileName, content, isBase64, remoteUrl, subDir } = (req.body || {}) as {
+        folderPath?: string;
+        fileName?: string;
+        content?: string;
+        isBase64?: boolean;
+        remoteUrl?: string;
+        subDir?: string;
+      };
+      if (!folderPath?.trim() || !fileName?.trim()) {
+        res.status(400).json({ error: 'Некорректные параметры сохранения файла.' });
+        return;
+      }
+      const resolvedBase = path.resolve(folderPath.trim());
+      if (!fs.existsSync(resolvedBase) || !fs.statSync(resolvedBase).isDirectory()) {
+        res.status(404).json({ error: 'Рабочая папка не найдена.' });
+        return;
+      }
+
+      // Optional single-level subfolder (e.g. "output"). Validated strictly so
+      // it can never escape the chosen workspace folder.
+      const cleanSub =
+        subDir && /^[a-zA-Z0-9_-]{1,32}$/.test(subDir.trim()) ? subDir.trim() : '';
+      const resolvedDir = cleanSub ? path.resolve(resolvedBase, cleanSub) : resolvedBase;
+      if (cleanSub && !resolvedDir.startsWith(resolvedBase + path.sep)) {
+        res.status(400).json({ error: 'Недопустимая подпапка.' });
+        return;
+      }
+      if (cleanSub && !fs.existsSync(resolvedDir)) {
+        fs.mkdirSync(resolvedDir, { recursive: true });
+      }
+
+      const safeName = path.basename(fileName.trim());
+      const outPath = path.resolve(resolvedDir, safeName);
+      if (!outPath.startsWith(resolvedDir + path.sep)) {
+        res.status(400).json({ error: 'Недопустимое имя файла.' });
+        return;
+      }
+
+      if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
+        validateExternalHttpUrl(remoteUrl);
+        const r = await providerFetch(remoteUrl);
+        if (!r.ok) throw new Error(`Ошибка загрузки удалённого файла (${r.status})`);
+        const buf = Buffer.from(await r.arrayBuffer());
+        fs.writeFileSync(outPath, buf);
+      } else if (isBase64 && typeof content === 'string') {
+        const rawB64 = content.includes(',') ? content.split(',')[1] : content;
+        fs.writeFileSync(outPath, Buffer.from(rawB64, 'base64'));
+      } else if (typeof content === 'string') {
+        fs.writeFileSync(outPath, content, 'utf-8');
+      } else {
+        res.status(400).json({ error: 'Отсутствует содержимое файла.' });
+        return;
+      }
+
+      const relPath = cleanSub ? `${cleanSub}/${safeName}` : safeName;
+      res.json({
+        ok: true,
+        savedPath: outPath,
+        diskPath: outPath,
+        fileName: safeName,
+        relPath,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка записи файла';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Safely deletes user-selected workspace/render files from disk. Every path
+  // is strictly checked against allowed roots (DATA_DIR or workspaceFolderPath).
+  app.post('/api/workspace/delete-files', (req, res) => {
+    try {
+      const { files, workspaceFolderPath } = (req.body || {}) as {
+        files?: Array<{ diskPath?: string; relPath?: string }>;
+        workspaceFolderPath?: string;
+      };
+      if (!Array.isArray(files) || files.length === 0) {
+        res.json({ ok: true, deletedCount: 0, errors: [] });
+        return;
+      }
+
+      const allowedRoots: string[] = [path.resolve(DATA_DIR)];
+      const wsRoot = workspaceFolderPath?.trim() ? path.resolve(workspaceFolderPath.trim()) : '';
+      if (wsRoot && fs.existsSync(wsRoot) && fs.statSync(wsRoot).isDirectory()) {
+        allowedRoots.push(wsRoot);
+      }
+
+      const isInsideAllowedRoot = (candidate: string): boolean =>
+        allowedRoots.some((root) => candidate.startsWith(root + path.sep));
+
+      let deletedCount = 0;
+      const errors: string[] = [];
+
+      for (const item of files) {
+        let candidate = '';
+        if (item?.diskPath && item.diskPath.trim()) {
+          candidate = path.resolve(item.diskPath.trim());
+        } else if (wsRoot && item?.relPath && item.relPath.trim()) {
+          candidate = path.resolve(wsRoot, item.relPath.trim());
+        }
+        if (!candidate) continue;
+        if (!isInsideAllowedRoot(candidate)) {
+          errors.push(`Пропущен путь вне рабочей папки: ${path.basename(candidate)}`);
+          continue;
+        }
+        try {
+          if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+            fs.unlinkSync(candidate);
+            deletedCount++;
+          }
+        } catch (err) {
+          errors.push(
+            `${path.basename(candidate)}: ${err instanceof Error ? err.message : 'ошибка удаления'}`
+          );
+        }
+      }
+
+      res.json({ ok: true, deletedCount, errors });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка удаления файлов';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Opens Windows Explorer (or the platform equivalent) with the given file
+  // selected. Every path is validated against allowed roots first, so this can
+  // never be used to reveal arbitrary locations on disk.
+  app.post('/api/open-folder', (req, res) => {
+    try {
+      const { filePath, workspaceFolderPath, relPath } = (req.body || {}) as {
+        filePath?: string;
+        workspaceFolderPath?: string;
+        relPath?: string;
+      };
+
+      const allowedRoots: string[] = [DATA_DIR];
+      if (workspaceFolderPath?.trim()) {
+        const wsResolved = path.resolve(workspaceFolderPath.trim());
+        if (fs.existsSync(wsResolved) && fs.statSync(wsResolved).isDirectory()) {
+          allowedRoots.push(wsResolved);
+        }
+      }
+
+      const isInsideAllowed = (candidate: string): boolean => {
+        const norm = path.resolve(candidate);
+        return allowedRoots.some((root) => norm === root || norm.startsWith(root + path.sep));
+      };
+
+      let target = '';
+      if (filePath?.trim()) {
+        const candidate = path.resolve(filePath.trim());
+        if (!isInsideAllowed(candidate)) {
+          // An explicit path that is not permitted must be refused loudly.
+          // Silently falling back would report success for a request that was
+          // never honoured (and could mislead the user about what was opened).
+          res.status(403).json({ error: 'Путь находится вне разрешённых папок.' });
+          return;
+        }
+        if (fs.existsSync(candidate)) {
+          target = candidate;
+        }
+      }
+      if (!target && workspaceFolderPath?.trim() && relPath?.trim()) {
+        const wsResolved = path.resolve(workspaceFolderPath.trim());
+        const candidate = path.resolve(wsResolved, relPath.trim());
+        if (
+          (candidate === wsResolved || candidate.startsWith(wsResolved + path.sep)) &&
+          fs.existsSync(candidate)
+        ) {
+          target = candidate;
+        }
+      }
+      if (!target && workspaceFolderPath?.trim()) {
+        const wsResolved = path.resolve(workspaceFolderPath.trim());
+        if (fs.existsSync(wsResolved)) target = wsResolved;
+      }
+      if (!target && fs.existsSync(RENDERS_DIR)) {
+        target = RENDERS_DIR;
+      }
+
+      if (!target) {
+        res.status(404).json({ error: 'Файл или папка не найдены на диске.' });
+        return;
+      }
+
+      const isFile = fs.statSync(target).isFile();
+      const platform = process.platform;
+
+      if (platform === 'win32') {
+        const args = isFile ? [`/select,${target}`] : [target];
+        const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+      } else if (platform === 'darwin') {
+        const args = isFile ? ['-R', target] : [target];
+        const child = spawn('open', args, { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+      } else {
+        const dirToOpen = isFile ? path.dirname(target) : target;
+        const child = spawn('xdg-open', [dirToOpen], { detached: true, stdio: 'ignore' });
+        child.on('error', () => {});
+        child.unref();
+      }
+
+      res.json({ ok: true, openedPath: target, platform, isFile });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось открыть папку.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // ElevenLabs & OpenAI-compatible Text-to-Speech synthesis endpoint
+  app.post('/api/tts', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        text?: string;
+        voiceId?: string;
+        modelId?: string;
+        stability?: number;
+        similarityBoost?: number;
+        style?: number;
+        speed?: number;
+        apiKey?: string;
+        apiBaseUrl?: string;
+        ratePer1kCharsRub?: number;
+        workspaceFolderPath?: string;
+        title?: string;
+      };
+
+      const text = (body.text ?? '').trim();
+      if (!text) {
+        res.status(400).json({ error: 'Введите текст для озвучивания.' });
+        return;
+      }
+      if (text.length > 10000) {
+        res.status(400).json({ error: 'Текст слишком длинный (максимум 10 000 символов за запрос).' });
+        return;
+      }
+
+      const apiKey = (body.apiKey ?? '').trim() || resolveServerTtsKey();
+      if (!apiKey) {
+        res.status(400).json({
+          error:
+            'Не указан TTS API-ключ. Добавьте его в разделе «Настройки» → «Озвучка (TTS)» или в переменных сервера.',
+        });
+        return;
+      }
+
+      const rawBase = (body.apiBaseUrl ?? '').trim() || resolveServerTtsBaseUrl();
+      const validatedBaseUrl = validateExternalHttpUrl(rawBase);
+      const baseStr = validatedBaseUrl.toString().replace(/\/+$/, '');
+
+      const modelId = (body.modelId ?? 'eleven_multilingual_v2').trim() || 'eleven_multilingual_v2';
+      const voiceId = (body.voiceId ?? 'JBFqnCBsd6RMkjVDRZzb').trim() || 'JBFqnCBsd6RMkjVDRZzb';
+      // Voice ids may be UUIDs, plain names (george, eve) or Azure-style
+      // "en-US-Harper:MAI-Voice-2", so allow ':' and '.' as well.
+      if (!/^[a-zA-Z0-9_:.-]{1,64}$/.test(voiceId)) {
+        res.status(400).json({
+          error: 'Некорректный Voice ID. Допустимы латиница, цифры, _ - : и .',
+        });
+        return;
+      }
+
+      const clamp = (val: unknown, min: number, max: number, fallback: number): number => {
+        const n = Number(val);
+        if (!Number.isFinite(n)) return fallback;
+        return Math.min(max, Math.max(min, n));
+      };
+
+      const stability = clamp(body.stability, 0, 1, 0.5);
+      const similarityBoost = clamp(body.similarityBoost, 0, 1, 0.75);
+      const style = clamp(body.style, 0, 1, 0.0);
+      const speed = clamp(body.speed, 0.7, 1.2, 1.0);
+      // Prefer the caller's tariff when explicitly provided (>0); otherwise use
+      // the real per-model RouterAI rate rather than a generic 18 ₽ default.
+      const requestedRate = Number(body.ratePer1kCharsRub);
+      const ratePer1kCharsRub =
+        Number.isFinite(requestedRate) && requestedRate > 0
+          ? Math.min(5000, requestedRate)
+          : resolveTtsRatePer1kChars(modelId);
+
+      const apiBaseRoot = baseStr
+        .replace(/\/+$/, '')
+        .replace(/\/(chat\/completions|audio\/speech|text-to-speech(?:\/[^/]+)?)$/i, '')
+        .replace(/\/+$/, '');
+      const elevenOriginBase = apiBaseRoot.replace(/\/v1$/i, '');
+
+      const openAiModelMap: Record<string, string> = {
+        eleven_multilingual_v2: 'elevenlabs/eleven-multilingual-v2',
+        eleven_turbo_v2_5: 'elevenlabs/eleven-turbo-v2.5',
+        eleven_flash_v2_5: 'elevenlabs/eleven-flash-v2.5',
+        eleven_v3: 'elevenlabs/eleven-v3',
+      };
+      const elevenModelMap: Record<string, string> = {
+        'elevenlabs/eleven-multilingual-v2': 'eleven_multilingual_v2',
+        'elevenlabs/eleven-turbo-v2.5': 'eleven_turbo_v2_5',
+        'elevenlabs/eleven-flash-v2.5': 'eleven_flash_v2_5',
+        'elevenlabs/eleven-v3': 'eleven_v3',
+      };
+      const openAiModelId = modelId.includes('/')
+        ? modelId
+        : (openAiModelMap[modelId] ?? modelId);
+      const elevenModelId =
+        elevenModelMap[modelId] ??
+        (modelId.startsWith('elevenlabs/')
+          ? modelId.slice('elevenlabs/'.length).replace(/-/g, '_')
+          : modelId);
+
+      const speechUrl = `${apiBaseRoot}/audio/speech`;
+      const chatUrl = `${apiBaseRoot}/chat/completions`;
+      const elevenUrl = `${elevenOriginBase}/v1/text-to-speech/${encodeURIComponent(voiceId)}`;
+      const openAiVoice = resolveTtsOpenAiVoice(voiceId);
+      const requestedFormat = resolveTtsResponseFormat(openAiModelId);
+      const MIN_AUDIO_BYTES = 1001;
+
+      const normalizeExt = (raw: string): 'mp3' | 'wav' | 'ogg' | 'pcm' => {
+        const lower = raw.toLowerCase();
+        if (lower.includes('wav')) return 'wav';
+        if (lower.includes('ogg')) return 'ogg';
+        if (lower.includes('pcm')) return 'pcm';
+        return 'mp3';
+      };
+
+      const snippet = (raw: string, limit = 220): string =>
+        raw.replace(/\s+/g, ' ').trim().slice(0, limit);
+
+      interface TtsAttemptLog {
+        attempt: string;
+        url: string;
+        status: string;
+        detail: string;
+      }
+
+      const attempts: TtsAttemptLog[] = [];
+      let upstreamRes: Response | null = null;
+      let audioBuffer: Buffer | null = null;
+      let ext: 'mp3' | 'wav' | 'ogg' | 'pcm' = 'mp3';
+      let reportedCostJson: unknown = null;
+      let ttsMode: 'routerai' | 'elevenlabs' | 'openai' = 'openai';
+
+      // Attempt A: OpenAI-compatible POST /audio/speech
+      try {
+        console.log(`[tts] Attempt A (audio/speech): ${speechUrl} | model=${openAiModelId} | voice=${openAiVoice}`);
+        const resA = await providerFetch(speechUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: openAiModelId,
+            input: text,
+            voice: openAiVoice,
+            speed,
+            response_format: requestedFormat,
+          }),
+        });
+
+        if (!resA.ok) {
+          const errTxt = snippet(await resA.text());
+          console.warn(`[tts] Attempt A failed (${resA.status}): ${errTxt}`);
+          attempts.push({ attempt: 'A:/audio/speech', url: speechUrl, status: String(resA.status), detail: errTxt });
+        } else {
+          const contentType = (resA.headers.get('content-type') || 'audio/mpeg').toLowerCase();
+          if (contentType.includes('application/json') || contentType.includes('text/html')) {
+            const errTxt = snippet(await resA.text());
+            console.warn(`[tts] Attempt A returned non-audio (${contentType}): ${errTxt}`);
+            attempts.push({ attempt: 'A:/audio/speech', url: speechUrl, status: `${resA.status} (${contentType})`, detail: errTxt });
+          } else {
+            const buf = Buffer.from(await resA.arrayBuffer());
+            if (buf.length >= MIN_AUDIO_BYTES) {
+              upstreamRes = resA;
+              audioBuffer = buf;
+              ext = normalizeExt(contentType);
+              ttsMode = 'openai';
+              console.log(`[tts] Attempt A succeeded: ${buf.length} bytes (${ext})`);
+            } else {
+              const detail = `слишком маленький ответ (${buf.length} байт)`;
+              console.warn(`[tts] Attempt A rejected: ${detail}`);
+              attempts.push({ attempt: 'A:/audio/speech', url: speechUrl, status: String(resA.status), detail });
+            }
+          }
+        }
+      } catch (err) {
+        const msg = snippet(err instanceof Error ? err.message : String(err));
+        console.warn(`[tts] Attempt A network error: ${msg}`);
+        attempts.push({ attempt: 'A:/audio/speech', url: speechUrl, status: 'NETWORK_ERROR', detail: msg });
+      }
+
+      // Attempt B: RouterAI / OpenAI-compatible POST /chat/completions with audio modality
+      if (!audioBuffer) {
+        try {
+          console.log(`[tts] Attempt B (chat/completions): ${chatUrl} | model=${openAiModelId} | voice=${openAiVoice}`);
+          const resB = await providerFetch(chatUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({
+              model: openAiModelId,
+              modalities: ['text', 'audio'],
+              audio: {
+                voice: openAiVoice,
+                format: requestedFormat,
+              },
+              messages: [
+                {
+                  role: 'user',
+                  content: text,
+                },
+              ],
+            }),
+          });
+
+          if (!resB.ok) {
+            const errTxt = snippet(await resB.text());
+            console.warn(`[tts] Attempt B failed (${resB.status}): ${errTxt}`);
+            attempts.push({ attempt: 'B:/chat/completions', url: chatUrl, status: String(resB.status), detail: errTxt });
+          } else {
+            const rawText = await resB.text();
+            let json: {
+              choices?: Array<{
+                message?: {
+                  audio?: { data?: string; format?: string; transcript?: string };
+                };
+              }>;
+              error?: { message?: string } | string;
+              usage?: unknown;
+            } | null = null;
+            try {
+              json = JSON.parse(rawText);
+            } catch {
+              json = null;
+            }
+
+            if (!json) {
+              const detail = `некорректный JSON: ${snippet(rawText)}`;
+              console.warn(`[tts] Attempt B rejected: ${detail}`);
+              attempts.push({ attempt: 'B:/chat/completions', url: chatUrl, status: String(resB.status), detail });
+            } else {
+              const rawAudioData = json?.choices?.[0]?.message?.audio?.data;
+              if (typeof rawAudioData !== 'string' || !rawAudioData.trim()) {
+                const upstreamErr =
+                  typeof json?.error === 'string'
+                    ? json.error
+                    : json?.error?.message || 'отсутствует choices[0].message.audio.data';
+                const detail = snippet(upstreamErr);
+                console.warn(`[tts] Attempt B returned no audio: ${detail}`);
+                attempts.push({ attempt: 'B:/chat/completions', url: chatUrl, status: String(resB.status), detail });
+              } else {
+                const cleanBase64 = rawAudioData
+                  .trim()
+                  .replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '');
+                const buf = Buffer.from(cleanBase64, 'base64');
+                if (buf.length >= MIN_AUDIO_BYTES) {
+                  upstreamRes = resB;
+                  audioBuffer = buf;
+                  reportedCostJson = json;
+                  ext = normalizeExt(json?.choices?.[0]?.message?.audio?.format || requestedFormat || 'mp3');
+                  ttsMode = 'routerai';
+                  console.log(`[tts] Attempt B succeeded: ${buf.length} bytes (${ext})`);
+                } else {
+                  const detail = `слишком маленький base64-аудио буфер (${buf.length} байт)`;
+                  console.warn(`[tts] Attempt B rejected: ${detail}`);
+                  attempts.push({ attempt: 'B:/chat/completions', url: chatUrl, status: String(resB.status), detail });
+                }
+              }
+            }
+          }
+        } catch (err) {
+          const msg = snippet(err instanceof Error ? err.message : String(err));
+          console.warn(`[tts] Attempt B network error: ${msg}`);
+          attempts.push({ attempt: 'B:/chat/completions', url: chatUrl, status: 'NETWORK_ERROR', detail: msg });
+        }
+      }
+
+      // Attempt C: Direct ElevenLabs POST /v1/text-to-speech/{voiceId}
+      if (!audioBuffer) {
+        try {
+          console.log(`[tts] Attempt C (elevenlabs): ${elevenUrl} | model=${elevenModelId} | voice=${voiceId}`);
+          const headersC: Record<string, string> = {
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg',
+            'xi-api-key': apiKey,
+          };
+          if (!/api\.elevenlabs\.io/i.test(validatedBaseUrl.hostname)) {
+            headersC.Authorization = `Bearer ${apiKey}`;
+          }
+
+          const resC = await providerFetch(elevenUrl, {
+            method: 'POST',
+            headers: headersC,
+            body: JSON.stringify({
+              text,
+              model_id: elevenModelId,
+              voice_settings: {
+                stability,
+                similarity_boost: similarityBoost,
+                style,
+                use_speaker_boost: true,
+                speed,
+              },
+            }),
+          });
+
+          if (!resC.ok) {
+            const errTxt = snippet(await resC.text());
+            console.warn(`[tts] Attempt C failed (${resC.status}): ${errTxt}`);
+            attempts.push({ attempt: 'C:/v1/text-to-speech', url: elevenUrl, status: String(resC.status), detail: errTxt });
+          } else {
+            const contentType = (resC.headers.get('content-type') || 'audio/mpeg').toLowerCase();
+            if (contentType.includes('application/json') || contentType.includes('text/html')) {
+              const errTxt = snippet(await resC.text());
+              console.warn(`[tts] Attempt C returned non-audio (${contentType}): ${errTxt}`);
+              attempts.push({ attempt: 'C:/v1/text-to-speech', url: elevenUrl, status: `${resC.status} (${contentType})`, detail: errTxt });
+            } else {
+              const buf = Buffer.from(await resC.arrayBuffer());
+              if (buf.length >= MIN_AUDIO_BYTES) {
+                upstreamRes = resC;
+                audioBuffer = buf;
+                ext = normalizeExt(contentType);
+                ttsMode = 'elevenlabs';
+                console.log(`[tts] Attempt C succeeded: ${buf.length} bytes (${ext})`);
+              } else {
+                const detail = `слишком маленький ответ (${buf.length} байт)`;
+                console.warn(`[tts] Attempt C rejected: ${detail}`);
+                attempts.push({ attempt: 'C:/v1/text-to-speech', url: elevenUrl, status: String(resC.status), detail });
+              }
+            }
+          }
+        } catch (err) {
+          const msg = snippet(err instanceof Error ? err.message : String(err));
+          console.warn(`[tts] Attempt C network error: ${msg}`);
+          attempts.push({ attempt: 'C:/v1/text-to-speech', url: elevenUrl, status: 'NETWORK_ERROR', detail: msg });
+        }
+      }
+
+      if (!audioBuffer || !upstreamRes) {
+        const summary = attempts
+          .map((a) => `${a.attempt} [${a.url}] -> ${a.status}${a.detail ? `: ${a.detail}` : ''}`)
+          .join(' | ');
+        console.error(`[tts] All 3 attempts failed: ${summary}`);
+        res.status(502).json({
+          error: `Не удалось синтезировать речь (проверены все 3 эндпоинта). ${summary}`,
+          attempts,
+        });
+        return;
+      }
+
+      const safeStem =
+        (body.title || text)
+          .toLowerCase()
+          .replace(/[^a-zа-яё0-9_-]+/gi, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 26) || 'voiceover';
+      const fileName = `tts_${safeStem}_${Date.now()}.${ext}`;
+      if (!fs.existsSync(AUDIO_DIR)) {
+        fs.mkdirSync(AUDIO_DIR, { recursive: true });
+      }
+      const localPath = path.resolve(AUDIO_DIR, fileName);
+      if (!localPath.startsWith(AUDIO_DIR + path.sep)) {
+        res.status(400).json({ error: 'Некорректное имя аудиофайла.' });
+        return;
+      }
+      fs.writeFileSync(localPath, audioBuffer);
+
+      // Save a real copy inside the chosen workspace folder, under "output/".
+      let workspaceRelPath: string | undefined;
+      let savedDiskPath = localPath;
+      if (body.workspaceFolderPath?.trim()) {
+        const resolvedBase = path.resolve(body.workspaceFolderPath.trim());
+        if (fs.existsSync(resolvedBase) && fs.statSync(resolvedBase).isDirectory()) {
+          const outDir = path.resolve(resolvedBase, 'output');
+          if (outDir.startsWith(resolvedBase + path.sep)) {
+            if (!fs.existsSync(outDir)) {
+              fs.mkdirSync(outDir, { recursive: true });
+            }
+            const destPath = path.resolve(outDir, fileName);
+            if (destPath.startsWith(outDir + path.sep)) {
+              try {
+                fs.writeFileSync(destPath, audioBuffer);
+                workspaceRelPath = `output/${fileName}`;
+                savedDiskPath = destPath;
+              } catch {
+                // Non-fatal if browser directory handle will save instead
+              }
+            }
+          }
+        }
+      }
+
+      const headerChars = Number(upstreamRes.headers.get('x-character-count'));
+      const charCount = Number.isFinite(headerChars) && headerChars > 0 ? headerChars : text.length;
+
+      // Prefer the provider's own charge when it reports one; otherwise fall
+      // back to the real RouterAI tariff for this model (not the old 18 ₽).
+      const effectiveRate = Number.isFinite(ratePer1kCharsRub) && ratePer1kCharsRub > 0
+        ? ratePer1kCharsRub
+        : resolveTtsRatePer1kChars(modelId);
+      const reportedCost = extractReportedCostRub(upstreamRes.headers, reportedCostJson);
+      const costRub = reportedCost !== null
+        ? Math.round(reportedCost * 10000) / 10000
+        : Math.round((charCount / 1000) * effectiveRate * 10000) / 10000;
+      const durationSecEstimate = Math.max(1, Math.round((text.length / (13 * speed)) * 10) / 10);
+
+      res.json({
+        ok: true,
+        fileName,
+        audioUrl: `/api/audio/${fileName}`,
+        workspaceRelPath: workspaceRelPath ?? `output/${fileName}`,
+        diskPath: savedDiskPath,
+        charCount,
+        costRub,
+        costSource: reportedCost !== null ? 'api' : 'tariff',
+        ratePer1kCharsRub: effectiveRate,
+        sizeBytes: audioBuffer.length,
+        durationSecEstimate,
+        mode: ttsMode,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось выполнить синтез речи.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Streaming SSE generation endpoint (with automatic non-stream fallback)
+  app.post('/api/generate', async (req, res) => {
+    const abortController = new AbortController();
+
+    // IMPORTANT: never listen on `req`'s "close" event here.
+    // On modern Node (>=16) `req` emits "close" as soon as the request BODY has
+    // been fully read — not when the client disconnects — so using it aborts
+    // every generation a fraction of a second after it starts (which surfaced
+    // in the UI as an instant "Остановлено пользователем" AbortError).
+    // `res` "close" is the reliable signal: on a normal finish it fires after
+    // res.end() (guarded by writableEnded, so no abort), and it fires early
+    // only when the client really went away — including when the user presses
+    // "Стоп", because the client aborts the fetch and drops the connection.
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    try {
+      const body = req.body as GenerateRequestBody;
+      if (!body || (!body.prompt?.trim() && !body.runtimeError)) {
+        sendEvent('error', { error: 'Промпт не может быть пустым.' });
+        res.end();
+        return;
+      }
+
+      const apiKey = (body.apiKey ?? body.routerAiKey ?? '').trim() || resolveServerApiKey();
+      const base = resolveOpenAiBase(
+        (body.apiBaseUrl ?? body.routerAiEndpoint ?? '').trim() || resolveServerApiBaseUrl()
+      );
+
+      const validatedBase = validateProviderHttpUrl(base);
+      const cleanBase = validatedBase.toString().replace(/\/+$/, '');
+      const isLocalProvider = isLoopbackHost(validatedBase.hostname);
+
+      if (!apiKey && !isLocalProvider) {
+        sendEvent('error', {
+          error:
+            'Не указан API-ключ. Добавьте ROUTERAI_API_KEY в файл .env или введите ключ в настройках провайдера (иконка шестерёнки).',
+        });
+        res.end();
+        return;
+      }
+      if (!body.modelId?.trim()) {
+        sendEvent('error', {
+          error: 'Сначала загрузите и выберите модель в настройках API-провайдера.',
+        });
+        res.end();
+        return;
+      }
+
+      const onProgress = (payload: {
+        thinkingText: string;
+        telemetry: GenerationTelemetry;
+        partialCode?: string;
+      }) => {
+        sendEvent('progress', payload);
+      };
+
+      const origin = resolvePublicOrigin(req);
+      const resolvedLinkedImages = resolveLinkedImagesForPrompt(body, origin);
+      const enrichedBody: GenerateRequestBody =
+        resolvedLinkedImages.length > 0
+          ? { ...body, linkedImages: resolvedLinkedImages }
+          : body;
+
+      const finalPayload =
+        enrichedBody.modelKind === 'image' || enrichedBody.modelKind === 'video'
+          ? await generateMediaWithProvider(
+              enrichedBody,
+              apiKey,
+              cleanBase,
+              abortController.signal,
+              onProgress
+            )
+          : await generateTextWithStream(
+              enrichedBody,
+              apiKey,
+              cleanBase,
+              abortController.signal,
+              onProgress
+            );
+
+      if (!abortController.signal.aborted) {
+        sendEvent('done', finalPayload);
+      }
+      res.end();
+    } catch (error) {
+      if (abortController.signal.aborted || (error instanceof Error && error.name === 'AbortError')) {
+        if (!res.writableEnded) {
+          sendEvent('error', { error: 'Генерация остановлена.' });
+          res.end();
+        }
+        return;
+      }
+      const message = error instanceof Error ? error.message : 'Неизвестная ошибка генерации.';
+      if (!res.writableEnded) {
+        sendEvent('error', { error: message });
+        res.end();
+      }
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  //  Real frame-by-frame HTML scene render (SSE progress)
+  //
+  //  Replaces the old placeholder that produced 15s of black video: the scene's
+  //  own HTML is screenshotted frame by frame in headless Chromium and encoded
+  //  with ffmpeg, reporting true 0..100% progress.
+  // ---------------------------------------------------------------------------
+  // Active render registry so POST /api/render-video/cancel kills Chrome/FFmpeg immediately.
+  const activeRenders = new Map<string, { abort: () => void; killNow: () => void }>();
+
+  // ---------------------------------------------------------------------------
+  //  Headless-browser self-test (diagnostics for "spawn EPERM")
+  //
+  //  Opens about:blank through the very same launcher the video renderer uses
+  //  and reports which browser/strategy combination actually worked. This makes
+  //  a browser-launch failure debuggable without starting a real render.
+  // ---------------------------------------------------------------------------
+  app.get('/api/render-video/browser-check', async (_req, res) => {
+    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-browser-check-'));
+    const candidates = resolveBrowserCandidates();
+    const driverBrowser = await resolveDriverBrowserPath();
+    if (driverBrowser) candidates.unshift(driverBrowser);
+    if (candidates.length === 0) {
+      res.status(500).json({
+        ok: false,
+        error: 'Не найден Chrome или Edge. Установите браузер либо задайте путь в CHROME_PATH.',
+      });
+      return;
+    }
+    let launched: Awaited<ReturnType<typeof launchHeadlessBrowser>> | null = null;
+    try {
+      launched = await launchHeadlessBrowser(candidates, profileDir);
+      // The same first step the renderer performs: a blank target over CDP.
+      const { targetId } = await launched.cdp.send('Target.createTarget', { url: 'about:blank' });
+      const { sessionId } = await launched.cdp.send('Target.attachToTarget', { targetId, flatten: true });
+      await launched.cdp.send('Page.enable', {}, sessionId);
+      const title = await launched.cdp.send(
+        'Runtime.evaluate',
+        { expression: 'document.URL', returnByValue: true },
+        sessionId
+      );
+      res.json({
+        ok: true,
+        browser: launched.browser.label,
+        browserPath: launched.browser.path,
+        port: launched.port,
+        candidates: candidates.map((c) => `${c.label} :: ${c.path}`),
+        pageUrl: title?.result?.value ?? null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        candidates: candidates.map((c) => `${c.label} :: ${c.path}`),
+      });
+    } finally {
+      // Browser.close is what actually stops a browser launched via a wrapper.
+      if (launched) {
+        try { await launched.cdp.send('Browser.close', {}, undefined, 1500); } catch {}
+        try { launched.cdp.close(); } catch {}
+      }
+      killProcessTree(launched?.child);
+      setTimeout(() => {
+        try { fs.rmSync(profileDir, { recursive: true, force: true }); } catch {}
+      }, 600);
+    }
+  });
+
+  app.post('/api/render-video/cancel', (req, res) => {
+    const body = (req.body || {}) as { cardId?: string };
+    const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : '';
+    let cancelled = 0;
+
+    const killEntry = (key: string, entry: { abort: () => void; killNow: () => void }) => {
+      try { entry.abort(); } catch {}
+      try { entry.killNow(); } catch {}
+      activeRenders.delete(key);
+      cancelled++;
+    };
+
+    if (cardId) {
+      const entry = activeRenders.get(cardId);
+      if (entry) killEntry(cardId, entry);
+    } else {
+      for (const [key, entry] of Array.from(activeRenders.entries())) {
+        killEntry(key, entry);
+      }
+    }
+
+    res.json({ ok: true, cancelled });
+  });
+
+  app.post('/api/render-video', async (req, res) => {
+    const body = (req.body || {}) as {
+      cardId?: string;
+      title?: string;
+      format?: SceneFormat;
+      durationSec?: number;
+      fps?: number;
+      html?: string;
+      code?: string;
+      workspaceFolderPath?: string;
+      remotionCompositionId?: string;
+      linkedAudioDiskPath?: string;
+      linkedAudioWorkspaceRelPath?: string;
+      linkedAudioUrl?: string;
+      linkedAudioDataUrl?: string;
+      sfxVolume?: number;
+      audioTracks?: Array<{
+        id?: string;
+        diskPath?: string;
+        workspaceRelPath?: string;
+        audioUrl?: string;
+        audioDataUrl?: string;
+        startSec?: number;
+        volume?: number;
+      }>;
+    };
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const fail = (message: string) => {
+      if (res.writableEnded) return;
+      sendEvent('error', { error: message });
+      res.end();
+    };
+
+    const renderKey = (body.cardId || `render-${Date.now()}`).trim();
+    const abortController = new AbortController();
+    let activeKillFn: (() => void) | null = null;
+    const prevActive = activeRenders.get(renderKey);
+    if (prevActive) {
+      try { prevActive.abort(); } catch {}
+      try { prevActive.killNow(); } catch {}
+    }
+    activeRenders.set(renderKey, {
+      abort: () => abortController.abort(),
+      killNow: () => activeKillFn?.(),
+    });
+
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const RENDER_TIMEOUT_MS = 10 * 60 * 1000;
+    const renderTimeout = setTimeout(() => {
+      abortController.abort();
+    }, RENDER_TIMEOUT_MS);
+    try {
+      req.setTimeout(RENDER_TIMEOUT_MS);
+      res.setTimeout(RENDER_TIMEOUT_MS);
+    } catch {}
+
+    const tempAudioDirs: string[] = [];
+    try {
+      const html = (body.html ?? body.code ?? '').trim();
+      if (!html) {
+        fail(
+          'Не передан код HTML-сцены для рендера. Откройте карточку сцены и запустите рендер заново.'
+        );
+        return;
+      }
+
+      const format: SceneFormat = body.format || '9:16';
+      const dims =
+        format === '9:16'
+          ? { w: 1080, h: 1920 }
+          : format === '1:1'
+            ? { w: 1080, h: 1080 }
+            : { w: 1920, h: 1080 };
+
+      const requestedDuration = Number(body.durationSec);
+      const sceneDurationSec = Math.min(
+        120,
+        Math.max(
+          1,
+          Number.isFinite(requestedDuration) && requestedDuration > 0 ? requestedDuration : 15
+        )
+      );
+      const requestedFps = Number(body.fps);
+      const fps = Math.min(60, Math.max(15, Number.isFinite(requestedFps) && requestedFps > 0 ? requestedFps : 30));
+
+      const safeTitle =
+        (body.title || 'scene')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/gi, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 28) || 'scene';
+      const fileName = `${safeTitle}_${Date.now()}.mp4`;
+
+      const customDir =
+        body.workspaceFolderPath && fs.existsSync(path.resolve(body.workspaceFolderPath))
+          ? path.resolve(body.workspaceFolderPath)
+          : null;
+      const renderOutPath = path.join(RENDERS_DIR, fileName);
+
+      let workspaceOutDir: string | null = null;
+      if (customDir) {
+        const candidateOut = path.resolve(customDir, 'output');
+        if (candidateOut.startsWith(customDir + path.sep)) {
+          try {
+            if (!fs.existsSync(candidateOut)) fs.mkdirSync(candidateOut, { recursive: true });
+            workspaceOutDir = candidateOut;
+          } catch {
+            workspaceOutDir = customDir;
+          }
+        }
+      }
+      const workspaceOutPath = workspaceOutDir ? path.resolve(workspaceOutDir, fileName) : null;
+
+      // Safe helper to resolve one audio track from allowed locations or validated base64 audio data URL.
+      const resolveAudioSourcePath = (src: {
+        diskPath?: string;
+        workspaceRelPath?: string;
+        audioUrl?: string;
+        audioDataUrl?: string;
+      }): string | null => {
+        if (src.audioUrl?.startsWith('/api/audio/')) {
+          const audioName = path.basename(src.audioUrl.slice('/api/audio/'.length));
+          const candidate = path.resolve(AUDIO_DIR, audioName);
+          if (candidate.startsWith(AUDIO_DIR + path.sep) && fs.existsSync(candidate)) {
+            return candidate;
+          }
+        }
+        if (src.diskPath) {
+          const candidate = path.resolve(src.diskPath);
+          const allowed =
+            candidate.startsWith(AUDIO_DIR + path.sep) ||
+            (customDir !== null && candidate.startsWith(customDir + path.sep));
+          if (allowed && fs.existsSync(candidate)) return candidate;
+        }
+        if (src.workspaceRelPath && customDir) {
+          const candidate = path.resolve(customDir, src.workspaceRelPath);
+          if (candidate.startsWith(customDir + path.sep) && fs.existsSync(candidate)) {
+            return candidate;
+          }
+        }
+        if (typeof src.audioDataUrl === 'string') {
+          const match = /^data:audio\/(mpeg|mp3|wav|x-wav|ogg|mp4|x-m4a|aac|webm);base64,(.+)$/is.exec(
+            src.audioDataUrl.trim()
+          );
+          if (match) {
+            const subtype = match[1].toLowerCase();
+            const ext =
+              subtype === 'mpeg' || subtype === 'mp3'
+                ? 'mp3'
+                : subtype === 'x-wav' || subtype === 'wav'
+                  ? 'wav'
+                  : subtype === 'x-m4a' || subtype === 'mp4'
+                    ? 'm4a'
+                    : subtype === 'ogg'
+                      ? 'ogg'
+                      : subtype === 'aac'
+                        ? 'aac'
+                        : 'webm';
+            const buffer = Buffer.from(match[2], 'base64');
+            if (buffer.length > 0 && buffer.length <= 30 * 1024 * 1024) {
+              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-audio-'));
+              tempAudioDirs.push(dir);
+              const tmpPath = path.join(dir, `track.${ext}`);
+              fs.writeFileSync(tmpPath, buffer);
+              return tmpPath;
+            }
+          }
+        }
+        return null;
+      };
+
+      const resolvedTracks: ResolvedAudioTrackInput[] = [];
+      if (Array.isArray(body.audioTracks) && body.audioTracks.length > 0) {
+        for (let i = 0; i < body.audioTracks.length; i++) {
+          const raw = body.audioTracks[i];
+          const trackPath = resolveAudioSourcePath(raw);
+          if (!trackPath) continue;
+          const dur = await resolveMediaDurationSec(trackPath);
+          const rawStart = Number(raw.startSec);
+          const rawVol = Number(raw.volume);
+          resolvedTracks.push({
+            id: String(raw.id || `track-${i}`),
+            path: trackPath,
+            startSec: Number.isFinite(rawStart) ? Math.max(0, Math.min(120, rawStart)) : 0,
+            volume: Number.isFinite(rawVol) ? Math.max(0, Math.min(2, rawVol)) : 1,
+            durationSec: dur,
+          });
+        }
+      } else {
+        const singlePath = resolveAudioSourcePath({
+          diskPath: body.linkedAudioDiskPath,
+          workspaceRelPath: body.linkedAudioWorkspaceRelPath,
+          audioUrl: body.linkedAudioUrl,
+          audioDataUrl: body.linkedAudioDataUrl,
+        });
+        if (singlePath) {
+          const dur = await resolveMediaDurationSec(singlePath);
+          resolvedTracks.push({
+            id: 'primary',
+            path: singlePath,
+            startSec: 0,
+            volume: 1,
+            durationSec: dur,
+          });
+        }
+      }
+
+      const maxAudioEndSec = resolvedTracks.reduce(
+        (acc, t) => Math.max(acc, t.startSec + t.durationSec),
+        0
+      );
+      const targetDurationSec = Math.max(
+        1,
+        Math.min(120, Math.max(sceneDurationSec, maxAudioEndSec))
+      );
+
+      sendEvent('progress', {
+        percent: 1,
+        renderedFrames: 0,
+        totalFrames: Math.ceil(targetDurationSec * fps),
+        stage: `Подготовка рендера ${dims.w}×${dims.h} · ${Math.ceil(targetDurationSec * fps)} кадров...`,
+      });
+
+      const sfxVolume =
+        typeof body.sfxVolume === 'number' && Number.isFinite(body.sfxVolume)
+          ? Math.max(0, Math.min(2, body.sfxVolume))
+          : 0.35;
+
+      const renderResult = await renderHtmlSceneToMp4({
+        html,
+        width: dims.w,
+        height: dims.h,
+        fps,
+        durationSec: targetDurationSec,
+        outputPath: renderOutPath,
+        audioInputPath: resolvedTracks[0]?.path ?? null,
+        audioDurationSec: resolvedTracks[0]?.durationSec ?? undefined,
+        audioTracks: resolvedTracks,
+        sfxVolume,
+        signal: abortController.signal,
+        onRegisterProcess: (killFn) => {
+          activeKillFn = killFn;
+        },
+        onProgress: (p) => sendEvent('progress', p),
+      });
+
+      let workspaceRelPath: string | undefined;
+      let savedDiskPath = renderOutPath;
+      if (workspaceOutPath && customDir) {
+        try {
+          fs.copyFileSync(renderOutPath, workspaceOutPath);
+          workspaceRelPath = `output/${fileName}`;
+          savedDiskPath = workspaceOutPath;
+        } catch {}
+      }
+
+      sendEvent('done', {
+        percent: 100,
+        renderedFrames: renderResult.frames,
+        totalFrames: renderResult.framesToRender,
+        stage: 'Готово',
+        fileName,
+        mediaUrl: `/api/renders/${fileName}`,
+        workspaceRelPath,
+        diskPath: savedDiskPath,
+        durationSec: renderResult.durationSec,
+        hasAudio: resolvedTracks.length > 0 || Boolean(renderResult.capturedSfx),
+      });
+      res.end();
+    } catch (err) {
+      if (abortController.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        fail('Рендер остановлен.');
+        return;
+      }
+      fail(err instanceof Error ? err.message : 'Неизвестная ошибка рендера.');
+    } finally {
+      clearTimeout(renderTimeout);
+      if (activeRenders.get(renderKey)) {
+        activeRenders.delete(renderKey);
+      }
+      for (const dir of tempAudioDirs) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+  });
+
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.versions.electron);
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = process.env.CRODS_DIST_DIR
+      ? path.resolve(process.env.CRODS_DIST_DIR)
+      : fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'))
+        ? path.resolve(__dirname, 'dist')
+        : path.resolve(__dirname, '..', 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  activeListenPort = port;
+  const host = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
+  const server = app.listen(port, host, () => {
+    const addr = server.address();
+    if (addr && typeof addr === 'object' && typeof addr.port === 'number') {
+      activeListenPort = addr.port;
+    }
+    console.log(`CRODS STUDIO listening on http://${host}:${activeListenPort}`);
+  });
+  server.on('error', (err) => {
+    console.error('Server listen error:', err);
+    const hook = (globalThis as { __crodsOnServerError?: (e: unknown) => void }).__crodsOnServerError;
+    if (process.env.CRODS_EMBEDDED === '1' && typeof hook === 'function') {
+      hook(err);
+    } else {
+      process.exit(1);
+    }
+  });
+  // A long render streams SSE for minutes; do not let Node's default request
+  // timeout (or a 2-minute socket timeout) kill it half way.
+  server.timeout = 0;
+  server.requestTimeout = 0;
+  server.headersTimeout = 0;
+  server.keepAliveTimeout = 10 * 60 * 1000;
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  const hook = (globalThis as { __crodsOnServerError?: (e: unknown) => void }).__crodsOnServerError;
+  if (process.env.CRODS_EMBEDDED === '1' && typeof hook === 'function') {
+    hook(err);
+  } else {
+    process.exit(1);
+  }
+});

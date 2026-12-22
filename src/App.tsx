@@ -1,0 +1,3339 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Layers, PanelLeftOpen } from 'lucide-react';
+import { ChatPanel } from './components/ChatPanel';
+import { getCardPreviewBox } from './components/CanvasCard';
+import { ConfirmDeleteChatModal } from './components/ConfirmDeleteChatModal';
+import { ConfirmDeleteModal } from './components/ConfirmDeleteModal';
+import { FullscreenSceneModal } from './components/FullscreenSceneModal';
+import { InfiniteCanvas } from './components/InfiniteCanvas';
+import {
+  NodeLibraryDrawer,
+  type NodeLibraryPresetKind,
+} from './components/NodeLibraryDrawer';
+import {
+  PreRenderAudioMixerModal,
+  hasSceneEmbeddedWebAudio,
+} from './components/PreRenderAudioMixerModal';
+import { SettingsModal } from './components/SettingsModal';
+import { WelcomeModal } from './components/WelcomeModal';
+import { WorkspaceModal } from './components/WorkspaceModal';
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_TTS_SETTINGS,
+  DEFAULT_TTS_VOICE_SETTINGS,
+  INITIAL_STARTER_CARDS,
+  INITIAL_STARTER_CONNECTIONS,
+  calculateCostRub,
+  ensureProvidersInSettings,
+  findModelBySelectionKey,
+  getModelSelectionKey,
+  inferProviderLabelFromUrl,
+  migrateTtsVoiceSettings,
+  resolveTtsCostRub,
+  resolveTtsRatePer1kChars,
+  resolveVoicePresetLabel,
+} from './data/presets';
+import { analyzeAudioBufferSource, buildFallbackWaveform } from './utils/audioWaveform';
+import {
+  DEFAULT_INHERITANCE_FILTER_CONFIG,
+  buildAudioLabelMap,
+  getCardSourcePinType,
+  getInheritedAssets,
+  getPinDefaultColor,
+  migrateLegacyAudioBindingsToWires,
+  resolveConnectionPinType,
+  resolveLinkedAudioCard,
+  wouldCreateExecCycle,
+} from './utils/linkedAudio';
+import { I18nProvider, getTranslations } from './i18n';
+import { estimateSceneDurationSec, extractDurationSecFromPrompt } from './utils/sceneDuration';
+import type {
+  AttachmentItem,
+  CanvasCamera,
+  CanvasCard,
+  CanvasConnection,
+  CanvasGroupFrame,
+  CanvasTextSticker,
+  ChatMessage,
+  ChatSession,
+  ComposerMode,
+  GenerationTelemetry,
+  InheritanceFilterConfig,
+  PersistedStudioState,
+  SceneAudioTrackPlacement,
+  SceneFormat,
+  StudioLanguage,
+  StudioSettings,
+  TokenUsage,
+  TtsVoiceSettings,
+  WorkspaceRule,
+} from './types/studio';
+
+const STORAGE_KEY = 'crods-ai-live:v4';
+const CHAT_PANEL_WIDTH_KEY = 'crods-ai-live:chatPanelWidth';
+const WELCOME_DISMISSED_KEY = 'crods-studio:welcomeDismissed';
+const CURRENT_SCHEMA_VERSION = 4;
+
+function clampChatPanelWidth(value: unknown, fallback = 33): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(50, Math.max(24, Number(num.toFixed(2))));
+}
+
+function pluralRu(count: number, one: string, few: string, many: string): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  if (mod100 >= 11 && mod100 <= 14) return many;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
+
+function resetStuckRenderingCards(cards: CanvasCard[]): { cards: CanvasCard[]; changed: boolean } {
+  let changed = false;
+  const next = cards.map((c) => {
+    const hasValidPreview = Boolean(c.code || c.mediaUrl);
+    const hasStaleReloadError = Boolean(
+      c.errorMessage && /Прервано при перезагрузке/i.test(c.errorMessage)
+    );
+    const isStuckRendering = c.status === 'rendering';
+    const isErrorWithValidCode = c.status === 'error' && hasValidPreview;
+
+    if (isStuckRendering || isErrorWithValidCode || (hasValidPreview && hasStaleReloadError)) {
+      changed = true;
+      return {
+        ...c,
+        status: 'ready' as const,
+        progressPercent: undefined,
+        progressStage: undefined,
+        errorMessage: hasStaleReloadError || isErrorWithValidCode ? undefined : c.errorMessage,
+      };
+    }
+    return c;
+  });
+  return { cards: next, changed };
+}
+
+/** Server-held credentials and tariffs reported by GET /api/config. */
+interface ServerConfig {
+  hasServerApiKey: boolean;
+  apiBaseUrl: string;
+  currency: { code: string; label: string };
+  hasServerTtsKey: boolean;
+  ttsBaseUrl: string;
+  ratesPer1kCharsRub?: Record<string, number>;
+  defaultRatePer1kCharsRub?: number;
+}
+
+const SUPPORTED_CANVAS_EXTS = new Set([
+  'mp4',
+  'mov',
+  'webm',
+  'mp3',
+  'wav',
+  'ogg',
+  'm4a',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'xml',
+  'json',
+  'srt',
+  'md',
+]);
+
+function formatTime(date = new Date()): string {
+  return date.toLocaleTimeString('ru-RU', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function createEmptyChatSession(title = 'New chat'): ChatSession {
+  return {
+    id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    isCustomTitle: false,
+    createdAt: formatTime(),
+    messages: [],
+    lastCostRub: 0,
+    sessionCostRub: 0,
+  };
+}
+
+function deriveChatTitle(prompt: string, fallback = 'New chat'): string {
+  const compact = prompt.trim().replace(/\s+/g, ' ');
+  if (!compact) return fallback;
+  return compact.length > 34 ? `${compact.slice(0, 34)}…` : compact;
+}
+
+function normalizeLoadedSessions(
+  proj?: Partial<PersistedStudioState> | null,
+  lang: StudioLanguage = 'en'
+): {
+  sessions: ChatSession[];
+  activeId: string;
+} {
+  const defaultTitle = lang === 'ru' ? 'Новый чат' : 'New chat';
+  if (proj?.chatSessions && proj.chatSessions.length > 0) {
+    const cleaned = proj.chatSessions.map((s) => ({
+      ...s,
+      messages: (s.messages ?? []).map((m) =>
+        m.status === 'generating'
+          ? {
+              ...m,
+              status: 'aborted' as const,
+              text: lang === 'ru' ? 'Прервано при перезагрузке' : 'Interrupted on reload',
+            }
+          : m
+      ),
+      lastCostRub: typeof s.lastCostRub === 'number' ? s.lastCostRub : 0,
+      sessionCostRub: typeof s.sessionCostRub === 'number' ? s.sessionCostRub : 0,
+    }));
+    const validActive =
+      proj.activeChatId && cleaned.some((s) => s.id === proj.activeChatId)
+        ? proj.activeChatId
+        : cleaned[0].id;
+    return { sessions: cleaned, activeId: validActive };
+  }
+
+  if (proj?.messages && proj.messages.length > 0) {
+    const firstUser = proj.messages.find((m) => m.role === 'user');
+    const migrated: ChatSession = {
+      id: `chat-${Date.now()}`,
+      title: firstUser ? deriveChatTitle(firstUser.text, defaultTitle) : defaultTitle,
+      isCustomTitle: false,
+      createdAt: proj.messages[0]?.timestamp || formatTime(),
+      messages: proj.messages,
+      lastCostRub: typeof proj.lastCostRub === 'number' ? proj.lastCostRub : 0,
+      sessionCostRub: typeof proj.sessionCostRub === 'number' ? proj.sessionCostRub : 0,
+    };
+    return { sessions: [migrated], activeId: migrated.id };
+  }
+
+  const fresh = createEmptyChatSession(defaultTitle);
+  return { sessions: [fresh], activeId: fresh.id };
+}
+
+function loadInitialLocalState(): Partial<PersistedStudioState> | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedStudioState>;
+    if (parsed.schemaVersion !== CURRENT_SCHEMA_VERSION) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function getFileExt(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot !== -1 ? name.slice(dot + 1).toLowerCase() : '';
+}
+
+function sanitizeBaseName(title: string, fallback: string): string {
+  const clean = title
+    .toLowerCase()
+    .replace(/[^a-zа-яё0-9_-]+/gi, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+  return clean || fallback;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`Не удалось прочитать файл ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error(`Не удалось прочитать файл ${file.name}`));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, raw] = dataUrl.includes(',') ? dataUrl.split(',') : ['', dataUrl];
+  const mimeMatch = header.match(/data:([^;]+)/);
+  const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+  const binary = atob(raw);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([buffer], { type: mime });
+}
+
+export default function App() {
+  const [isStateLoaded, setIsStateLoaded] = useState<boolean>(false);
+
+  const [splitPercent, setSplitPercent] = useState<number>(() => {
+    try {
+      const saved = localStorage.getItem(CHAT_PANEL_WIDTH_KEY);
+      if (saved !== null) return clampChatPanelWidth(saved, 33);
+    } catch {
+      // Ignore storage read errors
+    }
+    return 33;
+  });
+  const [isResizingSplit, setIsResizingSplit] = useState<boolean>(false);
+  const [windowWidth, setWindowWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
+
+  const [settings, setSettings] = useState<StudioSettings>(() => ensureProvidersInSettings(undefined));
+  const activeLang: StudioLanguage = settings.language ?? 'en';
+  const t = useMemo(() => getTranslations(activeLang), [activeLang]);
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const [composerMode, setComposerMode] = useState<ComposerMode>('media');
+  const [ttsVoiceSettings, setTtsVoiceSettings] = useState<TtsVoiceSettings>(
+    DEFAULT_TTS_VOICE_SETTINGS
+  );
+
+  const [selectedModelId, setSelectedModelId] = useState<string>('');
+  const [selectedFormat, setSelectedFormat] = useState<SceneFormat>('9:16');
+
+  const [camera, setCamera] = useState<CanvasCamera>({ x: 40, y: 30, zoom: 0.85 });
+  const [cards, setCards] = useState<CanvasCard[]>(INITIAL_STARTER_CARDS);
+  const [connections, setConnections] = useState<CanvasConnection[]>(INITIAL_STARTER_CONNECTIONS);
+  const [textStickers, setTextStickers] = useState<CanvasTextSticker[]>([]);
+  const [groupFrames, setGroupFrames] = useState<CanvasGroupFrame[]>([]);
+  const [attachedAudioIds, setAttachedAudioIds] = useState<string[]>([]);
+
+  const initialEmptyChat = useMemo(() => createEmptyChatSession(), []);
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>([initialEmptyChat]);
+  const [activeChatId, setActiveChatId] = useState<string>(initialEmptyChat.id);
+
+  const [workspaceRules, setWorkspaceRules] = useState<WorkspaceRule[]>([]);
+  const [workspaceFolderName, setWorkspaceFolderName] = useState<string>('');
+  const [workspaceFolderPath, setWorkspaceFolderPath] = useState<string>('');
+  const dirHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
+
+  const [selectedForEditId, setSelectedForEditId] = useState<string | null>(null);
+  const [fullscreenCardId, setFullscreenCardId] = useState<string | null>(null);
+  const [cardPendingDelete, setCardPendingDelete] = useState<CanvasCard | null>(null);
+  const [bulkPendingDelete, setBulkPendingDelete] = useState<{
+    cards: CanvasCard[];
+    stickers: CanvasTextSticker[];
+  } | null>(null);
+  const [bulkConnPendingDelete, setBulkConnPendingDelete] = useState<string[]>([]);
+  const [chatPendingDelete, setChatPendingDelete] = useState<ChatSession | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WELCOME_DISMISSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [workspaceOpen, setWorkspaceOpen] = useState<boolean>(false);
+  const [isChatCollapsed, setIsChatCollapsed] = useState<boolean>(false);
+  const [isLibraryOpen, setIsLibraryOpen] = useState<boolean>(false);
+  const [mixerPendingCardId, setMixerPendingCardId] = useState<string | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isFixing, setIsFixing] = useState<boolean>(false);
+  const [serverConfig, setServerConfig] = useState<ServerConfig | null>(null);
+  const [serverConfigChecked, setServerConfigChecked] = useState<boolean>(false);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const renderControllersRef = useRef<Record<string, AbortController>>({});
+  const hasHydratedBackendRef = useRef<boolean>(false);
+  const allowServerSaveRef = useRef<boolean>(false);
+  const skipNextSaveRef = useRef<boolean>(false);
+  const appliedConfigFallbackRef = useRef<boolean>(false);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg((curr) => (curr === msg ? null : curr)), 2600);
+  }, []);
+
+  // Pull server-side (.env) credential presence and default endpoints.
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/config', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((cfg: ServerConfig | null) => {
+        if (cancelled || !cfg) return;
+        setServerConfig(cfg);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setServerConfigChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Apply server default endpoints ONLY after server studio_state.json has hydrated,
+  // and only when the user has not already configured their own providers/endpoints.
+  useEffect(() => {
+    if (!isStateLoaded || !serverConfig || appliedConfigFallbackRef.current) return;
+    appliedConfigFallbackRef.current = true;
+    setSettings((prev) => {
+      const normalized = ensureProvidersInSettings(prev);
+      const nextTts = {
+        ...DEFAULT_TTS_SETTINGS,
+        ...(normalized.tts ?? {}),
+      };
+
+      const prevProviders = normalized.providers ?? [];
+      const hasMultipleProviders = prevProviders.length > 1;
+      const firstProvider = prevProviders[0];
+      const hasUserCustomBase = Boolean(
+        firstProvider &&
+          (firstProvider.apiBaseUrl ?? '').trim() &&
+          (firstProvider.apiBaseUrl ?? '').trim() !== DEFAULT_SETTINGS.apiBaseUrl
+      );
+      const hasUserModelsOrKey = Boolean(
+        firstProvider &&
+          ((firstProvider.apiKey ?? '').trim() || firstProvider.models.length > 0)
+      );
+
+      let nextProviders = prevProviders;
+      let nextApiBase = normalized.apiBaseUrl;
+      let nextCurrency = normalized.currency ?? serverConfig.currency;
+      let changed = false;
+
+      if (!hasMultipleProviders && !hasUserCustomBase && !hasUserModelsOrKey && serverConfig.apiBaseUrl) {
+        const resolvedUrl = serverConfig.apiBaseUrl;
+        if (resolvedUrl !== firstProvider?.apiBaseUrl || !firstProvider?.currency) {
+          changed = true;
+          nextApiBase = resolvedUrl;
+          nextCurrency = serverConfig.currency;
+          nextProviders = prevProviders.map((p, idx) =>
+            idx === 0
+              ? {
+                  ...p,
+                  apiBaseUrl: resolvedUrl,
+                  name: p.name || inferProviderLabelFromUrl(resolvedUrl),
+                  currency: p.currency ?? serverConfig.currency,
+                }
+              : p
+          );
+        }
+      }
+
+      const prevTtsBase = (nextTts.apiBaseUrl ?? '').trim();
+      const keepTtsBase =
+        Boolean(prevTtsBase) && prevTtsBase !== DEFAULT_TTS_SETTINGS.apiBaseUrl;
+      const resolvedTtsBase = keepTtsBase ? nextTts.apiBaseUrl : serverConfig.ttsBaseUrl;
+      if (resolvedTtsBase !== nextTts.apiBaseUrl) {
+        changed = true;
+      }
+
+      if (!changed) return prev;
+      return {
+        ...normalized,
+        apiBaseUrl: nextApiBase,
+        currency: nextCurrency,
+        providers: nextProviders,
+        tts: {
+          ...nextTts,
+          apiBaseUrl: resolvedTtsBase,
+        },
+      };
+    });
+  }, [isStateLoaded, serverConfig]);
+
+  // Apply a complete studio state object (either from server studio_state.json or first-launch migration)
+  const applyHydratedState = useCallback((proj: Partial<PersistedStudioState>) => {
+    const hydratedLang: StudioLanguage =
+      proj.language === 'ru' || proj.settings?.language === 'ru' ? 'ru' : 'en';
+    const nextSettings = ensureProvidersInSettings(
+      proj.settings
+        ? ({
+            ...proj.settings,
+            language: hydratedLang,
+          } as StudioSettings & {
+            routerAiKey?: string;
+            routerAiEndpoint?: string;
+          })
+        : ({ language: hydratedLang } as StudioSettings)
+    );
+    setSettings(nextSettings);
+
+    const resetResult = resetStuckRenderingCards(
+      Array.isArray(proj.cards) ? proj.cards : INITIAL_STARTER_CARDS
+    );
+    const migrated = migrateLegacyAudioBindingsToWires(
+      resetResult.cards,
+      Array.isArray(proj.connections) ? proj.connections : INITIAL_STARTER_CONNECTIONS
+    );
+    setCards(migrated.cards);
+    setConnections(migrated.connections);
+    setTextStickers(Array.isArray(proj.textStickers) ? proj.textStickers : []);
+    setGroupFrames(Array.isArray(proj.groupFrames) ? proj.groupFrames : []);
+    if (proj.camera) setCamera(proj.camera);
+
+    if (typeof proj.chatPanelWidth === 'number') {
+      setSplitPercent(clampChatPanelWidth(proj.chatPanelWidth, 33));
+    }
+
+    const normalizedChats = normalizeLoadedSessions(proj, hydratedLang);
+    setChatSessions(normalizedChats.sessions);
+    setActiveChatId(normalizedChats.activeId);
+
+    if (proj.ttsVoiceSettings) {
+      setTtsVoiceSettings(migrateTtsVoiceSettings(proj.ttsVoiceSettings));
+    }
+
+    const enabledModels = nextSettings.models.filter((m) => m.enabled);
+    if (enabledModels.length > 0) {
+      const matched =
+        typeof proj.selectedModelId === 'string' && proj.selectedModelId
+          ? findModelBySelectionKey(enabledModels, proj.selectedModelId)
+          : undefined;
+      setSelectedModelId(getModelSelectionKey(matched ?? enabledModels[0]));
+    } else {
+      setSelectedModelId(typeof proj.selectedModelId === 'string' ? proj.selectedModelId : '');
+    }
+
+    if (proj.selectedFormat) setSelectedFormat(proj.selectedFormat);
+    setWorkspaceRules(Array.isArray(proj.workspaceRules) ? proj.workspaceRules : []);
+    setWorkspaceFolderName(proj.workspaceFolderName ?? '');
+    setWorkspaceFolderPath(proj.workspaceFolderPath ?? '');
+    if (typeof proj.welcomeDismissed === 'boolean') {
+      setWelcomeDismissed(proj.welcomeDismissed);
+    }
+  }, []);
+
+  // Single Source of Truth hydration: ALWAYS wait for GET /api/state first.
+  // Read localStorage ONLY if data/studio_state.json does not exist yet (first launch)
+  // or if the server is temporarily unreachable.
+  useEffect(() => {
+    if (hasHydratedBackendRef.current) return;
+    hasHydratedBackendRef.current = true;
+
+    let cancelled = false;
+    fetch('/api/state', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as {
+          project?: Partial<PersistedStudioState> | null;
+          exists?: boolean;
+        };
+      })
+      .then((data) => {
+        if (cancelled) return;
+        const proj = data?.project ?? null;
+        const fileExists = Boolean(data?.exists);
+
+        if (proj) {
+          // Server file exists and is authoritative — never let stale localStorage override it
+          applyHydratedState(proj);
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(proj));
+          } catch {
+            // Ignore localStorage quota errors
+          }
+          skipNextSaveRef.current = true;
+          allowServerSaveRef.current = true;
+          return;
+        }
+
+        if (fileExists) {
+          // File exists on disk but could not be parsed: keep it safe and load backup read-only
+          const backup = loadInitialLocalState();
+          if (backup) {
+            applyHydratedState(backup);
+          }
+          skipNextSaveRef.current = true;
+          allowServerSaveRef.current = false;
+          showToast(tRef.current.toasts.corruptedBackupLoaded);
+          return;
+        }
+
+        // First launch (no data/studio_state.json yet): migrate from localStorage once if available
+        const legacyLocal = loadInitialLocalState();
+        if (legacyLocal) {
+          applyHydratedState(legacyLocal);
+          skipNextSaveRef.current = false; // Persist migrated data to data/studio_state.json immediately
+        } else {
+          skipNextSaveRef.current = true; // Avoid creating an empty file until first edit
+        }
+        allowServerSaveRef.current = true;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        const backup = loadInitialLocalState();
+        if (backup) {
+          applyHydratedState(backup);
+        }
+        skipNextSaveRef.current = true;
+        allowServerSaveRef.current = false; // Never overwrite server state when we couldn't read it
+        showToast(tRef.current.toasts.serverUnreachableBackup);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsStateLoaded(true);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [applyHydratedState, showToast]);
+
+  // Auto-save state to server data/studio_state.json (400ms debounce, atomic write)
+  // and mirror to localStorage as backup. NEVER writes before initial hydration completes.
+  useEffect(() => {
+    if (!isStateLoaded) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+
+    const normalizedSettings = ensureProvidersInSettings(settings);
+    const stateToSave: PersistedStudioState = {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      selectedModelId,
+      selectedFormat,
+      language: normalizedSettings.language ?? 'en',
+      settings: normalizedSettings,
+      ttsVoiceSettings,
+      camera,
+      cards,
+      connections,
+      textStickers,
+      groupFrames,
+      chatSessions,
+      activeChatId,
+      workspaceRules,
+      workspaceFolderName,
+      workspaceFolderPath,
+      chatPanelWidth: splitPercent,
+      welcomeDismissed,
+    };
+
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(stateToSave));
+    } catch {
+      // Ignore quota errors (e.g. large dropped video DataURLs still save to server)
+    }
+
+    if (!allowServerSaveRef.current) return;
+
+    const timer = setTimeout(() => {
+      fetch('/api/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(stateToSave),
+      }).catch(() => {});
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [
+    activeChatId,
+    camera,
+    cards,
+    chatSessions,
+    connections,
+    groupFrames,
+    isStateLoaded,
+    selectedFormat,
+    selectedModelId,
+    settings,
+    splitPercent,
+    textStickers,
+    ttsVoiceSettings,
+    workspaceFolderName,
+    workspaceFolderPath,
+    workspaceRules,
+  ]);
+
+  // Keep selectedModelId synchronized with enabled models (using composite providerId::modelId key)
+  useEffect(() => {
+    if (!isStateLoaded) return;
+    const active = settings.models.filter((m) => m.enabled);
+    if (active.length === 0) {
+      if (selectedModelId !== '') setSelectedModelId('');
+      return;
+    }
+    const matched = findModelBySelectionKey(active, selectedModelId);
+    const targetKey = getModelSelectionKey(matched ?? active[0]);
+    if (selectedModelId !== targetKey) {
+      setSelectedModelId(targetKey);
+    }
+  }, [isStateLoaded, selectedModelId, settings.models]);
+
+  // Split resize
+  useEffect(() => {
+    if (!isResizingSplit) return;
+    const handleMove = (e: PointerEvent) => {
+      if (!containerRef.current) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
+      const nextWidth = clampChatPanelWidth(rawPct, 33);
+      setSplitPercent(nextWidth);
+      try {
+        localStorage.setItem(CHAT_PANEL_WIDTH_KEY, String(nextWidth));
+      } catch {
+        // Ignore storage write errors
+      }
+    };
+    const handleUp = () => setIsResizingSplit(false);
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    return () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+  }, [isResizingSplit]);
+
+  useEffect(() => {
+    const updateWidth = () => {
+      const nextW = containerRef.current?.clientWidth || window.innerWidth;
+      if (nextW > 0) setWindowWidth(nextW);
+    };
+    updateWidth();
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, []);
+
+  const chatOverlayWidthPx = useMemo(() => {
+    if (isChatCollapsed) return 0;
+    if (windowWidth >= 1024) {
+      return Math.round((windowWidth * splitPercent) / 100);
+    }
+    return Math.min(Math.round(windowWidth * 0.92), 380);
+  }, [isChatCollapsed, splitPercent, windowWidth]);
+
+  const libraryPanelWidthPx = useMemo(
+    () => Math.min(312, Math.max(264, Math.round(windowWidth * 0.27))),
+    [windowWidth]
+  );
+
+  const libraryOverlayWidthPx = isLibraryOpen ? libraryPanelWidthPx : 0;
+
+  const computeNextCardPosition = useCallback(
+    (format: SceneFormat, parentCard?: CanvasCard | null): { x: number; y: number } => {
+      if (parentCard) {
+        const parentBox = getCardPreviewBox(parentCard.format, parentCard.cardType);
+        return { x: parentCard.x + parentBox.width + 72, y: parentCard.y };
+      }
+      if (cards.length === 0) {
+        return {
+          x: Math.max(80, Math.round((chatOverlayWidthPx + 60 - camera.x) / camera.zoom)),
+          y: Math.max(60, Math.round((80 - camera.y) / camera.zoom)),
+        };
+      }
+      let rightmostX = -Infinity;
+      let refY = 80;
+      for (const c of cards) {
+        const box = getCardPreviewBox(c.format, c.cardType);
+        if (c.x + box.width > rightmostX) {
+          rightmostX = c.x + box.width;
+          refY = c.y;
+        }
+      }
+      const nextBox = getCardPreviewBox(format, 'video');
+      if (rightmostX > 2200) {
+        return { x: 80, y: refY + nextBox.height + 160 };
+      }
+      return { x: rightmostX + 72, y: refY };
+    },
+    [camera.x, camera.y, camera.zoom, cards, chatOverlayWidthPx]
+  );
+
+  const saveFileToWorkspace = useCallback(
+    async (
+      fileName: string,
+      content: string,
+      options?: { isBase64?: boolean; remoteUrl?: string; rawFile?: File; subDir?: string }
+    ): Promise<{ relPath: string; diskPath?: string } | undefined> => {
+      const safeName = fileName.replace(/[\\/]/g, '_');
+      const subDir = options?.subDir?.replace(/[^a-zA-Z0-9_-]/g, '') || '';
+      const relPath = subDir ? `${subDir}/${safeName}` : safeName;
+
+      if (dirHandleRef.current) {
+        try {
+          const targetDir = subDir
+            ? await dirHandleRef.current.getDirectoryHandle(subDir, { create: true })
+            : dirHandleRef.current;
+          const fh = await targetDir.getFileHandle(safeName, { create: true });
+          const writable = await fh.createWritable();
+          if (options?.rawFile) {
+            await writable.write(options.rawFile);
+          } else if (options?.remoteUrl && /^(https?:\/\/|\/)/i.test(options.remoteUrl)) {
+            const resp = await fetch(options.remoteUrl);
+            const blob = await resp.blob();
+            await writable.write(blob);
+          } else if (options?.isBase64) {
+            await writable.write(dataUrlToBlob(content));
+          } else {
+            await writable.write(content);
+          }
+          await writable.close();
+          return { relPath };
+        } catch {
+          // Fall through to backend save
+        }
+      }
+
+      if (workspaceFolderPath) {
+        try {
+          let payloadContent = content;
+          let payloadBase64 = Boolean(options?.isBase64);
+
+          if (options?.rawFile && !payloadContent) {
+            const ext = getFileExt(safeName);
+            const isBinary = ['mp4', 'mov', 'webm', 'mp3', 'wav', 'ogg', 'm4a', 'png', 'jpg', 'jpeg', 'webp'].includes(ext);
+            if (isBinary) {
+              payloadContent = await readFileAsDataUrl(options.rawFile);
+              payloadBase64 = true;
+            } else {
+              payloadContent = await readFileAsText(options.rawFile);
+              payloadBase64 = false;
+            }
+          }
+
+          const res = await fetch('/api/workspace/save-file', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folderPath: workspaceFolderPath,
+              fileName: safeName,
+              subDir: subDir || undefined,
+              content: payloadContent,
+              isBase64: payloadBase64,
+              remoteUrl: options?.remoteUrl,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              relPath?: string;
+              diskPath?: string;
+              savedPath?: string;
+            };
+            return {
+              relPath: data.relPath || relPath,
+              diskPath: data.diskPath || data.savedPath,
+            };
+          }
+        } catch {
+          // Ignore backend write error
+        }
+      }
+
+      return undefined;
+    },
+    [workspaceFolderPath]
+  );
+
+  const handleOpenFolder = useCallback(
+    async (card: CanvasCard) => {
+      try {
+        const res = await fetch('/api/open-folder', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filePath: card.diskPath,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+            relPath: card.workspaceRelPath,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!res.ok || !data.ok) {
+          showToast(data.error || tRef.current.toasts.openFolderError);
+          return;
+        }
+        showToast(
+          card.workspaceRelPath
+            ? tRef.current.toasts.folderOpenedPath(card.workspaceRelPath)
+            : tRef.current.toasts.folderOpened
+        );
+      } catch {
+        showToast(tRef.current.toasts.localServerError);
+      }
+    },
+    [showToast, workspaceFolderPath]
+  );
+
+  const handleSaveReferenceFile = useCallback(
+    async (file: File): Promise<{ relPath: string; diskPath?: string } | undefined> => {
+      if (!dirHandleRef.current && !workspaceFolderPath) return undefined;
+      const saved = await saveFileToWorkspace(file.name, '', { rawFile: file, subDir: 'output' });
+      if (saved?.relPath) {
+        showToast(tRef.current.toasts.refSaved(saved.relPath));
+      }
+      return saved;
+    },
+    [saveFileToWorkspace, showToast, workspaceFolderPath]
+  );
+
+  const handleDropFilesOnCanvas = useCallback(
+    async (files: File[], worldX: number, worldY: number) => {
+      const currT = tRef.current;
+      const validFiles = files.filter((f) => SUPPORTED_CANVAS_EXTS.has(getFileExt(f.name)));
+      if (validFiles.length === 0) {
+        showToast(currT.toasts.unsupportedExts);
+        return;
+      }
+
+      const nowStr = formatTime();
+      const createdCards: CanvasCard[] = [];
+      let savedCount = 0;
+
+      for (let idx = 0; idx < validFiles.length; idx++) {
+        const file = validFiles[idx];
+        const ext = getFileExt(file.name);
+        const isVideo = ext === 'mp4' || ext === 'mov' || ext === 'webm';
+        const isAudio = ext === 'mp3' || ext === 'wav' || ext === 'ogg' || ext === 'm4a';
+        const isImage = ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp';
+
+        const cardId = `drop-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+        const x = Math.round(worldX + idx * 48);
+        const y = Math.round(worldY + idx * 48);
+
+        if (isAudio) {
+          const [dataUrl, arrayBuf] = await Promise.all([
+            readFileAsDataUrl(file),
+            file.arrayBuffer(),
+          ]);
+          const analyzed = await analyzeAudioBufferSource(arrayBuf, 42);
+          const saved = await saveFileToWorkspace(file.name, dataUrl, {
+            isBase64: true,
+            rawFile: file,
+            subDir: 'output',
+          });
+          if (saved) savedCount++;
+
+          createdCards.push({
+            id: cardId,
+            cardType: 'audio',
+            x,
+            y,
+            title: file.name,
+            summary: currT.cards.audioTrackFallback,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+            modelId: 'local-audio',
+            modelLabel: currT.toasts.localAudioLabel,
+            createdAt: nowStr,
+            audioUrl: dataUrl,
+            voiceLabel: currT.toasts.localFileLabel,
+            durationSec: analyzed?.durationSec ?? 0,
+            waveform: analyzed?.waveform ?? buildFallbackWaveform(file.name, 42),
+            fileName: file.name,
+            fileExt: ext,
+            fileSizeBytes: file.size,
+            workspaceRelPath: saved?.relPath,
+            diskPath: saved?.diskPath,
+          });
+        } else if (isVideo) {
+          const dataUrl = await readFileAsDataUrl(file);
+          const saved = await saveFileToWorkspace(file.name, dataUrl, {
+            isBase64: true,
+            rawFile: file,
+            subDir: 'output',
+          });
+          if (saved) savedCount++;
+
+          createdCards.push({
+            id: cardId,
+            cardType: 'video',
+            videoSourceType: 'media-video',
+            x,
+            y,
+            title: file.name,
+            summary: currT.toasts.videoInWorkspaceSummary,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+            modelId: 'local-file',
+            modelLabel: currT.toasts.localFileLabel,
+            createdAt: nowStr,
+            mediaUrl: dataUrl,
+            fileName: file.name,
+            fileExt: ext,
+            fileSizeBytes: file.size,
+            workspaceRelPath: saved?.relPath,
+            diskPath: saved?.diskPath,
+          });
+        } else if (isImage) {
+          const dataUrl = await readFileAsDataUrl(file);
+          const saved = await saveFileToWorkspace(file.name, dataUrl, {
+            isBase64: true,
+            rawFile: file,
+            subDir: 'output',
+          });
+          if (saved) savedCount++;
+
+          createdCards.push({
+            id: cardId,
+            cardType: 'file',
+            x,
+            y,
+            title: file.name,
+            summary: currT.toasts.imageSummary,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+            modelId: 'local-file',
+            modelLabel: currT.toasts.localFileLabel,
+            createdAt: nowStr,
+            previewImageUrl: dataUrl,
+            fileName: file.name,
+            fileExt: ext,
+            fileSizeBytes: file.size,
+            workspaceRelPath: saved?.relPath,
+            diskPath: saved?.diskPath,
+          });
+        } else {
+          const textContent = await readFileAsText(file);
+          const saved = await saveFileToWorkspace(file.name, textContent, {
+            rawFile: file,
+            subDir: 'output',
+          });
+          if (saved) savedCount++;
+
+          let cutsCount: number | undefined;
+          if (ext === 'xml') {
+            const matches = textContent.match(/<clipitem\b/gi);
+            if (matches && matches.length > 0) cutsCount = matches.length;
+          } else if (ext === 'srt') {
+            const blocks = textContent.trim().split(/\r?\n\r?\n/);
+            if (blocks.length > 0) cutsCount = blocks.length;
+          }
+
+          createdCards.push({
+            id: cardId,
+            cardType: 'file',
+            x,
+            y,
+            title: file.name,
+            summary: currT.toasts.fileExtSummary(ext),
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+            modelId: 'local-file',
+            modelLabel: currT.toasts.localFileLabel,
+            createdAt: nowStr,
+            fileName: file.name,
+            fileExt: ext,
+            fileSizeBytes: file.size,
+            workspaceRelPath: saved?.relPath,
+            diskPath: saved?.diskPath,
+            fileContent: textContent,
+            cutsCount,
+          });
+        }
+      }
+
+      if (createdCards.length > 0) {
+        setCards((prev) => [...prev, ...createdCards]);
+        if (savedCount > 0) {
+          showToast(
+            createdCards.length === 1
+              ? currT.toasts.fileAddedAndSaved
+              : currT.toasts.filesAddedAndSaved(createdCards.length)
+          );
+        } else {
+          showToast(
+            createdCards.length === 1
+              ? currT.toasts.fileAddedCanvas
+              : currT.toasts.filesAddedCanvas(createdCards.length)
+          );
+        }
+      }
+    },
+    [saveFileToWorkspace, selectedFormat, showToast]
+  );
+
+  const runGeneration = useCallback(
+    async (
+      prompt: string,
+      attachments: AttachmentItem[],
+      options?: { fixCard?: CanvasCard; errorMsg?: string }
+    ) => {
+      const currT = tRef.current;
+      const enabledModels = settings.models.filter((m) => m.enabled);
+      const modelMeta =
+        findModelBySelectionKey(enabledModels, selectedModelId) ?? enabledModels[0];
+
+      const owningProvider =
+        (settings.providers ?? []).find((p) => p.id === modelMeta?.providerId) ??
+        settings.providers?.[0];
+      const targetApiBaseUrl = (owningProvider?.apiBaseUrl ?? settings.apiBaseUrl).trim();
+      const targetApiKey = (owningProvider?.apiKey ?? settings.apiKey).trim();
+
+      const getHost = (urlStr: string): string => {
+        try {
+          return new URL(urlStr.trim()).hostname.toLowerCase();
+        } catch {
+          return '';
+        }
+      };
+
+      const targetHost = getHost(targetApiBaseUrl);
+      const isLocalProvider =
+        targetHost === 'localhost' ||
+        targetHost === '127.0.0.1' ||
+        targetHost === '::1' ||
+        targetHost === '[::1]';
+      const serverHost = serverConfig?.apiBaseUrl ? getHost(serverConfig.apiBaseUrl) : '';
+      const canUseServerKey = Boolean(
+        serverConfig?.hasServerApiKey &&
+          (!settings.providers?.length || (targetHost && targetHost === serverHost))
+      );
+
+      if (!targetApiKey && !canUseServerKey && !isLocalProvider) {
+        showToast(
+          owningProvider?.name
+            ? currT.toasts.missingApiKeyForProvider(owningProvider.name)
+            : currT.toasts.missingApiKeyGeneric
+        );
+        setSettingsOpen(true);
+        return;
+      }
+
+      if (!modelMeta) {
+        showToast(currT.toasts.enableModelFirst);
+        setSettingsOpen(true);
+        return;
+      }
+
+      const activeTarget =
+        options?.fixCard ??
+        (selectedForEditId ? cards.find((c) => c.id === selectedForEditId) ?? null : null);
+      const isFillingEmptyNode = Boolean(
+        !options?.fixCard &&
+          activeTarget &&
+          activeTarget.cardType === 'video' &&
+          !activeTarget.code &&
+          !activeTarget.mediaUrl
+      );
+      const targetFormat: SceneFormat =
+        activeTarget && activeTarget.cardType !== 'audio' ? activeTarget.format : selectedFormat;
+      const nextVersion = isFillingEmptyNode
+        ? Math.max(1, activeTarget?.version || 1)
+        : activeTarget && activeTarget.cardType !== 'audio'
+          ? activeTarget.version + 1
+          : 1;
+      const pos = isFillingEmptyNode && activeTarget
+        ? { x: activeTarget.x, y: activeTarget.y }
+        : computeNextCardPosition(targetFormat, activeTarget);
+
+      // Strict Blueprint pin isolation:
+      // - When a video card is selected for edit, AI sees ONLY cards directly wired to it.
+      // - When an audio card is selected for edit, AI sees ONLY that audio card.
+      // - When NO card is selected for edit, AI receives NO canvas node context at all
+      //   and creates a brand-new independent scene from scratch.
+      const audioLabelMap = buildAudioLabelMap(cards);
+      const connectedNodes =
+        activeTarget?.cardType === 'video'
+          ? getInheritedAssets(activeTarget.id, cards, connections)
+          : { audios: [], images: [], files: [], videoRefs: [] };
+
+      const linkedAudioMap = new Map<string, CanvasCard>();
+      if (activeTarget?.cardType === 'video') {
+        for (const audioCard of connectedNodes.audios) {
+          linkedAudioMap.set(audioCard.id, audioCard);
+        }
+      } else if (activeTarget?.cardType === 'audio') {
+        linkedAudioMap.set(activeTarget.id, activeTarget);
+      }
+      const linkedAudioPayload = Array.from(linkedAudioMap.values()).map((a) => ({
+        id: a.id,
+        label: audioLabelMap.get(a.id),
+        customName: a.customName,
+        title: a.title,
+        fileName: a.fileName,
+        modelId: a.modelId,
+        audioUrl: a.audioUrl,
+        workspaceRelPath: a.workspaceRelPath,
+        durationSec: a.durationSec,
+        voiceLabel: a.voiceLabel,
+        audioText: a.audioText,
+      }));
+      const linkedImagesPayload = connectedNodes.images.map((img) => ({
+        id: img.id,
+        title: img.title,
+        fileName: img.fileName,
+        workspaceRelPath: img.workspaceRelPath,
+        diskPath: img.diskPath,
+        previewImageUrl: img.previewImageUrl,
+      }));
+      const linkedFilesPayload = connectedNodes.files.map((file) => ({
+        id: file.id,
+        title: file.title,
+        fileName: file.fileName,
+        fileExt: file.fileExt,
+        workspaceRelPath: file.workspaceRelPath,
+        fileContent: file.fileContent,
+      }));
+      const linkedVideoRefsPayload = connectedNodes.videoRefs.map((ref) => ({
+        id: ref.id,
+        title: ref.title,
+        version: ref.version,
+        format: ref.format,
+        workspaceRelPath: ref.workspaceRelPath,
+      }));
+
+      const expectsFile =
+        modelMeta.kind === 'image' ||
+        /\b(xml|premiere|srt|json|md|markdown|rough cut|нарезк|субтитр)\b/i.test(prompt) ||
+        (activeTarget?.cardType === 'file' && modelMeta.kind === 'text');
+
+      const expectedCardType: CanvasCard['cardType'] =
+        isFillingEmptyNode && modelMeta.kind !== 'image'
+          ? 'video'
+          : expectsFile
+            ? 'file'
+            : 'video';
+
+      const newCardId = isFillingEmptyNode && activeTarget ? activeTarget.id : `card-${Date.now()}`;
+      const userMsgId = `u-${Date.now()}`;
+      const assistantMsgId = `a-${Date.now() + 1}`;
+      const nowStr = formatTime();
+
+      const pendingCard: CanvasCard = {
+        id: newCardId,
+        cardType: expectedCardType,
+        videoSourceType:
+          expectedCardType === 'video'
+            ? modelMeta.kind === 'video'
+              ? 'media-video'
+              : 'scene'
+            : undefined,
+        x: pos.x,
+        y: pos.y,
+        title:
+          isFillingEmptyNode
+            ? prompt.slice(0, 34) || currT.toasts.newSceneFallback
+            : activeTarget && activeTarget.cardType !== 'audio'
+              ? activeTarget.title
+              : prompt.slice(0, 34) || currT.toasts.newCardFallback,
+        summary: currT.toasts.generatingShort,
+        version: nextVersion,
+        format: targetFormat,
+        status: 'rendering',
+        progressPercent: 1,
+        progressStage: currT.cards.generatingStage,
+        costRub: 0,
+        usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+        modelId: modelMeta.id,
+        modelLabel: modelMeta.label,
+        createdAt: nowStr,
+        parentId: activeTarget?.id,
+      };
+
+      const userMessage: ChatMessage = {
+        id: userMsgId,
+        role: 'user',
+        text: prompt,
+        timestamp: nowStr,
+        attachments: attachments.map((a) => ({
+          name: a.name,
+          type: a.type,
+          previewUrl: a.type === 'image' ? a.content : undefined,
+        })),
+      };
+
+      const pendingAssistant: ChatMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        text: '',
+        timestamp: nowStr,
+        status: 'generating',
+        modelLabel: modelMeta.label,
+        cardId: newCardId,
+      };
+
+      const targetChatId = activeChatId;
+      const targetChat = chatSessions.find((s) => s.id === targetChatId) ?? chatSessions[0];
+      const historyPayload = (targetChat?.messages ?? [])
+        .filter((m) => m.status !== 'generating')
+        .slice(-6)
+        .map((m) => ({ role: m.role, text: m.text }));
+
+      if (isFillingEmptyNode && activeTarget) {
+        // Fill the existing placeholder node in-place so all wired Blueprint pins stay connected.
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === activeTarget.id
+              ? {
+                  ...c,
+                  cardType: expectedCardType,
+                  videoSourceType:
+                    expectedCardType === 'video'
+                      ? modelMeta.kind === 'video'
+                        ? 'media-video'
+                        : 'scene'
+                      : undefined,
+                  title: prompt.slice(0, 34) || currT.toasts.newSceneFallback,
+                  summary: currT.toasts.generatingShort,
+                  version: nextVersion,
+                  status: 'rendering',
+                  errorMessage: undefined,
+                  progressPercent: 1,
+                  progressStage: currT.cards.generatingStage,
+                  modelId: modelMeta.id,
+                  modelLabel: modelMeta.label,
+                }
+              : c
+          )
+        );
+      } else {
+        setCards((prev) => [...prev, pendingCard]);
+        if (activeTarget && !options?.fixCard) {
+          const sourcePin = getCardSourcePinType(activeTarget);
+          const wireLabel =
+            sourcePin === 'audio'
+              ? currT.canvas.defaultWireLabels.audio
+              : sourcePin === 'image'
+                ? currT.canvas.defaultWireLabels.image
+                : sourcePin === 'data'
+                  ? currT.canvas.defaultWireLabels.data
+                  : `v${nextVersion}`;
+          setConnections((prev) => [
+            ...prev,
+            {
+              id: `conn-${Date.now()}`,
+              fromCardId: activeTarget.id,
+              fromSide: 'right',
+              toCardId: newCardId,
+              toSide: 'left',
+              color: getPinDefaultColor(sourcePin),
+              label: wireLabel,
+              pinType: sourcePin,
+            },
+          ]);
+        }
+      }
+
+      setChatSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetChatId) return s;
+          const nextTitle =
+            !s.isCustomTitle && s.messages.length === 0
+              ? deriveChatTitle(prompt, currT.chat.newChat)
+              : s.title;
+          return {
+            ...s,
+            title: nextTitle,
+            messages: [...s.messages, userMessage, pendingAssistant],
+          };
+        })
+      );
+      setIsGenerating(true);
+      if (options?.fixCard) setIsFixing(true);
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      try {
+        const enabledRules = workspaceRules
+          .filter((r) => r.enabled)
+          .map((r) => ({ name: r.name, content: r.content }));
+
+        const response = await fetch('/api/generate', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            modelId: modelMeta.id,
+            modelKind: modelMeta.kind,
+            format: targetFormat,
+            currentCode:
+              activeTarget?.cardType === 'video' && activeTarget.videoSourceType !== 'media-video'
+                ? activeTarget.code
+                : undefined,
+            currentFileContent:
+              activeTarget?.cardType === 'file' ? activeTarget.fileContent : undefined,
+            runtimeError: options?.errorMsg,
+            attachments: attachments.map((a) => ({
+              name: a.name,
+              type: a.type,
+              mimeType: a.mimeType,
+              // Videos travel by workspace path, never as base64: the model
+              // only needs the reference so the render step can read it locally.
+              content:
+                a.type === 'video' || /^data:video\//i.test(a.content) ? '' : a.content,
+              workspaceRelPath:
+                a.type === 'video' ? a.workspaceRelPath || a.name : a.workspaceRelPath,
+              diskPath: a.diskPath,
+              durationSec: a.durationSec,
+              sizeBytes: a.sizeBytes,
+            })),
+            linkedAudio: linkedAudioPayload.length > 0 ? linkedAudioPayload : undefined,
+            linkedImages: linkedImagesPayload.length > 0 ? linkedImagesPayload : undefined,
+            linkedFiles: linkedFilesPayload.length > 0 ? linkedFilesPayload : undefined,
+            linkedVideoRefs:
+              linkedVideoRefsPayload.length > 0 ? linkedVideoRefsPayload : undefined,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+            workspaceRules: enabledRules,
+            history: historyPayload,
+            apiKey: targetApiKey,
+            apiBaseUrl: targetApiBaseUrl,
+          }),
+        });
+
+        type DonePayload = {
+          result?:
+            | {
+                cardType: 'video';
+                videoSourceType: 'scene';
+                title: string;
+                summary: string;
+                runtime: 'html-gsap' | 'react-motion';
+                code: string;
+                durationSec?: number;
+                audioTracks?: SceneAudioTrackPlacement[];
+              }
+            | {
+                cardType: 'video';
+                videoSourceType: 'media-video';
+                title: string;
+                summary: string;
+                mediaUrl: string;
+              }
+            | {
+                cardType: 'file';
+                title: string;
+                summary: string;
+                fileName: string;
+                fileExt: string;
+                fileContent?: string;
+                previewImageUrl?: string;
+                durationLabel?: string;
+                cutsCount?: number;
+              };
+          usage?: TokenUsage;
+          thinkingText?: string;
+          telemetry?: GenerationTelemetry;
+          error?: string;
+        };
+
+        let payload: DonePayload | null = null;
+        const respType = (response.headers.get('content-type') || '').toLowerCase();
+
+        if (respType.includes('text/event-stream') && response.body) {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let sseBuffer = '';
+
+          const processSseBlock = (block: string) => {
+            const lines = block.split(/\r?\n/);
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of lines) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length === 0) return;
+            const parsed = JSON.parse(dataLines.join('\n')) as DonePayload & {
+              thinkingText?: string;
+              telemetry?: GenerationTelemetry;
+              partialCode?: string;
+            };
+
+            if (eventName === 'progress') {
+              setChatSessions((prev) =>
+                prev.map((s) => {
+                  if (s.id !== targetChatId) return s;
+                  return {
+                    ...s,
+                    messages: s.messages.map((m) =>
+                      m.id === assistantMsgId
+                        ? {
+                            ...m,
+                            thinking: parsed.thinkingText ?? m.thinking,
+                            telemetry: parsed.telemetry ?? m.telemetry,
+                          }
+                        : m
+                    ),
+                  };
+                })
+              );
+
+              if (
+                parsed.telemetry?.progressPercent !== undefined ||
+                parsed.telemetry?.stage ||
+                parsed.partialCode
+              ) {
+                setCards((prev) =>
+                  prev.map((c) => {
+                    if (c.id !== newCardId) return c;
+                    return {
+                      ...c,
+                      progressPercent: parsed.telemetry?.progressPercent ?? c.progressPercent,
+                      progressStage: parsed.telemetry?.stage ?? c.progressStage,
+                      code:
+                        parsed.partialCode && parsed.partialCode !== c.code
+                          ? parsed.partialCode
+                          : c.code,
+                    };
+                  })
+                );
+              }
+            } else if (eventName === 'done') {
+              payload = parsed;
+            } else if (eventName === 'error') {
+              throw new Error(parsed.error || 'Не удалось выполнить генерацию.');
+            }
+          };
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            sseBuffer += decoder.decode(value, { stream: true });
+            const blocks = sseBuffer.split(/\r?\n\r?\n/);
+            sseBuffer = blocks.pop() ?? '';
+            for (const block of blocks) {
+              if (block.trim()) processSseBlock(block);
+            }
+          }
+          if (sseBuffer.trim()) {
+            processSseBlock(sseBuffer);
+          }
+        } else {
+          payload = (await response.json()) as DonePayload;
+        }
+
+        if (!response.ok || !payload?.result) {
+          throw new Error(payload?.error || 'Не удалось выполнить генерацию.');
+        }
+
+        const usage: TokenUsage = payload.usage ?? {
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          cached_tokens: 0,
+        };
+        const costRub = calculateCostRub(usage, modelMeta.pricing);
+
+        const res = payload.result;
+        let savedMeta: { relPath: string; diskPath?: string } | undefined;
+
+        if (res.cardType === 'file') {
+          if (res.fileContent) {
+            savedMeta = await saveFileToWorkspace(res.fileName, res.fileContent, { subDir: 'output' });
+          } else if (res.previewImageUrl) {
+            const isData = res.previewImageUrl.startsWith('data:');
+            savedMeta = await saveFileToWorkspace(
+              res.fileName,
+              isData ? res.previewImageUrl : '',
+              isData
+                ? { isBase64: true, subDir: 'output' }
+                : { remoteUrl: res.previewImageUrl, subDir: 'output' }
+            );
+          }
+        } else if (res.videoSourceType === 'scene') {
+          const sceneFileName = `${sanitizeBaseName(res.title, 'scene')}_v${nextVersion}.html`;
+          savedMeta = await saveFileToWorkspace(sceneFileName, res.code, { subDir: 'output' });
+        } else if (res.videoSourceType === 'media-video' && res.mediaUrl) {
+          const videoFileName = `${sanitizeBaseName(res.title, 'video')}_v${nextVersion}.mp4`;
+          const isData = res.mediaUrl.startsWith('data:');
+          savedMeta = await saveFileToWorkspace(
+            videoFileName,
+            isData ? res.mediaUrl : '',
+            isData
+              ? { isBase64: true, subDir: 'output' }
+              : { remoteUrl: res.mediaUrl, subDir: 'output' }
+          );
+        }
+
+        const savedRelPath = savedMeta?.relPath;
+        const savedDiskPath = savedMeta?.diskPath;
+
+        setCards((prev) =>
+          prev.map((c) => {
+            if (c.id !== newCardId) return c;
+            if (res.cardType === 'file') {
+              const sizeBytes = res.fileContent
+                ? new TextEncoder().encode(res.fileContent).length
+                : res.previewImageUrl?.length;
+              return {
+                ...c,
+                cardType: 'file',
+                title: res.title,
+                summary: res.summary,
+                fileName: res.fileName,
+                fileExt: res.fileExt,
+                fileSizeBytes: sizeBytes,
+                workspaceRelPath: savedRelPath,
+                diskPath: savedDiskPath,
+                fileContent: res.fileContent,
+                previewImageUrl: res.previewImageUrl,
+                durationLabel: res.durationLabel,
+                cutsCount: res.cutsCount,
+                status: 'ready',
+                progressPercent: 100,
+                progressStage: undefined,
+                costRub,
+                usage,
+              };
+            }
+            if (res.videoSourceType === 'media-video') {
+              return {
+                ...c,
+                cardType: 'video',
+                videoSourceType: 'media-video',
+                title: res.title,
+                summary: res.summary,
+                mediaUrl: res.mediaUrl,
+                workspaceRelPath: savedRelPath,
+                diskPath: savedDiskPath,
+                status: 'ready',
+                progressPercent: 100,
+                progressStage: undefined,
+                costRub,
+                usage,
+              };
+            }
+            const nextAudioTracks =
+              Array.isArray(res.audioTracks) && res.audioTracks.length > 0
+                ? res.audioTracks
+                : activeTarget?.cardType === 'video'
+                  ? activeTarget.audioTracks
+                  : undefined;
+            const promptDur = extractDurationSecFromPrompt(prompt);
+            const maxLinkedAudioDur = linkedAudioPayload.reduce((acc, a) => {
+              const d = Number(a.durationSec);
+              return Number.isFinite(d) && d > acc ? d : acc;
+            }, 0);
+            const serverDur =
+              typeof res.durationSec === 'number' &&
+              Number.isFinite(res.durationSec) &&
+              res.durationSec > 0
+                ? Math.min(120, Math.max(1, res.durationSec))
+                : null;
+            const resolvedDurationSec =
+              serverDur ??
+              promptDur ??
+              (maxLinkedAudioDur > 0
+                ? Math.min(120, Math.ceil(maxLinkedAudioDur * 10) / 10)
+                : null) ??
+              estimateSceneDurationSec(res.code);
+            return {
+              ...c,
+              cardType: 'video',
+              videoSourceType: 'scene',
+              title: res.title,
+              summary: res.summary,
+              runtime: res.runtime,
+              code: res.code,
+              durationSec: resolvedDurationSec,
+              audioTracks: nextAudioTracks,
+              workspaceRelPath: savedRelPath,
+              diskPath: savedDiskPath,
+              status: 'ready',
+              progressPercent: 100,
+              progressStage: undefined,
+              costRub,
+              usage,
+            };
+          })
+        );
+
+        if (savedRelPath) {
+          showToast(currT.toasts.savedPath(savedRelPath));
+        }
+
+        setChatSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetChatId) return s;
+            return {
+              ...s,
+              lastCostRub: costRub,
+              sessionCostRub: Math.round((s.sessionCostRub + costRub) * 10000) / 10000,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      status: 'updated',
+                      text: res.summary,
+                      costRub,
+                      usage,
+                      thinking: payload?.thinkingText || m.thinking,
+                      telemetry: payload?.telemetry ?? m.telemetry,
+                      timestamp: formatTime(),
+                    }
+                  : m
+              ),
+            };
+          })
+        );
+
+        if (activeTarget && !options?.fixCard) {
+          setSelectedForEditId(newCardId);
+        }
+      } catch (err) {
+        const isAborted = err instanceof Error && err.name === 'AbortError';
+        const message = isAborted
+          ? currT.toasts.stoppedByUser
+          : err instanceof Error
+            ? err.message
+            : currT.toasts.generationErrorFallback;
+
+        setCards((prev) =>
+          prev.map((c) => {
+            if (c.id !== newCardId) return c;
+            if (isFillingEmptyNode && isAborted && !c.code && !c.mediaUrl) {
+              return {
+                ...c,
+                title: currT.cards.emptyScene,
+                summary: currT.cards.awaitingGeneration,
+                status: 'ready',
+                progressPercent: undefined,
+                progressStage: undefined,
+                errorMessage: message,
+              };
+            }
+            return { ...c, status: 'error', errorMessage: message };
+          })
+        );
+
+        setChatSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetChatId) return s;
+            return {
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      status: isAborted ? 'aborted' : 'error',
+                      text: message,
+                      errorDetail: message,
+                      timestamp: formatTime(),
+                    }
+                  : m
+              ),
+            };
+          })
+        );
+      } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setIsGenerating(false);
+        setIsFixing(false);
+      }
+    },
+    [
+      activeChatId,
+      cards,
+      chatSessions,
+      computeNextCardPosition,
+      connections,
+      saveFileToWorkspace,
+      selectedFormat,
+      selectedForEditId,
+      selectedModelId,
+      serverConfig,
+      settings,
+      showToast,
+      workspaceFolderPath,
+      workspaceRules,
+    ]
+  );
+
+  const runTtsGeneration = useCallback(
+    async (text: string, voiceSettings: TtsVoiceSettings) => {
+      const trimmed = text.trim();
+      if (!trimmed || isGenerating) return;
+      const currT = tRef.current;
+
+      const activeVoiceId = voiceSettings.customVoiceId.trim() || voiceSettings.voiceId;
+      const voiceLabel = resolveVoicePresetLabel(activeVoiceId);
+      const titleSnippet =
+        trimmed.length > 34 ? `${trimmed.slice(0, 34)}…` : trimmed;
+      const pos = computeNextCardPosition(selectedFormat, null);
+
+      const newCardId = `audio-${Date.now()}`;
+      const userMsgId = `u-${Date.now()}`;
+      const assistantMsgId = `a-${Date.now() + 1}`;
+      const nowStr = formatTime();
+      const targetChatId = activeChatId;
+
+      const pendingAudioCard: CanvasCard = {
+        id: newCardId,
+        cardType: 'audio',
+        x: pos.x,
+        y: pos.y,
+        title: titleSnippet,
+        summary: currT.toasts.ttsVoiceSummary(voiceLabel),
+        version: 1,
+        format: selectedFormat,
+        status: 'rendering',
+        progressPercent: 18,
+        progressStage: currT.cards.ttsSynthesizing,
+        costRub: 0,
+        usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+        modelId: voiceSettings.modelId,
+        modelLabel: voiceLabel,
+        createdAt: nowStr,
+        audioText: trimmed,
+        voiceId: activeVoiceId,
+        voiceLabel,
+        ttsModelId: voiceSettings.modelId,
+        waveform: buildFallbackWaveform(trimmed, 42),
+        fileExt: 'mp3',
+      };
+
+      const userMessage: ChatMessage = {
+        id: userMsgId,
+        role: 'user',
+        text: `${currT.mixer.voiceoverLabel} (${voiceLabel}): ${trimmed}`,
+        timestamp: nowStr,
+      };
+
+      const pendingAssistant: ChatMessage = {
+        id: assistantMsgId,
+        role: 'assistant',
+        text: '',
+        timestamp: nowStr,
+        status: 'generating',
+        modelLabel: `${voiceSettings.modelId} · ${voiceLabel}`,
+        cardId: newCardId,
+      };
+
+      setCards((prev) => [...prev, pendingAudioCard]);
+      setChatSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetChatId) return s;
+          const nextTitle =
+            !s.isCustomTitle && s.messages.length === 0
+              ? deriveChatTitle(`${currT.mixer.voiceoverLabel}: ${trimmed}`, currT.chat.newChat)
+              : s.title;
+          return {
+            ...s,
+            title: nextTitle,
+            messages: [...s.messages, userMessage, pendingAssistant],
+          };
+        })
+      );
+
+      setIsGenerating(true);
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const progressTimer = window.setInterval(() => {
+        setCards((prev) =>
+          prev.map((c) => {
+            if (c.id !== newCardId || c.status !== 'rendering') return c;
+            const next = Math.min(86, (c.progressPercent ?? 18) + 12);
+            return {
+              ...c,
+              progressPercent: next,
+              progressStage: next >= 60 ? 'Обработка аудиодорожки...' : 'Синтез речи...',
+            };
+          })
+        );
+      }, 650);
+
+      try {
+        const ttsCfg = settings.tts ?? DEFAULT_TTS_SETTINGS;
+        // The server knows the real RouterAI tariff for this model; only fall
+        // back to whatever the user has stored when it has no opinion.
+        const serverRate = serverConfig?.ratesPer1kCharsRub?.[voiceSettings.modelId];
+        const effectiveTtsRate =
+          typeof serverRate === 'number' && serverRate > 0
+            ? serverRate
+            : resolveTtsRatePer1kChars(voiceSettings.modelId) || ttsCfg.ratePer1kCharsRub;
+        const response = await fetch('/api/tts', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: trimmed,
+            title: titleSnippet,
+            voiceId: activeVoiceId,
+            modelId: voiceSettings.modelId,
+            stability: voiceSettings.stability,
+            similarityBoost: voiceSettings.similarityBoost,
+            style: voiceSettings.style,
+            speed: voiceSettings.speed,
+            apiKey: ttsCfg.apiKey.trim(),
+            apiBaseUrl: ttsCfg.apiBaseUrl.trim(),
+            ratePer1kCharsRub: effectiveTtsRate,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+          }),
+        });
+
+        const data = (await response.json()) as {
+          ok?: boolean;
+          fileName?: string;
+          audioUrl?: string;
+          workspaceRelPath?: string;
+          diskPath?: string;
+          charCount?: number;
+          costRub?: number;
+          costSource?: 'api' | 'tariff';
+          sizeBytes?: number;
+          durationSecEstimate?: number;
+          error?: string;
+        };
+
+        if (!response.ok || !data.audioUrl) {
+          throw new Error(data.error || 'Не удалось синтезировать озвучку.');
+        }
+
+        let finalRelPath = data.workspaceRelPath;
+        let finalDiskPath = data.diskPath;
+        if (!finalRelPath && dirHandleRef.current && data.fileName) {
+          const saved = await saveFileToWorkspace(data.fileName, '', {
+            remoteUrl: data.audioUrl,
+            subDir: 'output',
+          });
+          finalRelPath = saved?.relPath;
+          finalDiskPath = finalDiskPath || saved?.diskPath;
+        }
+
+        let decodedDuration = data.durationSecEstimate ?? 0;
+        let decodedWaveform = buildFallbackWaveform(`${trimmed}:${data.fileName}`, 42);
+        try {
+          const audioResp = await fetch(data.audioUrl, { signal: controller.signal });
+          if (audioResp.ok) {
+            const buf = await audioResp.arrayBuffer();
+            const analyzed = await analyzeAudioBufferSource(buf, 42);
+            if (analyzed) {
+              if (analyzed.durationSec > 0) decodedDuration = analyzed.durationSec;
+              if (analyzed.waveform.length > 0) decodedWaveform = analyzed.waveform;
+            }
+          }
+        } catch {
+          // Fallback waveform and estimated duration already prepared
+        }
+
+        // Prefer the provider's real charge (costSource === 'api'); otherwise
+        // fall back to the model's true tariff rather than a guessed number.
+        const costRub = resolveTtsCostRub(
+          data.charCount ?? trimmed.length,
+          typeof serverRate === 'number' && serverRate > 0 ? serverRate : ttsCfg.ratePer1kCharsRub,
+          data.costSource === 'api' ? (data.costRub ?? null) : null
+        );
+        const ext = data.fileName ? getFileExt(data.fileName) || 'mp3' : 'mp3';
+
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === newCardId
+              ? {
+                  ...c,
+                  status: 'ready',
+                  progressPercent: 100,
+                  progressStage: undefined,
+                  audioUrl: data.audioUrl,
+                  durationSec: decodedDuration,
+                  waveform: decodedWaveform,
+                  costRub,
+                  fileName: data.fileName,
+                  fileExt: ext,
+                  fileSizeBytes: data.sizeBytes,
+                  workspaceRelPath: finalRelPath,
+                  diskPath: finalDiskPath,
+                }
+              : c
+          )
+        );
+
+        setChatSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetChatId) return s;
+            return {
+              ...s,
+              lastCostRub: costRub,
+              sessionCostRub: Math.round((s.sessionCostRub + costRub) * 10000) / 10000,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      status: 'updated',
+                      text: currT.toasts.ttsReadySummary(voiceLabel, data.charCount ?? trimmed.length),
+                      costRub,
+                      timestamp: formatTime(),
+                    }
+                  : m
+              ),
+            };
+          })
+        );
+
+        if (finalRelPath) {
+          showToast(currT.toasts.ttsSavedToFolder(finalRelPath));
+        } else {
+          showToast(currT.toasts.ttsAddedToCanvas);
+        }
+      } catch (err) {
+        const isAborted = err instanceof Error && err.name === 'AbortError';
+        const message = isAborted
+          ? currT.toasts.stoppedByUser
+          : err instanceof Error
+            ? err.message
+            : currT.toasts.ttsErrorFallback;
+
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === newCardId
+              ? {
+                  ...c,
+                  status: 'error',
+                  errorMessage: message,
+                  progressPercent: undefined,
+                  progressStage: undefined,
+                }
+              : c
+          )
+        );
+
+        setChatSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetChatId) return s;
+            return {
+              ...s,
+              messages: s.messages.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      status: isAborted ? 'aborted' : 'error',
+                      text: message,
+                      errorDetail: message,
+                      timestamp: formatTime(),
+                    }
+                  : m
+              ),
+            };
+          })
+        );
+      } finally {
+        window.clearInterval(progressTimer);
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+        setIsGenerating(false);
+      }
+    },
+    [
+      activeChatId,
+      computeNextCardPosition,
+      isGenerating,
+      saveFileToWorkspace,
+      selectedFormat,
+      settings.tts,
+      showToast,
+      workspaceFolderPath,
+    ]
+  );
+
+  const handleStopGeneration = () => {
+    abortControllerRef.current?.abort();
+  };
+
+  const executeRenderVideo = useCallback(
+    async (
+      card: CanvasCard,
+      overrideAudioTracks?: SceneAudioTrackPlacement[],
+      overrideSfxVolume?: number
+    ) => {
+      if (card.status === 'rendering') return;
+      const controller = new AbortController();
+      renderControllersRef.current[card.id] = controller;
+
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === card.id
+            ? {
+                ...c,
+                status: 'rendering',
+                progressPercent: 1,
+                progressStage: 'Подготовка рендера...',
+                errorMessage: undefined,
+                ...(overrideAudioTracks ? { audioTracks: overrideAudioTracks } : {}),
+                ...(typeof overrideSfxVolume === 'number' ? { sfxVolume: overrideSfxVolume } : {}),
+              }
+            : c
+        )
+      );
+
+      // Resolve ALL audio cards wired directly or inherited along white Exec wires (`v1 -> v2 -> v3`).
+      // No wired/inherited audio => empty audioTracks and a silent render (unless embedded Web Audio SFX are captured).
+      const inheritedAssets = getInheritedAssets(card.id, cards, connections);
+      const linkedAudioCards = inheritedAssets.audios.filter((a) =>
+        Boolean(a.audioUrl || a.diskPath || a.workspaceRelPath)
+      );
+      const savedPlacements = new Map<string, SceneAudioTrackPlacement>();
+      for (const p of inheritedAssets.audioTrackPlacements) {
+        if (p?.id) savedPlacements.set(p.id, p);
+      }
+      for (const p of overrideAudioTracks ?? []) {
+        if (p?.id) savedPlacements.set(p.id, p);
+      }
+
+      const audioTracksPayload = linkedAudioCards.map((audioCard) => {
+        const placement = savedPlacements.get(audioCard.id);
+        const startSec =
+          placement && Number.isFinite(placement.startSec) && placement.startSec >= 0
+            ? placement.startSec
+            : 0;
+        const volume =
+          placement && typeof placement.volume === 'number' && Number.isFinite(placement.volume)
+            ? Math.min(2, Math.max(0, placement.volume))
+            : 1;
+        return {
+          id: audioCard.id,
+          diskPath: audioCard.diskPath || undefined,
+          workspaceRelPath: audioCard.workspaceRelPath || undefined,
+          audioUrl:
+            audioCard.audioUrl && audioCard.audioUrl.startsWith('/')
+              ? audioCard.audioUrl
+              : undefined,
+          audioDataUrl:
+            audioCard.audioUrl && /^data:audio\//i.test(audioCard.audioUrl)
+              ? audioCard.audioUrl
+              : undefined,
+          startSec,
+          volume,
+          durationSec: Number(audioCard.durationSec) || 0,
+        };
+      });
+
+      try {
+        // Send the scene document itself: the server renders this HTML
+        // frame-by-frame. Without it there is nothing to capture.
+        const sceneHtml =
+          card.videoSourceType === 'media-video'
+            ? undefined
+            : (card.code ?? card.fileContent ?? '').trim();
+        if (card.videoSourceType !== 'media-video' && !sceneHtml) {
+          throw new Error('В карточке нет HTML-сцены для рендера.');
+        }
+        const sceneDurationSec =
+          typeof card.durationSec === 'number' &&
+          Number.isFinite(card.durationSec) &&
+          card.durationSec > 0
+            ? Math.min(120, Math.max(1, card.durationSec))
+            : estimateSceneDurationSec(sceneHtml);
+        const maxTrackEndSec = audioTracksPayload.reduce((acc, t) => {
+          const end = t.startSec + (Number.isFinite(t.durationSec) && t.durationSec > 0 ? t.durationSec : 0);
+          return Math.max(acc, end);
+        }, 0);
+        const effectiveDurationSec = Math.max(
+          1,
+          Math.min(120, Math.max(sceneDurationSec, maxTrackEndSec))
+        );
+
+        const sfxVol =
+          typeof overrideSfxVolume === 'number'
+            ? Math.min(2, Math.max(0, overrideSfxVolume))
+            : typeof card.sfxVolume === 'number'
+              ? Math.min(2, Math.max(0, card.sfxVolume))
+              : typeof inheritedAssets.sfxVolume === 'number'
+                ? Math.min(2, Math.max(0, inheritedAssets.sfxVolume))
+                : 0.35;
+
+        const response = await fetch('/api/render-video', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            cardId: card.id,
+            title: card.title,
+            format: card.format,
+            durationSec: effectiveDurationSec,
+            fps: 30,
+            html: sceneHtml,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+            sfxVolume: sfxVol,
+            audioTracks:
+              audioTracksPayload.length > 0
+                ? audioTracksPayload.map(({ durationSec: _d, ...rest }) => rest)
+                : undefined,
+          }),
+        });
+
+        if (!response.ok || !response.body) {
+          throw new Error('Сервер не смог запустить рендер видео.');
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let sseBuffer = '';
+        const doneData: {
+          fileName?: string;
+          mediaUrl?: string;
+          workspaceRelPath?: string;
+          diskPath?: string;
+          durationSec?: number;
+        } = {};
+
+        const processBlock = (block: string) => {
+          const lines = block.split(/\r?\n/);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length === 0) return;
+          const parsed = JSON.parse(dataLines.join('\n')) as {
+            percent?: number;
+            stage?: string;
+            fileName?: string;
+            mediaUrl?: string;
+            workspaceRelPath?: string;
+            diskPath?: string;
+            durationSec?: number;
+            error?: string;
+          };
+
+          if (eventName === 'progress') {
+            setCards((prev) =>
+              prev.map((c) =>
+                c.id === card.id
+                  ? {
+                      ...c,
+                      progressPercent: parsed.percent ?? c.progressPercent,
+                      progressStage: parsed.stage ?? c.progressStage,
+                    }
+                  : c
+              )
+            );
+          } else if (eventName === 'done') {
+            doneData.fileName = parsed.fileName;
+            doneData.mediaUrl = parsed.mediaUrl;
+            doneData.workspaceRelPath = parsed.workspaceRelPath;
+            doneData.diskPath = parsed.diskPath;
+            doneData.durationSec = parsed.durationSec;
+          } else if (eventName === 'error') {
+            throw new Error(parsed.error || 'Ошибка рендера видео.');
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+          const blocks = sseBuffer.split(/\r?\n\r?\n/);
+          sseBuffer = blocks.pop() ?? '';
+          for (const block of blocks) {
+            if (block.trim()) processBlock(block);
+          }
+        }
+        if (sseBuffer.trim()) processBlock(sseBuffer);
+
+        let finalRelPath = doneData?.workspaceRelPath;
+        let finalDiskPath = doneData?.diskPath;
+        if (!finalRelPath && dirHandleRef.current && doneData?.mediaUrl && doneData?.fileName) {
+          const saved = await saveFileToWorkspace(doneData.fileName, '', {
+            remoteUrl: doneData.mediaUrl,
+            subDir: 'output',
+          });
+          finalRelPath = saved?.relPath;
+          finalDiskPath = finalDiskPath || saved?.diskPath;
+        }
+
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === card.id
+              ? {
+                  ...c,
+                  status: 'ready',
+                  progressPercent: 100,
+                  progressStage: undefined,
+                  workspaceRelPath: finalRelPath ?? c.workspaceRelPath,
+                  diskPath: finalDiskPath ?? c.diskPath,
+                }
+              : c
+          )
+        );
+
+        if (finalRelPath) {
+          showToast(
+            audioTracksPayload.length > 0
+              ? tRef.current.toasts.renderVideoAudioReady(audioTracksPayload.length, finalRelPath)
+              : tRef.current.toasts.renderVideoReady(finalRelPath)
+          );
+        } else if (doneData?.fileName) {
+          showToast(tRef.current.toasts.renderVideoFilename(doneData.fileName));
+        }
+      } catch (err) {
+        const isAborted = err instanceof Error && err.name === 'AbortError';
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === card.id
+              ? {
+                  ...c,
+                  status: 'ready',
+                  progressPercent: undefined,
+                  progressStage: undefined,
+                }
+              : c
+          )
+        );
+        if (!isAborted) {
+          const message =
+            err instanceof Error ? err.message : tRef.current.toasts.generationErrorFallback;
+          showToast(message);
+        }
+      } finally {
+        delete renderControllersRef.current[card.id];
+      }
+    },
+    [cards, connections, saveFileToWorkspace, showToast, workspaceFolderPath]
+  );
+
+  const handleRenderVideo = useCallback(
+    (card: CanvasCard) => {
+      if (card.status === 'rendering') return;
+      const linkedAudioCards = getInheritedAssets(card.id, cards, connections).audios.filter((a) =>
+        Boolean(a.audioUrl || a.diskPath || a.workspaceRelPath)
+      );
+      const hasEmbeddedSfx = hasSceneEmbeddedWebAudio(card.code ?? card.fileContent);
+      if (linkedAudioCards.length > 0 || hasEmbeddedSfx) {
+        setMixerPendingCardId(card.id);
+        return;
+      }
+      void executeRenderVideo(card);
+    },
+    [cards, connections, executeRenderVideo]
+  );
+
+  const handleCancelRender = useCallback(
+    (cardId: string) => {
+      renderControllersRef.current[cardId]?.abort();
+      delete renderControllersRef.current[cardId];
+      fetch('/api/render-video/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cardId }),
+      }).catch(() => {});
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === cardId
+            ? {
+                ...c,
+                status: 'ready',
+                progressPercent: undefined,
+                progressStage: undefined,
+              }
+            : c
+        )
+      );
+      showToast(tRef.current.toasts.renderCancelled);
+    },
+    [showToast]
+  );
+
+  const handleMoveCard = useCallback((cardId: string, x: number, y: number) => {
+    setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, x, y } : c)));
+  }, []);
+
+  const handleMoveBatch = useCallback(
+    (
+      cardPositions: Record<string, { x: number; y: number }>,
+      stickerPositions: Record<string, { x: number; y: number }>
+    ) => {
+      const cardKeys = Object.keys(cardPositions);
+      if (cardKeys.length > 0) {
+        setCards((prev) =>
+          prev.map((c) => {
+            const pos = cardPositions[c.id];
+            return pos ? { ...c, x: pos.x, y: pos.y } : c;
+          })
+        );
+      }
+      const stickerKeys = Object.keys(stickerPositions);
+      if (stickerKeys.length > 0) {
+        setTextStickers((prev) =>
+          prev.map((s) => {
+            const pos = stickerPositions[s.id];
+            return pos ? { ...s, x: pos.x, y: pos.y } : s;
+          })
+        );
+      }
+    },
+    []
+  );
+
+  const deleteFilesFromDisk = useCallback(
+    async (targetCards: CanvasCard[]): Promise<number> => {
+      const filesToDelete = targetCards
+        .filter((c) => Boolean(c.diskPath || c.workspaceRelPath))
+        .map((c) => ({ diskPath: c.diskPath, relPath: c.workspaceRelPath }));
+      if (filesToDelete.length === 0) return 0;
+
+      try {
+        const res = await fetch('/api/workspace/delete-files', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            files: filesToDelete,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+          }),
+        });
+        if (!res.ok) return 0;
+        const data = (await res.json()) as { deletedCount?: number };
+        return typeof data.deletedCount === 'number' ? data.deletedCount : 0;
+      } catch {
+        return 0;
+      }
+    },
+    [workspaceFolderPath]
+  );
+
+  const handleConfirmDeleteCard = useCallback(
+    (cardId: string, deleteFromDisk = false) => {
+      const target = cards.find((c) => c.id === cardId);
+      renderControllersRef.current[cardId]?.abort();
+      delete renderControllersRef.current[cardId];
+      setCards((prev) => prev.filter((c) => c.id !== cardId));
+      setConnections((prev) =>
+        prev.filter((conn) => conn.fromCardId !== cardId && conn.toCardId !== cardId)
+      );
+      setAttachedAudioIds((prev) => prev.filter((id) => id !== cardId));
+      if (selectedForEditId === cardId) setSelectedForEditId(null);
+      if (fullscreenCardId === cardId) setFullscreenCardId(null);
+      setCardPendingDelete(null);
+
+      if (deleteFromDisk && target) {
+        void deleteFilesFromDisk([target]).then((count) => {
+          if (count > 0) showToast(tRef.current.toasts.fileDeletedFromDisk);
+        });
+      }
+    },
+    [cards, deleteFilesFromDisk, fullscreenCardId, selectedForEditId, showToast]
+  );
+
+  const handleConfirmBulkDelete = useCallback(
+    (cardIds: string[], stickerIds: string[], deleteFromDisk: boolean) => {
+      const cardIdSet = new Set(cardIds);
+      const stickerIdSet = new Set(stickerIds);
+      const targetCards = cards.filter((c) => cardIdSet.has(c.id));
+
+      for (const id of cardIds) {
+        renderControllersRef.current[id]?.abort();
+        delete renderControllersRef.current[id];
+      }
+
+      if (cardIdSet.size > 0) {
+        setCards((prev) => prev.filter((c) => !cardIdSet.has(c.id)));
+        setConnections((prev) =>
+          prev.filter((conn) => !cardIdSet.has(conn.fromCardId) && !cardIdSet.has(conn.toCardId))
+        );
+        setAttachedAudioIds((prev) => prev.filter((id) => !cardIdSet.has(id)));
+        if (selectedForEditId && cardIdSet.has(selectedForEditId)) setSelectedForEditId(null);
+        if (fullscreenCardId && cardIdSet.has(fullscreenCardId)) setFullscreenCardId(null);
+      }
+
+      if (stickerIdSet.size > 0) {
+        setTextStickers((prev) => prev.filter((s) => !stickerIdSet.has(s.id)));
+      }
+
+      setBulkPendingDelete(null);
+      const total = cardIds.length + stickerIds.length;
+      if (deleteFromDisk && targetCards.length > 0) {
+        void deleteFilesFromDisk(targetCards).then((diskCount) => {
+          showToast(tRef.current.toasts.bulkDeleted(total, diskCount));
+        });
+      } else {
+        showToast(tRef.current.toasts.bulkDeleted(total, 0));
+      }
+    },
+    [cards, deleteFilesFromDisk, fullscreenCardId, selectedForEditId, showToast]
+  );
+
+  const handleToggleSelectForEdit = useCallback(
+    (cardId: string) => {
+      const target = cards.find((c) => c.id === cardId);
+      if (!target || target.cardType === 'audio' || target.cardType === 'filter') return;
+      if (target.errorMessage || (target.status === 'error' && (target.code || target.mediaUrl))) {
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardId
+              ? {
+                  ...c,
+                  errorMessage: undefined,
+                  status: c.status === 'error' && (c.code || c.mediaUrl) ? 'ready' : c.status,
+                }
+              : c
+          )
+        );
+      }
+      setAttachedAudioIds([]);
+      setSelectedForEditId((prev) => (prev === cardId ? null : cardId));
+    },
+    [cards]
+  );
+
+  const handleDeleteConnections = useCallback(
+    (connIds: string[]) => {
+      if (connIds.length === 0) return;
+      const idSet = new Set(connIds);
+      setConnections((prev) => prev.filter((c) => !idSet.has(c.id)));
+      showToast(
+        connIds.length > 1
+          ? tRef.current.toasts.wiresBroken(connIds.length)
+          : tRef.current.toasts.wireDeleted
+      );
+    },
+    [showToast]
+  );
+
+  const handleConfirmBreakConnections = useCallback(
+    (connIds: string[]) => {
+      handleDeleteConnections(connIds);
+      setBulkConnPendingDelete([]);
+    },
+    [handleDeleteConnections]
+  );
+
+  const handleAddConnection = useCallback(
+    (conn: Omit<CanvasConnection, 'id'>) => {
+      const cardMap = new Map(cards.map((c) => [c.id, c]));
+      const pinType = resolveConnectionPinType({ ...conn, id: '' }, cardMap);
+      const defaultColor = getPinDefaultColor(pinType);
+
+      setConnections((prev) => {
+        // Guard against cycles on white Exec flow wires
+        if (pinType === 'exec' && wouldCreateExecCycle(conn.fromCardId, conn.toCardId, prev, cardMap)) {
+          return prev;
+        }
+
+        // Allow multiple audio, image, and data inputs per video card.
+        // Deduplicate only the exact same (from, to, pinType) edge.
+        const duplicate = prev.some((existing) => {
+          const existingType = resolveConnectionPinType(existing, cardMap);
+          if (existingType !== pinType) return false;
+          if (existing.fromCardId === conn.fromCardId && existing.toCardId === conn.toCardId) {
+            return true;
+          }
+          if (
+            pinType !== 'exec' &&
+            existing.fromCardId === conn.toCardId &&
+            existing.toCardId === conn.fromCardId
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (duplicate) return prev;
+
+        return [
+          ...prev,
+          {
+            ...conn,
+            id: `conn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            pinType,
+            color: defaultColor,
+          },
+        ];
+      });
+    },
+    [cards]
+  );
+
+  // Detective Board annotations: Text Stickers & Group Frames
+  const handleAddTextSticker = useCallback((worldX: number, worldY: number) => {
+    const sticker: CanvasTextSticker = {
+      id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      x: Math.round(worldX),
+      y: Math.round(worldY),
+      text: tRef.current.canvas.newHeadingDefault,
+      font: 'sans',
+      size: 'lg',
+      style: 'plain',
+      color: 'slate',
+    };
+    setTextStickers((prev) => [...prev, sticker]);
+  }, []);
+
+  const handleUpdateTextSticker = useCallback(
+    (stickerId: string, patch: Partial<CanvasTextSticker>) => {
+      setTextStickers((prev) =>
+        prev.map((s) => (s.id === stickerId ? { ...s, ...patch } : s))
+      );
+    },
+    []
+  );
+
+  const handleDeleteTextSticker = useCallback((stickerId: string) => {
+    setTextStickers((prev) => prev.filter((s) => s.id !== stickerId));
+  }, []);
+
+  const handleAddGroupFrame = useCallback((worldX: number, worldY: number) => {
+    const frame: CanvasGroupFrame = {
+      id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      x: Math.round(worldX),
+      y: Math.round(worldY),
+      width: 520,
+      height: 380,
+      title: tRef.current.canvas.newGroupDefault,
+      color: 'blue',
+    };
+    setGroupFrames((prev) => [...prev, frame]);
+  }, []);
+
+  const handleAddEmptyVideoNode = useCallback(
+    (worldX: number, worldY: number) => {
+      const currT = tRef.current;
+      const box = getCardPreviewBox(selectedFormat, 'video');
+      const totalH = 42 + box.height + 72;
+      const newCardId = `card-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const emptyCard: CanvasCard = {
+        id: newCardId,
+        cardType: 'video',
+        videoSourceType: 'scene',
+        x: Math.round(worldX - box.width / 2),
+        y: Math.round(worldY - totalH / 2),
+        title: currT.cards.emptyScene,
+        summary: currT.cards.awaitingGeneration,
+        version: 1,
+        format: selectedFormat,
+        status: 'ready',
+        costRub: 0,
+        usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+        modelId: '',
+        modelLabel: '',
+        createdAt: formatTime(),
+      };
+      setCards((prev) => [...prev, emptyCard]);
+      setAttachedAudioIds([]);
+      setSelectedForEditId(newCardId);
+      showToast(currT.toasts.emptySceneAdded);
+    },
+    [selectedFormat, showToast]
+  );
+
+  const handleAddFilterNode = useCallback(
+    (worldX: number, worldY: number) => {
+      const currT = tRef.current;
+      const box = getCardPreviewBox(selectedFormat, 'filter');
+      const totalH = 42 + box.height;
+      const newCardId = `filter-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const filterCard: CanvasCard = {
+        id: newCardId,
+        cardType: 'filter',
+        x: Math.round(worldX - box.width / 2),
+        y: Math.round(worldY - totalH / 2),
+        title: currT.cards.filterTitle,
+        summary: currT.cards.filterBadge,
+        version: 1,
+        format: selectedFormat,
+        status: 'ready',
+        costRub: 0,
+        usage: { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 },
+        modelId: '',
+        modelLabel: '',
+        createdAt: formatTime(),
+        filterConfig: {
+          ...DEFAULT_INHERITANCE_FILTER_CONFIG,
+          disabledAssetIds: [],
+        },
+      };
+      setCards((prev) => [...prev, filterCard]);
+      showToast(currT.toasts.filterAdded);
+    },
+    [selectedFormat, showToast]
+  );
+
+  const handleUpdateFilterConfig = useCallback(
+    (cardId: string, nextConfig: InheritanceFilterConfig) => {
+      setCards((prev) =>
+        prev.map((c) => (c.id === cardId && c.cardType === 'filter' ? { ...c, filterConfig: nextConfig } : c))
+      );
+    },
+    []
+  );
+
+  const handleInsertNodePreset = useCallback(
+    (preset: NodeLibraryPresetKind, customWorldX?: number, customWorldY?: number) => {
+      let wx = customWorldX;
+      let wy = customWorldY;
+      if (wx === undefined || wy === undefined) {
+        const rect = containerRef.current?.getBoundingClientRect();
+        const viewW = rect?.width ?? windowWidth;
+        const viewH = rect?.height ?? 800;
+        const safeLeft = Math.min(chatOverlayWidthPx, Math.max(0, viewW - 240));
+        const safeRight = Math.min(libraryOverlayWidthPx, Math.max(0, viewW - safeLeft - 200));
+        const cx = safeLeft + Math.max(120, viewW - safeLeft - safeRight) / 2;
+        wx = Math.round((cx - camera.x) / camera.zoom);
+        wy = Math.round((viewH / 2 - camera.y) / camera.zoom);
+      }
+
+      if (preset === 'empty-video') {
+        handleAddEmptyVideoNode(wx, wy);
+      } else {
+        handleAddFilterNode(wx, wy);
+      }
+    },
+    [
+      camera.x,
+      camera.y,
+      camera.zoom,
+      chatOverlayWidthPx,
+      handleAddEmptyVideoNode,
+      handleAddFilterNode,
+      libraryOverlayWidthPx,
+      windowWidth,
+    ]
+  );
+
+  const handleDropPresetAtClient = useCallback(
+    (preset: NodeLibraryPresetKind, clientX: number, clientY: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const worldX = Math.round((clientX - rect.left - camera.x) / camera.zoom);
+      const worldY = Math.round((clientY - rect.top - camera.y) / camera.zoom);
+      handleInsertNodePreset(preset, worldX, worldY);
+    },
+    [camera.x, camera.y, camera.zoom, handleInsertNodePreset]
+  );
+
+  const handleUpdateGroupFrame = useCallback(
+    (frameId: string, patch: Partial<CanvasGroupFrame>) => {
+      setGroupFrames((prev) =>
+        prev.map((f) => (f.id === frameId ? { ...f, ...patch } : f))
+      );
+    },
+    []
+  );
+
+  const handleMoveGroupFrame = useCallback(
+    (frameId: string, dx: number, dy: number) => {
+      const frame = groupFrames.find((f) => f.id === frameId);
+      if (!frame) return;
+
+      const x1 = frame.x;
+      const y1 = frame.y;
+      const x2 = frame.x + frame.width;
+      const y2 = frame.y + frame.height;
+
+      const movedCardIds = new Set<string>();
+      for (const c of cards) {
+        const box = getCardPreviewBox(c.format, c.cardType);
+        const cx = c.x + box.width / 2;
+        const cy = c.y + (box.height + 90) / 2;
+        if (cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2) {
+          movedCardIds.add(c.id);
+        }
+      }
+
+      const movedStickerIds = new Set<string>();
+      for (const s of textStickers) {
+        if (s.x >= x1 && s.x <= x2 && s.y >= y1 && s.y <= y2) {
+          movedStickerIds.add(s.id);
+        }
+      }
+
+      setGroupFrames((prev) =>
+        prev.map((f) => (f.id === frameId ? { ...f, x: f.x + dx, y: f.y + dy } : f))
+      );
+      if (movedCardIds.size > 0) {
+        setCards((prev) =>
+          prev.map((c) => (movedCardIds.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c))
+        );
+      }
+      if (movedStickerIds.size > 0) {
+        setTextStickers((prev) =>
+          prev.map((s) => (movedStickerIds.has(s.id) ? { ...s, x: s.x + dx, y: s.y + dy } : s))
+        );
+      }
+    },
+    [cards, groupFrames, textStickers]
+  );
+
+  const handleDeleteGroupFrame = useCallback((frameId: string) => {
+    setGroupFrames((prev) => prev.filter((f) => f.id !== frameId));
+  }, []);
+
+  const handleFocusCard = useCallback(
+    (cardId: string) => {
+      const target = cards.find((c) => c.id === cardId);
+      if (!target || !containerRef.current) return;
+      const box = getCardPreviewBox(target.format, target.cardType);
+      const canvasRect = containerRef.current.getBoundingClientRect();
+      const safeLeft = Math.min(chatOverlayWidthPx, Math.max(0, canvasRect.width - 240));
+      const safeRight = Math.min(libraryOverlayWidthPx, Math.max(0, canvasRect.width - safeLeft - 200));
+      const visibleCenterX = safeLeft + Math.max(120, canvasRect.width - safeLeft - safeRight) / 2;
+      const nextZoom = Math.min(1, Math.max(0.7, camera.zoom));
+      setCamera({
+        zoom: nextZoom,
+        x: Math.round(visibleCenterX - (target.x + box.width / 2) * nextZoom),
+        y: Math.round(canvasRect.height / 2 - (target.y + box.height / 2) * nextZoom),
+      });
+    },
+    [camera.zoom, cards, chatOverlayWidthPx, libraryOverlayWidthPx]
+  );
+
+  const handleCardRuntimeError = useCallback((cardId: string, message: string) => {
+    setCards((prev) =>
+      prev.map((c) => (c.id === cardId ? { ...c, errorMessage: message } : c))
+    );
+  }, []);
+
+  const handleDismissCardError = useCallback((cardId: string) => {
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === cardId
+          ? {
+              ...c,
+              errorMessage: undefined,
+              status: c.status === 'error' && (c.code || c.mediaUrl) ? 'ready' : c.status,
+            }
+          : c
+      )
+    );
+  }, []);
+
+  const handleRenameCard = useCallback(
+    (cardId: string, rawName: string) => {
+      const trimmed = rawName.trim();
+      const nextName = trimmed || undefined;
+      const target = cards.find((c) => c.id === cardId);
+      const prevCustom = target?.customName?.trim() || '';
+      const autoLabel = target?.cardType === 'audio' ? buildAudioLabelMap(cards).get(cardId) || 'Аудио' : '';
+
+      setCards((prev) =>
+        prev.map((c) => (c.id === cardId ? { ...c, customName: nextName } : c))
+      );
+
+      if (target && target.cardType === 'audio') {
+        setConnections((conns) =>
+          conns.map((conn) => {
+            if (conn.pinType !== 'audio') return conn;
+            if (conn.fromCardId !== cardId && conn.toCardId !== cardId) return conn;
+            const currentLabel = (conn.label || '').trim();
+            if (
+              !currentLabel ||
+              currentLabel === 'Аудио' ||
+              currentLabel === 'Звук' ||
+              currentLabel === autoLabel ||
+              (prevCustom && currentLabel === prevCustom)
+            ) {
+              return { ...conn, label: nextName || autoLabel };
+            }
+            return conn;
+          })
+        );
+      }
+    },
+    [cards]
+  );
+
+  const handleUpdateCardCode = useCallback((cardId: string, newCode: string) => {
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === cardId ? { ...c, code: newCode, errorMessage: undefined, status: 'ready' } : c
+      )
+    );
+  }, []);
+
+  const activeChat = useMemo(
+    () => chatSessions.find((s) => s.id === activeChatId) ?? chatSessions[0],
+    [activeChatId, chatSessions]
+  );
+
+  const handleCreateNewChat = useCallback(() => {
+    const newChat = createEmptyChatSession(tRef.current.chat.newChat);
+    setChatSessions((prev) => [newChat, ...prev]);
+    setActiveChatId(newChat.id);
+    showToast(tRef.current.toasts.newChatCreated);
+  }, [showToast]);
+
+  const handleRenameChat = useCallback((chatId: string, newTitle: string) => {
+    setChatSessions((prev) =>
+      prev.map((s) => (s.id === chatId ? { ...s, title: newTitle, isCustomTitle: true } : s))
+    );
+  }, []);
+
+  const handleConfirmDeleteChat = useCallback(
+    (chatId: string) => {
+      setChatSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== chatId);
+        if (remaining.length === 0) {
+          const fresh = createEmptyChatSession(tRef.current.chat.newChat);
+          setActiveChatId(fresh.id);
+          return [fresh];
+        }
+        if (activeChatId === chatId) {
+          setActiveChatId(remaining[0].id);
+        }
+        return remaining;
+      });
+      setChatPendingDelete(null);
+      showToast(tRef.current.toasts.chatDeleted);
+    },
+    [activeChatId, showToast]
+  );
+
+  const selectedForEditCard = useMemo(
+    () => (selectedForEditId ? cards.find((c) => c.id === selectedForEditId) ?? null : null),
+    [cards, selectedForEditId]
+  );
+
+  const selectedCardAssetsSummary = useMemo(() => {
+    if (!selectedForEditCard || selectedForEditCard.cardType !== 'video') return undefined;
+    const resolved = getInheritedAssets(selectedForEditCard.id, cards, connections);
+    const parts: string[] = [];
+    if (resolved.images.length > 0) {
+      parts.push(
+        activeLang === 'ru'
+          ? `${resolved.images.length} ${pluralRu(resolved.images.length, 'картинка', 'картинки', 'картинок')}`
+          : `${resolved.images.length} ${resolved.images.length === 1 ? 'image' : 'images'}`
+      );
+    }
+    if (resolved.files.length > 0) {
+      parts.push(
+        activeLang === 'ru'
+          ? `${resolved.files.length} ${pluralRu(resolved.files.length, 'файл', 'файла', 'файлов')}`
+          : `${resolved.files.length} ${resolved.files.length === 1 ? 'file' : 'files'}`
+      );
+    }
+    if (resolved.audios.length > 0) {
+      parts.push(`${resolved.audios.length} ${t.cards.audioCountSuffix}`);
+    }
+    if (parts.length === 0) return undefined;
+    const inhSuffix = resolved.hasInherited
+      ? activeLang === 'ru'
+        ? ' (вкл. наследуемые)'
+        : ' (incl. inherited)'
+      : '';
+    return `${parts.join(' · ')}${inhSuffix}`;
+  }, [activeLang, cards, connections, selectedForEditCard, t.cards.audioCountSuffix]);
+
+  const attachedAudioCards = useMemo(
+    () =>
+      attachedAudioIds
+        .map((id) => cards.find((c) => c.id === id && c.cardType === 'audio'))
+        .filter((c): c is CanvasCard => Boolean(c)),
+    [attachedAudioIds, cards]
+  );
+
+  const fullscreenCard = useMemo(
+    () => (fullscreenCardId ? cards.find((c) => c.id === fullscreenCardId) ?? null : null),
+    [cards, fullscreenCardId]
+  );
+
+  /** ALL orange-pin audio tracks (direct + inherited) bound to the card open in the fullscreen player. */
+  const fullscreenLinkedAudio = useMemo(
+    () => resolveLinkedAudioCard(fullscreenCard, cards, connections).card,
+    [cards, connections, fullscreenCard]
+  );
+
+  const fullscreenLinkedAudioTracks = useMemo(() => {
+    if (!fullscreenCard || fullscreenCard.cardType !== 'video') return [];
+    const inherited = getInheritedAssets(fullscreenCard.id, cards, connections);
+    const allAudios = inherited.audios.filter((a) => Boolean(a.audioUrl));
+    const placementMap = new Map(inherited.audioTrackPlacements.map((p) => [p.id, p]));
+    return allAudios.map((a) => {
+      const p = placementMap.get(a.id);
+      return {
+        id: a.id,
+        url: a.audioUrl!,
+        startSec: p && Number.isFinite(p.startSec) && p.startSec >= 0 ? p.startSec : 0,
+        volume:
+          p && typeof p.volume === 'number' && Number.isFinite(p.volume)
+            ? Math.max(0, Math.min(2, p.volume))
+            : 1,
+        durationSec: a.durationSec,
+      };
+    });
+  }, [cards, connections, fullscreenCard]);
+
+  const mixerCard = useMemo(
+    () => (mixerPendingCardId ? cards.find((c) => c.id === mixerPendingCardId) ?? null : null),
+    [cards, mixerPendingCardId]
+  );
+
+  const mixerInheritedAssets = useMemo(
+    () => (mixerCard ? getInheritedAssets(mixerCard.id, cards, connections) : null),
+    [cards, connections, mixerCard]
+  );
+
+  const mixerLinkedAudios = useMemo(
+    () =>
+      (mixerInheritedAssets?.audios ?? []).filter((a) =>
+        Boolean(a.audioUrl || a.diskPath || a.workspaceRelPath)
+      ),
+    [mixerInheritedAssets]
+  );
+
+  const mixerHasEmbeddedSfx = useMemo(
+    () => Boolean(mixerCard && hasSceneEmbeddedWebAudio(mixerCard.code ?? mixerCard.fileContent)),
+    [mixerCard]
+  );
+
+  const activeRulesCount = workspaceRules.filter((r) => r.enabled).length;
+
+  if (!isStateLoaded) {
+    return (
+      <div className="flex h-screen w-screen flex-col items-center justify-center bg-[#08080A] text-[#F4F4F5] select-none">
+        <div className="flex flex-col items-center gap-4">
+          <div className="h-5 w-5 animate-spin rounded-full border border-white/[0.15] border-t-white/75" />
+          <div className="text-center">
+            <div className="text-[12px] font-semibold tracking-[0.22em] text-zinc-200">
+              CRODS STUDIO
+            </div>
+            <div className="mt-1 text-[11px] text-zinc-500">
+              {t.common.loadingStudio}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <I18nProvider lang={activeLang}>
+      <div
+        ref={containerRef}
+        className="relative h-screen w-screen overflow-hidden bg-[#08080A] text-[#F4F4F5]"
+      >
+        {/* Infinite Node Canvas (permanently 100% full-screen so coordinates never shift) */}
+        <main className="absolute inset-0 z-0">
+          <button
+            type="button"
+            onClick={() => setIsChatCollapsed(false)}
+            aria-hidden={!isChatCollapsed}
+            tabIndex={isChatCollapsed ? 0 : -1}
+            title={t.canvas.expandChatTooltip}
+            aria-label={t.canvas.expandChatTooltip}
+            className={`absolute top-3.5 left-3.5 z-30 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.1] bg-[#121216]/85 text-zinc-300 shadow-xl backdrop-blur-xl transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white ${
+              isChatCollapsed
+                ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto delay-75'
+                : 'opacity-0 scale-90 -translate-x-3 pointer-events-none'
+            }`}
+          >
+            <PanelLeftOpen className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsLibraryOpen(true)}
+            aria-hidden={isLibraryOpen}
+            tabIndex={isLibraryOpen ? -1 : 0}
+            title={t.canvas.libraryOpenTooltip}
+            aria-label={t.canvas.libraryOpenTooltip}
+            className={`absolute top-3.5 right-3.5 z-30 inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#121216]/85 px-2.5 text-xs font-medium text-zinc-200 shadow-xl backdrop-blur-xl transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white ${
+              !isLibraryOpen
+                ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto delay-75'
+                : 'opacity-0 scale-90 translate-x-3 pointer-events-none'
+            }`}
+          >
+            <Layers className="h-3.5 w-3.5 text-zinc-300" />
+            <span>{t.canvas.libraryButton}</span>
+          </button>
+
+        <InfiniteCanvas
+          cards={cards}
+          connections={connections}
+          textStickers={textStickers}
+          groupFrames={groupFrames}
+          camera={camera}
+          leftSafeInsetPx={chatOverlayWidthPx}
+          rightSafeInsetPx={libraryOverlayWidthPx}
+          selectedForEditId={selectedForEditId}
+          fullscreenCardId={fullscreenCardId}
+          attachedAudioIds={attachedAudioIds}
+          onCameraChange={setCamera}
+          onMoveCard={handleMoveCard}
+          onMoveBatch={handleMoveBatch}
+          onOpenFullscreen={(cardId) => setFullscreenCardId(cardId)}
+          onSelectForEdit={handleToggleSelectForEdit}
+          onRequestDeleteCard={setCardPendingDelete}
+          onRequestBulkDelete={(pickedCards, pickedStickers) =>
+            setBulkPendingDelete({ cards: pickedCards, stickers: pickedStickers })
+          }
+          onRuntimeError={handleCardRuntimeError}
+          onDismissError={handleDismissCardError}
+          onRenameCard={handleRenameCard}
+          onUpdateFilterConfig={handleUpdateFilterConfig}
+          onRenderVideo={(card) => void handleRenderVideo(card)}
+          onCancelRender={handleCancelRender}
+          onOpenFolderCard={(card) => void handleOpenFolder(card)}
+          onAddConnection={handleAddConnection}
+          onUpdateConnection={(id, patch) =>
+            setConnections((prev) =>
+              prev.map((c) => (c.id === id ? { ...c, ...patch } : c))
+            )
+          }
+          onDeleteConnection={(id) => handleDeleteConnections([id])}
+          onDeleteConnections={handleDeleteConnections}
+          onRequestBulkBreakConnections={(connIds) => setBulkConnPendingDelete(connIds)}
+          onAddTextSticker={handleAddTextSticker}
+          onUpdateTextSticker={handleUpdateTextSticker}
+          onDeleteTextSticker={handleDeleteTextSticker}
+          onAddGroupFrame={handleAddGroupFrame}
+          onDropNodePreset={(preset, wx, wy) => handleInsertNodePreset(preset, wx, wy)}
+          onUpdateGroupFrame={handleUpdateGroupFrame}
+          onMoveGroupFrame={handleMoveGroupFrame}
+          onDeleteGroupFrame={handleDeleteGroupFrame}
+          onDropFilesOnCanvas={(files, wx, wy) => void handleDropFilesOnCanvas(files, wx, wy)}
+        />
+
+        {toastMsg && (
+          <div
+            style={{
+              left: `calc(${chatOverlayWidthPx}px + (100% - ${chatOverlayWidthPx + libraryOverlayWidthPx}px) / 2)`,
+            }}
+            className="pointer-events-none absolute top-4 z-40 -translate-x-1/2 rounded-xl border border-white/[0.12] bg-[#141419]/90 px-4 py-2 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur-xl transition-[left] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          >
+            {toastMsg}
+          </div>
+        )}
+      </main>
+
+      {/* Right Panel Overlay: Node Library Drawer (positioned above canvas without shifting canvas) */}
+      <NodeLibraryDrawer
+        isOpen={isLibraryOpen}
+        widthPx={libraryPanelWidthPx}
+        selectedFormat={selectedFormat}
+        cameraZoom={camera.zoom}
+        onClose={() => setIsLibraryOpen(false)}
+        onInsertPreset={(preset) => handleInsertNodePreset(preset)}
+        onDropPresetAtClient={handleDropPresetAtClient}
+      />
+
+      {/* Left Panel Overlay (positioned above canvas without affecting canvas layout) */}
+      <div
+        aria-hidden={isChatCollapsed}
+        className={`absolute left-0 top-0 bottom-0 z-30 w-[min(92vw,380px)] lg:w-[var(--split-width)] border-r border-white/[0.08] shadow-[16px_0_48px_rgba(0,0,0,0.65)] will-change-transform ${
+          isChatCollapsed ? 'opacity-0 pointer-events-none' : 'opacity-100'
+        }`}
+        style={
+          {
+            '--split-width': `${splitPercent}%`,
+            transform: isChatCollapsed ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 0, 0)',
+            transition: isResizingSplit
+              ? undefined
+              : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
+          } as React.CSSProperties
+        }
+      >
+        <div className="h-full w-full overflow-hidden">
+          <ChatPanel
+            models={settings.models}
+            selectedModelId={selectedModelId}
+            onModelChange={setSelectedModelId}
+            selectedFormat={selectedFormat}
+            onFormatChange={setSelectedFormat}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenWorkspace={() => setWorkspaceOpen(true)}
+            workspaceFolderName={workspaceFolderName}
+            activeRulesCount={activeRulesCount}
+            lastCostRub={activeChat?.lastCostRub ?? 0}
+            sessionCostRub={activeChat?.sessionCostRub ?? 0}
+            onResetSessionCost={() => {
+              setChatSessions((prev) =>
+                prev.map((s) =>
+                  s.id === activeChatId ? { ...s, lastCostRub: 0, sessionCostRub: 0 } : s
+                )
+              );
+            }}
+            chatSessions={chatSessions}
+            activeChatId={activeChat?.id ?? activeChatId}
+            onSelectChat={setActiveChatId}
+            onCreateNewChat={handleCreateNewChat}
+            onRenameChat={handleRenameChat}
+            onRequestDeleteChat={setChatPendingDelete}
+            messages={activeChat?.messages ?? []}
+            isGenerating={isGenerating}
+            onSendPrompt={(prompt, atts) => void runGeneration(prompt, atts)}
+            onStopGeneration={handleStopGeneration}
+            selectedForEditCard={selectedForEditCard}
+            selectedCardAssetsSummary={selectedCardAssetsSummary}
+            onClearSelectedForEdit={() => setSelectedForEditId(null)}
+            attachedAudioCards={attachedAudioCards}
+            onDetachAudioCard={(id) => setAttachedAudioIds((prev) => prev.filter((x) => x !== id))}
+            onFocusCard={handleFocusCard}
+            onSaveReferenceFile={handleSaveReferenceFile}
+            composerMode={composerMode}
+            onComposerModeChange={setComposerMode}
+            ttsVoiceSettings={ttsVoiceSettings}
+            onTtsVoiceSettingsChange={setTtsVoiceSettings}
+            ttsRatePer1kCharsRub={settings.tts?.ratePer1kCharsRub ?? DEFAULT_TTS_SETTINGS.ratePer1kCharsRub}
+            onSendTts={(text, voiceCfg) => void runTtsGeneration(text, voiceCfg)}
+            onCollapseChat={() => setIsChatCollapsed(true)}
+          />
+        </div>
+
+        {/* Draggable Split Divider */}
+        {!isChatCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t.toasts.resizePanelsAria}
+            onPointerDown={() => setIsResizingSplit(true)}
+            className="group absolute top-0 bottom-0 -right-1.5 z-40 hidden lg:flex w-3 cursor-col-resize items-center justify-center select-none"
+          >
+            <div
+              className={`h-full w-px transition-colors duration-150 ${
+                isResizingSplit ? 'bg-white/[0.34]' : 'bg-white/[0.07] group-hover:bg-white/[0.28]'
+              }`}
+            />
+            <div
+              className={`pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 h-7 w-[3px] rounded-full transition-colors duration-150 ${
+                isResizingSplit ? 'bg-white/50' : 'bg-transparent group-hover:bg-white/35'
+              }`}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* First-Run Welcome Modal (when no API key is set in Settings or .env) */}
+      <WelcomeModal
+        isOpen={
+          isStateLoaded &&
+          serverConfigChecked &&
+          !welcomeDismissed &&
+          !settingsOpen &&
+          !serverConfig?.hasServerApiKey &&
+          !settings.apiKey.trim() &&
+          !(settings.providers ?? []).some((p) => Boolean(p.apiKey.trim()))
+        }
+        onOpenSettings={() => {
+          setWelcomeDismissed(true);
+          try {
+            localStorage.setItem(WELCOME_DISMISSED_KEY, '1');
+          } catch {}
+          setSettingsOpen(true);
+        }}
+        onDismiss={() => {
+          allowServerSaveRef.current = allowServerSaveRef.current || true;
+          setWelcomeDismissed(true);
+          try {
+            localStorage.setItem(WELCOME_DISMISSED_KEY, '1');
+          } catch {}
+        }}
+      />
+
+      {/* Settings Modal */}
+      <SettingsModal
+        isOpen={settingsOpen}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={(nextSettings) => {
+          allowServerSaveRef.current = allowServerSaveRef.current || true;
+          setSettings(ensureProvidersInSettings(nextSettings));
+        }}
+      />
+
+      {/* Workspace Folder & Rules Modal */}
+      <WorkspaceModal
+        isOpen={workspaceOpen}
+        folderName={workspaceFolderName}
+        folderPath={workspaceFolderPath}
+        rules={workspaceRules}
+        onClose={() => setWorkspaceOpen(false)}
+        onDirectorySelected={({ folderName, folderPath, rules, dirHandle }) => {
+          dirHandleRef.current = dirHandle ?? null;
+          setWorkspaceFolderName(folderName);
+          setWorkspaceFolderPath(folderPath);
+          setWorkspaceRules(rules);
+        }}
+        onToggleRule={(ruleId) =>
+          setWorkspaceRules((prev) =>
+            prev.map((r) => (r.id === ruleId ? { ...r, enabled: !r.enabled } : r))
+          )
+        }
+        onBulkSetRules={(ruleIds, enabled) => {
+          const idSet = new Set(ruleIds);
+          setWorkspaceRules((prev) =>
+            prev.map((r) => (idSet.has(r.id) ? { ...r, enabled } : r))
+          );
+        }}
+        onClearWorkspace={() => {
+          dirHandleRef.current = null;
+          setWorkspaceFolderName('');
+          setWorkspaceFolderPath('');
+          setWorkspaceRules([]);
+        }}
+      />
+
+      {/* Delete Card / Bulk Selection / Bulk Wire Break Confirmation Modal */}
+      <ConfirmDeleteModal
+        card={cardPendingDelete}
+        bulkCards={bulkPendingDelete?.cards}
+        bulkStickers={bulkPendingDelete?.stickers}
+        bulkConnIds={bulkConnPendingDelete}
+        onCancel={() => {
+          setCardPendingDelete(null);
+          setBulkPendingDelete(null);
+          setBulkConnPendingDelete([]);
+        }}
+        onConfirm={handleConfirmDeleteCard}
+        onConfirmBulk={handleConfirmBulkDelete}
+        onConfirmBreakConnections={handleConfirmBreakConnections}
+      />
+
+      {/* Delete Chat Session Confirmation Modal */}
+      <ConfirmDeleteChatModal
+        session={chatPendingDelete}
+        onCancel={() => setChatPendingDelete(null)}
+        onConfirm={handleConfirmDeleteChat}
+      />
+
+      {/* Pre-Render Audio Mixer Modal */}
+      <PreRenderAudioMixerModal
+        isOpen={Boolean(mixerCard)}
+        card={mixerCard}
+        linkedAudioCards={mixerLinkedAudios}
+        inheritedAudioPlacements={mixerInheritedAssets?.audioTrackPlacements}
+        inheritedSfxVolume={mixerInheritedAssets?.sfxVolume}
+        hasConfiguredMixer={mixerInheritedAssets?.hasConfiguredMixer}
+        hasEmbeddedSfx={mixerHasEmbeddedSfx}
+        onCancel={() => setMixerPendingCardId(null)}
+        onConfirmRender={({ card: targetCard, audioTracks, sfxVolume }) => {
+          setMixerPendingCardId(null);
+          void executeRenderVideo(targetCard, audioTracks, sfxVolume);
+        }}
+      />
+
+      {/* Fullscreen Player Modal */}
+      <FullscreenSceneModal
+        card={fullscreenCard}
+        isSelectedForEdit={Boolean(fullscreenCard && fullscreenCard.id === selectedForEditId)}
+        onClose={() => setFullscreenCardId(null)}
+        onSelectForEdit={handleToggleSelectForEdit}
+        onAutoFixCard={(card, errorMsg) => {
+          void runGeneration(
+            t.toasts.autoFixPrompt,
+            [],
+            { fixCard: card, errorMsg }
+          );
+        }}
+        onUpdateCode={handleUpdateCardCode}
+        onRenderVideo={(card) => handleRenderVideo(card)}
+        onCancelRender={handleCancelRender}
+        onOpenFolder={(card) => void handleOpenFolder(card)}
+        onDismissError={handleDismissCardError}
+        isFixing={isFixing}
+        linkedAudioUrl={fullscreenLinkedAudio?.audioUrl}
+        linkedAudioDurationSec={fullscreenLinkedAudio?.durationSec}
+        linkedAudioTracks={fullscreenLinkedAudioTracks}
+      />
+      </div>
+    </I18nProvider>
+  );
+}

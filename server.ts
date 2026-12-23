@@ -27,6 +27,7 @@ const DATA_DIR = process.env.CRODS_DATA_DIR
   : path.resolve(__dirname, 'data');
 const RENDERS_DIR = path.join(DATA_DIR, 'renders');
 const AUDIO_DIR = path.join(DATA_DIR, 'audio');
+const AUDIO_SPLITS_DIR = path.join(AUDIO_DIR, 'splits');
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const IMAGES_DIR = path.join(DATA_DIR, 'images');
 const FILES_DIR = path.join(DATA_DIR, 'files');
@@ -163,6 +164,47 @@ interface LinkedAudioInput {
   audioText?: string;
 }
 
+interface ImagePrepInput {
+  bwContrast?: boolean;
+  filmGrain?: boolean;
+  vignette?: boolean;
+  roundedFrame?: boolean;
+}
+
+interface SubtitlesStyleInput {
+  style?: 'karaoke' | 'classic' | 'headline' | 'none';
+  position?: 'bottom' | 'center' | 'top';
+  accentColor?: string;
+  size?: 'S' | 'M' | 'L';
+}
+
+interface VideoTrimInput {
+  startSec?: number;
+  endSec?: number | null;
+  speed?: number;
+  mute?: boolean;
+}
+
+interface PremiereSourceInput {
+  title?: string;
+  fileName?: string;
+  diskPath?: string;
+  workspaceRelPath?: string;
+  mediaUrl?: string;
+  audioUrl?: string;
+  durationSec?: number;
+}
+
+interface ProbedMediaMetadata {
+  fileName: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+}
+
 interface LinkedImageInput {
   id?: string;
   title: string;
@@ -171,6 +213,7 @@ interface LinkedImageInput {
   diskPath?: string;
   previewImageUrl?: string;
   mediaUrl?: string;
+  imagePrep?: ImagePrepInput;
 }
 
 interface LinkedFileInput {
@@ -232,8 +275,12 @@ interface GenerateRequestBody {
   linkedFiles?: LinkedFileInput[];
   linkedVideoRefs?: LinkedVideoRefInput[];
   styleVariables?: StyleVariablesInput;
+  subtitlesStyle?: SubtitlesStyleInput;
+  videoTrim?: VideoTrimInput;
+  premiereSource?: PremiereSourceInput;
+  premiereMeta?: ProbedMediaMetadata;
   scriptChunks?: ScriptChunkInput[];
-  outputMode?: 'video' | 'markdown';
+  outputMode?: 'video' | 'markdown' | 'premiere-xml';
   outputName?: string;
   workspaceFolderPath?: string;
   workspaceRules?: Array<{ name: string; content: string }>;
@@ -1155,7 +1202,7 @@ function sanitizeAssetStem(raw: string | undefined, fallback: string): string {
 function saveFileConfined(
   dir: string,
   stem: string,
-  ext: 'png' | 'jpg' | 'jpeg' | 'webp' | 'svg' | 'md',
+  ext: 'png' | 'jpg' | 'jpeg' | 'webp' | 'svg' | 'md' | 'xml',
   data: Buffer | string
 ): { fileName: string; fullPath: string } {
   if (!fs.existsSync(dir)) {
@@ -1235,6 +1282,196 @@ function buildMarkdownResultFromText(
     diskPath: saved.fullPath,
     durationLabel: '',
     cutsCount: 0,
+  };
+}
+
+function escapeXml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function buildPremiereXmlSystemInstruction(): string {
+  return `You are a professional post-production assistant generating valid Final Cut Pro 7 XML (<xmeml version="4">) rough cuts for Adobe Premiere Pro.
+Strict rules:
+- Output PURE XML ONLY starting with <?xml version="1.0" encoding="UTF-8"?> and <xmeml version="4">.
+- Do NOT wrap the XML in JSON or HTML.
+- Do NOT wrap the XML in markdown code fences.
+- Use the EXACT fps, width, height, duration, and fileName supplied in [МЕТАДАННЫЕ ИСХОДНИКА].
+- Compute <start>, <end>, <in>, <out> in integer frames using exact timebase = Math.round(fps).
+- Escape XML special characters inside <name> and <pathurl> properly.
+- Keep video and audio tracks properly aligned with matching clipitem timings.`;
+}
+
+function buildPremiereFcp7Xml(opts: {
+  sequenceName: string;
+  fileName: string;
+  filePathUrl?: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationSec: number;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  segments: Array<{ startSec: number; endSec: number }>;
+}): string {
+  const safeFps = Number.isFinite(opts.fps) && opts.fps > 0 ? opts.fps : 30;
+  const timebase = Math.max(1, Math.round(safeFps));
+  const ntsc = Math.abs(safeFps - timebase) > 0.01 ? 'TRUE' : 'FALSE';
+  const width = Math.max(16, Math.round(opts.width || 1920));
+  const height = Math.max(16, Math.round(opts.height || 1080));
+  const sourceFrames = Math.max(1, Math.round(Math.max(0.1, opts.durationSec) * safeFps));
+
+  const validSegments = opts.segments
+    .map((s) => ({
+      inF: Math.max(0, Math.min(sourceFrames - 1, Math.round(s.startSec * safeFps))),
+      outF: Math.max(1, Math.min(sourceFrames, Math.round(s.endSec * safeFps))),
+    }))
+    .filter((s) => s.outF > s.inF);
+
+  const clips =
+    validSegments.length > 0 ? validSegments : [{ inF: 0, outF: sourceFrames }];
+
+  const totalOutFrames = clips.reduce((sum, s) => sum + (s.outF - s.inF), 0);
+  const seqName = escapeXml(opts.sequenceName || 'Rough Cut');
+  const fileName = escapeXml(opts.fileName || 'source.mp4');
+  const pathUrl = escapeXml(opts.filePathUrl || `file://localhost/${opts.fileName || 'source.mp4'}`);
+
+  let cursor = 0;
+  const videoClipItems: string[] = [];
+  const audioClipItems: string[] = [];
+
+  clips.forEach((seg, idx) => {
+    const dur = seg.outF - seg.inF;
+    const start = cursor;
+    const end = cursor + dur;
+    cursor = end;
+    const fileBlock =
+      idx === 0
+        ? `          <file id="file-1">
+            <name>${fileName}</name>
+            <pathurl>${pathUrl}</pathurl>
+            <rate><timebase>${timebase}</timebase><ntsc>${ntsc}</ntsc></rate>
+            <duration>${sourceFrames}</duration>
+            <media>
+              ${opts.hasVideo ? `<video><samplecharacteristics><width>${width}</width><height>${height}</height></samplecharacteristics></video>` : ''}
+              ${opts.hasAudio ? `<audio><samplecharacteristics><depth>16</depth><samplerate>48000</samplerate></samplecharacteristics><channelcount>2</channelcount></audio>` : ''}
+            </media>
+          </file>`
+        : `          <file id="file-1"/>`;
+
+    if (opts.hasVideo) {
+      videoClipItems.push(`        <clipitem id="clipitem-v-${idx + 1}">
+          <name>${fileName}</name>
+          <duration>${sourceFrames}</duration>
+          <rate><timebase>${timebase}</timebase><ntsc>${ntsc}</ntsc></rate>
+          <start>${start}</start>
+          <end>${end}</end>
+          <in>${seg.inF}</in>
+          <out>${seg.outF}</out>
+${fileBlock}
+        </clipitem>`);
+    }
+    if (opts.hasAudio) {
+      audioClipItems.push(`        <clipitem id="clipitem-a-${idx + 1}">
+          <name>${fileName}</name>
+          <duration>${sourceFrames}</duration>
+          <rate><timebase>${timebase}</timebase><ntsc>${ntsc}</ntsc></rate>
+          <start>${start}</start>
+          <end>${end}</end>
+          <in>${seg.inF}</in>
+          <out>${seg.outF}</out>
+          ${idx === 0 && !opts.hasVideo ? fileBlock : '<file id="file-1"/>'}
+          <sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>
+        </clipitem>`);
+    }
+  });
+
+  const videoTrackXml = opts.hasVideo
+    ? `      <video>
+        <format>
+          <samplecharacteristics>
+            <rate><timebase>${timebase}</timebase><ntsc>${ntsc}</ntsc></rate>
+            <width>${width}</width>
+            <height>${height}</height>
+            <pixelaspectratio>square</pixelaspectratio>
+          </samplecharacteristics>
+        </format>
+        <track>
+${videoClipItems.join('\n')}
+        </track>
+      </video>`
+    : '      <video><track/></video>';
+
+  const audioTrackXml = opts.hasAudio
+    ? `      <audio>
+        <track>
+${audioClipItems.join('\n')}
+        </track>
+      </audio>`
+    : '';
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE xmeml>
+<xmeml version="4">
+  <sequence id="sequence-1">
+    <name>${seqName}</name>
+    <duration>${totalOutFrames}</duration>
+    <rate>
+      <timebase>${timebase}</timebase>
+      <ntsc>${ntsc}</ntsc>
+    </rate>
+    <media>
+${videoTrackXml}
+${audioTrackXml}
+    </media>
+  </sequence>
+</xmeml>
+`;
+}
+
+function buildPremiereXmlResultFromText(
+  rawText: string,
+  prompt: string,
+  outputName?: string
+): GeneratedResult {
+  const { content: withoutThink } = stripThinkTags(rawText);
+  let xml = withoutThink.trim();
+  const outerFence = /^```(?:xml)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(xml);
+  if (outerFence) {
+    xml = outerFence[1].trim();
+  }
+  const xmlStart = xml.search(/<\?xml\b|<xmeml\b/i);
+  if (xmlStart > 0) {
+    xml = xml.slice(xmlStart).trim();
+  }
+  const xmlEndMatch = /<\/xmeml>/i.exec(xml);
+  if (xmlEndMatch) {
+    xml = xml.slice(0, xmlEndMatch.index + xmlEndMatch[0].length);
+  }
+  if (!/<xmeml\b/i.test(xml)) {
+    throw new Error('Модель не вернула корректный Final Cut Pro XML (<xmeml>).');
+  }
+  const cutsCount = (xml.match(/<clipitem\b/gi) ?? []).length;
+  const title =
+    (outputName || '').trim().replace(/\.xml$/i, '') ||
+    prompt.trim().slice(0, 40) ||
+    'rough_cut';
+  const saved = saveFileConfined(FILES_DIR, title, 'xml', xml);
+  return {
+    cardType: 'file',
+    title,
+    summary: `Premiere XML сохранён: data/files/${saved.fileName}`,
+    fileName: saved.fileName,
+    fileExt: 'xml',
+    fileContent: xml,
+    workspaceRelPath: `files/${saved.fileName}`,
+    diskPath: saved.fullPath,
+    durationLabel: '',
+    cutsCount,
   };
 }
 
@@ -1557,7 +1794,24 @@ function buildTextContext(body: GenerateRequestBody): string {
         const name = img.fileName || img.title;
         const srcUrl = img.mediaUrl || img.workspaceRelPath || name;
         const desc = img.title && img.title !== name ? ` — ${img.title}` : '';
-        return `- ${label} (${name}${desc}): вставь в HTML через <img src="${srcUrl}" alt="${name}" />`;
+        const prepDirectives: string[] = [];
+        if (img.imagePrep) {
+          if (img.imagePrep.bwContrast) {
+            prepDirectives.push('filter: grayscale(1) contrast(1.22) brightness(0.98)');
+          }
+          if (img.imagePrep.filmGrain) {
+            prepDirectives.push('subtle film grain overlay (opacity 0.08–0.12)');
+          }
+          if (img.imagePrep.vignette) {
+            prepDirectives.push('radial vignette overlay (rgba(0,0,0,0.45) at edges)');
+          }
+          if (img.imagePrep.roundedFrame) {
+            prepDirectives.push('border-radius: 18px; border: 1px solid rgba(255,255,255,0.16); overflow: hidden');
+          }
+        }
+        const prepNote =
+          prepDirectives.length > 0 ? ` [ОБЯЗАТЕЛЬНАЯ CSS-ОБРАБОТКА: ${prepDirectives.join('; ')}]` : '';
+        return `- ${label} (${name}${desc}): вставь в HTML через <img src="${srcUrl}" alt="${name}" />${prepNote}`;
       });
       parts.push(
         `[КАРТИНКИ (ФИОЛЕТОВЫЕ ПИНЫ)]:\n` +
@@ -1619,6 +1873,70 @@ function buildTextContext(body: GenerateRequestBody): string {
         `- Font family: ${fontLabel}\n` +
         `- Animation tempo: ${tempoLabel}\n` +
         `СТРОГО используй именно эти цвета, шрифт и темп анимации во всей HTML-сцене.`
+    );
+  }
+
+  if (body.subtitlesStyle) {
+    const sub = body.subtitlesStyle;
+    const sanitizeHex = (v: string | undefined, fb: string) =>
+      typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim().toUpperCase() : fb;
+    const mode = sub.style || 'karaoke';
+    const pos = sub.position || 'bottom';
+    const accent = sanitizeHex(sub.accentColor, '#3B82F6');
+    const size = sub.size || 'M';
+    if (mode === 'none') {
+      parts.push(
+        `[СТИЛЬ СУБТИТРОВ]: Выключены (none) — НЕ добавляй субтитры или бегущие титры в сцену.`
+      );
+    } else {
+      const modeDesc =
+        mode === 'karaoke'
+          ? 'Active Word Karaoke (подсветка текущего слова акцентным цветом синхронно с речью)'
+          : mode === 'headline'
+            ? 'Large Editorial Headline (крупный выразительный заголовок фразами)'
+            : 'Classic Phrases (классические субтитры короткими фразами)';
+      const posDesc =
+        pos === 'top'
+          ? 'Top (сверху, отступ 10–14%)'
+          : pos === 'center'
+            ? 'Center (по центру кадра)'
+            : 'Bottom (снизу над UI TikTok/Reels, safe-area отступ 14–18% от нижнего края)';
+      const sizeDesc = size === 'S' ? 'Small (S)' : size === 'L' ? 'Large (L)' : 'Medium (M)';
+      parts.push(
+        `[СТИЛЬ СУБТИТРОВ (ОБЯЗАТЕЛЬНО СОБЛЮДАЙ)]:\n` +
+          `- Режим: ${modeDesc}\n` +
+          `- Позиция: ${posDesc}\n` +
+          `- Акцентный цвет: ${accent}\n` +
+          `- Размер шрифта: ${sizeDesc}`
+      );
+    }
+  }
+
+  if (body.videoTrim) {
+    const tr = body.videoTrim;
+    const startSec = Number.isFinite(Number(tr.startSec)) ? Math.max(0, Number(tr.startSec)) : 0;
+    const endSec =
+      tr.endSec !== null && tr.endSec !== undefined && Number.isFinite(Number(tr.endSec)) && Number(tr.endSec) > startSec
+        ? Number(tr.endSec)
+        : null;
+    const speed = Number.isFinite(Number(tr.speed)) ? Math.max(0.5, Math.min(2, Number(tr.speed))) : 1;
+    parts.push(
+      `[ОБРЕЗКА И СКОРОСТЬ ИСХОДНИКА]: start=${startSec}s${endSec !== null ? `, end=${endSec}s` : ''}, speed=${speed}x, mute=${Boolean(tr.mute)}. Учти этот темп и диапазон при расчёте длительности и таймингов.`
+    );
+  }
+
+  if (body.outputMode === 'premiere-xml' && body.premiereMeta) {
+    const pm = body.premiereMeta;
+    parts.push(
+      `[МЕТАДАННЫЕ ИСХОДНИКА (ТОЛЬКО МЕТАДАННЫЕ, БЕЗ БАЙТОВ ВИДЕО)]:\n` +
+        `- fileName: ${pm.fileName}\n` +
+        `- width: ${pm.width}\n` +
+        `- height: ${pm.height}\n` +
+        `- fps: ${pm.fps}\n` +
+        `- durationSec: ${pm.durationSec.toFixed(3)}\n` +
+        `- hasVideo: ${pm.hasVideo}\n` +
+        `- hasAudio: ${pm.hasAudio}\n` +
+        `Строго используй эти fps, width, height, durationSec и fileName в <xmeml version="4">.`
     );
   }
 
@@ -2162,9 +2480,13 @@ async function generateTextWithStream(
 }> {
   const startTime = Date.now();
   const isMarkdownMode = body.outputMode === 'markdown';
-  const systemInstruction = isMarkdownMode
-    ? buildMarkdownSystemInstruction()
-    : buildSystemInstruction(body.format);
+  const isPremiereXmlMode = body.outputMode === 'premiere-xml';
+  const isPlainFileOutput = isMarkdownMode || isPremiereXmlMode;
+  const systemInstruction = isPremiereXmlMode
+    ? buildPremiereXmlSystemInstruction()
+    : isMarkdownMode
+      ? buildMarkdownSystemInstruction()
+      : buildSystemInstruction(body.format);
   const textContext = buildTextContext(body);
 
   const imageAttachments = (body.attachments ?? []).filter(
@@ -2339,14 +2661,16 @@ async function generateTextWithStream(
       progressPercent: 100,
     };
 
-    const result = isMarkdownMode
-      ? buildMarkdownResultFromText(contentBuffer, body.prompt, body.outputName)
-      : extractGeneratedResult(contentBuffer, {
-          prompt: body.prompt,
-          linkedAudio: body.linkedAudio,
-          scriptChunks: body.scriptChunks,
-          isNewScene: !body.currentCode,
-        });
+    const result = isPremiereXmlMode
+      ? buildPremiereXmlResultFromText(contentBuffer, body.prompt, body.outputName)
+      : isMarkdownMode
+        ? buildMarkdownResultFromText(contentBuffer, body.prompt, body.outputName)
+        : extractGeneratedResult(contentBuffer, {
+            prompt: body.prompt,
+            linkedAudio: body.linkedAudio,
+            scriptChunks: body.scriptChunks,
+            isNewScene: !body.currentCode,
+          });
     return {
       result,
       usage,
@@ -2425,14 +2749,16 @@ async function generateTextWithStream(
         .join('\n\n')
         .trim();
 
-      const result = isMarkdownMode
-        ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
-        : extractGeneratedResult(stripped.content, {
-            prompt: body.prompt,
-            linkedAudio: body.linkedAudio,
-            scriptChunks: body.scriptChunks,
-            isNewScene: !body.currentCode,
-          });
+      const result = isPremiereXmlMode
+        ? buildPremiereXmlResultFromText(stripped.content, body.prompt, body.outputName)
+        : isMarkdownMode
+          ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
+          : extractGeneratedResult(stripped.content, {
+              prompt: body.prompt,
+              linkedAudio: body.linkedAudio,
+              scriptChunks: body.scriptChunks,
+              isNewScene: !body.currentCode,
+            });
       const usage: TokenUsage = {
         prompt_tokens: extracted.usage.inputTokens,
         completion_tokens:
@@ -2604,12 +2930,12 @@ async function generateTextWithStream(
     }
   };
 
-  let upstream = await doFetch({ stream: true, includeUsage: true, jsonFormat: !isMarkdownMode });
+  let upstream = await doFetch({ stream: true, includeUsage: true, jsonFormat: !isPlainFileOutput });
   if (await checkChatCompletionsDisabled(upstream)) {
     return runResponsesApiFlow();
   }
   if (!upstream.ok && (upstream.status === 400 || upstream.status === 422)) {
-    upstream = await doFetch({ stream: true, includeUsage: false, jsonFormat: !isMarkdownMode });
+    upstream = await doFetch({ stream: true, includeUsage: false, jsonFormat: !isPlainFileOutput });
     if (await checkChatCompletionsDisabled(upstream)) {
       return runResponsesApiFlow();
     }
@@ -2663,14 +2989,16 @@ async function generateTextWithStream(
       .join('\n\n')
       .trim();
 
-    const result = isMarkdownMode
-      ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
-      : extractGeneratedResult(stripped.content, {
-          prompt: body.prompt,
-          linkedAudio: body.linkedAudio,
-          scriptChunks: body.scriptChunks,
-          isNewScene: !body.currentCode,
-        });
+    const result = isPremiereXmlMode
+      ? buildPremiereXmlResultFromText(stripped.content, body.prompt, body.outputName)
+      : isMarkdownMode
+        ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
+        : extractGeneratedResult(stripped.content, {
+            prompt: body.prompt,
+            linkedAudio: body.linkedAudio,
+            scriptChunks: body.scriptChunks,
+            isNewScene: !body.currentCode,
+          });
     const usage: TokenUsage = {
       prompt_tokens: data.usage?.prompt_tokens ?? 0,
       completion_tokens: data.usage?.completion_tokens ?? Math.round(rawContent.length / 3.5),
@@ -2811,6 +3139,16 @@ function resolveBrowserCandidates(): BrowserInfo[] {
       [local ? path.join(local, 'Microsoft\\Edge\\Application\\msedge.exe') : '', 'Microsoft Edge'],
     ] as Array<[string, string]>) {
       if (p) candidates.push({ p, label });
+    }
+  } else {
+    for (const [p, label] of [
+      ['/usr/bin/google-chrome', 'Google Chrome'],
+      ['/usr/bin/chromium', 'Chromium'],
+      ['/usr/bin/chromium-browser', 'Chromium'],
+      ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', 'Google Chrome'],
+      ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', 'Microsoft Edge'],
+    ] as Array<[string, string]>) {
+      if (fs.existsSync(p)) candidates.push({ p, label });
     }
   }
 
@@ -3717,6 +4055,8 @@ interface SceneRenderOptions {
   duckingRules?: AudioDuckingRuleInput[];
   /** Custom volume (0..2) for embedded Web Audio SFX captured from scene HTML. */
   sfxVolume?: number;
+  /** Optional trim / speed / mute applied by ffmpeg on the final output. */
+  videoTrim?: VideoTrimInput;
   signal: AbortSignal;
   onRegisterProcess?: (killFn: () => void) => void;
   onProgress: (p: { percent: number; renderedFrames: number; totalFrames: number; stage: string }) => void;
@@ -3727,6 +4067,316 @@ function resolveFfmpegExecutable(): string {
   const override = (process.env.FFMPEG_PATH || '').trim();
   if (override && fs.existsSync(override)) return override;
   return 'ffmpeg';
+}
+
+/** Resolves the ffprobe binary, honouring FFPROBE_PATH. */
+function resolveFfprobeExecutable(): string {
+  const override = (process.env.FFPROBE_PATH || '').trim();
+  if (override && fs.existsSync(override)) return override;
+  return 'ffprobe';
+}
+
+/** Confines media lookups to allowed studio directories or explicitly registered paths. */
+function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
+  const wsRoot = readWorkspaceFolderFromSavedState();
+  const allowedDirs = [AUDIO_DIR, RENDERS_DIR, MEDIA_DIR, IMAGES_DIR, FILES_DIR];
+  if (wsRoot) {
+    const resolvedWs = path.resolve(wsRoot);
+    if (fs.existsSync(resolvedWs)) allowedDirs.push(resolvedWs);
+  }
+  const isAllowed = (candidate: string): string | null => {
+    try {
+      const resolved = path.resolve(candidate);
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null;
+      if (registeredMediaPaths.has(resolved)) return resolved;
+      const inDir = allowedDirs.some((d) => {
+        const rd = path.resolve(d);
+        return resolved.startsWith(rd + path.sep);
+      });
+      return inDir ? resolved : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (source.diskPath) {
+    const ok = isAllowed(source.diskPath);
+    if (ok) return ok;
+  }
+
+  if (source.workspaceRelPath) {
+    const rel = source.workspaceRelPath.replace(/^[/\\]+/, '');
+    if (wsRoot) {
+      const ok = isAllowed(path.join(wsRoot, rel));
+      if (ok) return ok;
+    }
+    const okData = isAllowed(path.join(DATA_DIR, rel));
+    if (okData) return okData;
+  }
+
+  const urlCandidates = [source.mediaUrl, source.audioUrl].filter(
+    (u): u is string => typeof u === 'string' && u.length > 0
+  );
+  for (const rawUrl of urlCandidates) {
+    let pathname = rawUrl;
+    let searchParams: URLSearchParams | null = null;
+    try {
+      const parsed = new URL(rawUrl, 'http://127.0.0.1');
+      pathname = parsed.pathname;
+      searchParams = parsed.searchParams;
+    } catch {
+      // keep raw
+    }
+    if (pathname === '/api/media' && searchParams?.get('path')) {
+      const qPath = searchParams.get('path') || '';
+      const ok = isAllowed(qPath);
+      if (ok) return ok;
+    }
+    const mounts: Array<[string, string]> = [
+      ['/api/audio/', AUDIO_DIR],
+      ['/api/renders/', RENDERS_DIR],
+      ['/api/media/', MEDIA_DIR],
+      ['/api/images/', IMAGES_DIR],
+      ['/api/files/', FILES_DIR],
+    ];
+    for (const [prefix, dir] of mounts) {
+      if (pathname.startsWith(prefix)) {
+        const relName = decodeURIComponent(pathname.slice(prefix.length));
+        const ok = isAllowed(path.join(dir, relName));
+        if (ok) return ok;
+      }
+    }
+  }
+
+  return null;
+}
+
+function parseFpsFraction(raw?: string): number {
+  if (!raw) return 0;
+  const parts = raw.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return num / den;
+    }
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Probes media metadata strictly locally via ffprobe (with ffmpeg -i fallback). Never reads video bytes into LLM. */
+function probeMediaMetadata(filePath: string, fallbackName?: string): Promise<ProbedMediaMetadata> {
+  const fileName = fallbackName || path.basename(filePath);
+  const fallbackWithFfmpeg = () =>
+    new Promise<ProbedMediaMetadata>((resolve) => {
+      let out = '';
+      let settled = false;
+      let child: ReturnType<typeof spawn> | null = null;
+      const finish = (meta: ProbedMediaMetadata) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(meta);
+      };
+      const timer = setTimeout(() => {
+        killProcessTree(child);
+        finish({ fileName, width: 1920, height: 1080, fps: 30, durationSec: 0, hasVideo: false, hasAudio: false });
+      }, 10000);
+      try {
+        child = spawn(resolveFfmpegExecutable(), ['-hide_banner', '-i', filePath], {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
+      } catch {
+        finish({ fileName, width: 1920, height: 1080, fps: 30, durationSec: 0, hasVideo: false, hasAudio: false });
+        return;
+      }
+      child.stderr?.on('data', (c: Buffer) => {
+        out = (out + c.toString('utf8')).slice(-16000);
+      });
+      const done = () => {
+        const durMatch = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(out);
+        const durationSec = durMatch
+          ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])
+          : 0;
+        const videoMatch = /Stream\s+#\d+:\d+.*Video:[^\n]+/.exec(out);
+        const hasVideo = Boolean(videoMatch);
+        const hasAudio = /Stream\s+#\d+:\d+.*Audio:/i.test(out);
+        let width = 1920;
+        let height = 1080;
+        let fps = 30;
+        if (videoMatch) {
+          const dimMatch = /\b(\d{2,5})x(\d{2,5})\b/.exec(videoMatch[0]);
+          if (dimMatch) {
+            width = Number(dimMatch[1]);
+            height = Number(dimMatch[2]);
+          }
+          const fpsMatch = /(\d+(?:\.\d+)?)\s*fps\b/i.exec(videoMatch[0]);
+          if (fpsMatch) fps = Number(fpsMatch[1]);
+        }
+        finish({ fileName, width, height, fps, durationSec, hasVideo, hasAudio });
+      };
+      child.on('error', () =>
+        finish({ fileName, width: 1920, height: 1080, fps: 30, durationSec: 0, hasVideo: false, hasAudio: false })
+      );
+      child.on('close', done);
+    });
+
+  return new Promise<ProbedMediaMetadata>((resolve) => {
+    let out = '';
+    let settled = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    const finish = (meta: ProbedMediaMetadata | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (meta) resolve(meta);
+      else void fallbackWithFfmpeg().then(resolve);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish(null);
+    }, 10000);
+    try {
+      child = spawn(
+        resolveFfprobeExecutable(),
+        ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+        { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }
+      );
+    } catch {
+      finish(null);
+      return;
+    }
+    child.stdout?.on('data', (c: Buffer) => {
+      out = (out + c.toString('utf8')).slice(-64000);
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => {
+      if (code !== 0 || !out.trim()) {
+        finish(null);
+        return;
+      }
+      try {
+        const json = JSON.parse(out) as {
+          format?: { duration?: string };
+          streams?: Array<{
+            codec_type?: string;
+            width?: number;
+            height?: number;
+            r_frame_rate?: string;
+            avg_frame_rate?: string;
+            duration?: string;
+          }>;
+        };
+        const streams = json.streams ?? [];
+        const vStream = streams.find((s) => s.codec_type === 'video');
+        const aStream = streams.find((s) => s.codec_type === 'audio');
+        const durRaw = Number(json.format?.duration || vStream?.duration || aStream?.duration || 0);
+        const fpsRaw = parseFpsFraction(vStream?.avg_frame_rate) || parseFpsFraction(vStream?.r_frame_rate) || 30;
+        finish({
+          fileName,
+          width: vStream?.width || 1920,
+          height: vStream?.height || 1080,
+          fps: Number(fpsRaw.toFixed(3)),
+          durationSec: Number.isFinite(durRaw) && durRaw > 0 ? durRaw : 0,
+          hasVideo: Boolean(vStream),
+          hasAudio: Boolean(aStream),
+        });
+      } catch {
+        finish(null);
+      }
+    });
+  });
+}
+
+/** Runs ffmpeg silencedetect locally and returns non-silent speech/action segments. */
+function detectSpeechSegments(
+  filePath: string,
+  durationSec: number,
+  noiseDb: number,
+  minPauseSec: number
+): Promise<Array<{ startSec: number; endSec: number }>> {
+  const safeDb = Number.isFinite(noiseDb) ? Math.max(-60, Math.min(-5, noiseDb)) : -30;
+  const safePause = Number.isFinite(minPauseSec) ? Math.max(0.1, Math.min(5, minPauseSec)) : 0.5;
+  return new Promise((resolve, reject) => {
+    let stderrBuf = '';
+    let child: ReturnType<typeof spawn> | null = null;
+    let settled = false;
+    const finish = (err: Error | null, segs?: Array<{ startSec: number; endSec: number }>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(segs ?? []);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish(new Error('Превышено время анализа тишины ffmpeg.'));
+    }, 60000);
+    try {
+      child = spawn(
+        resolveFfmpegExecutable(),
+        [
+          '-hide_banner',
+          '-i',
+          filePath,
+          '-af',
+          `silencedetect=noise=${safeDb}dB:d=${safePause}`,
+          '-f',
+          'null',
+          '-',
+        ],
+        { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+      );
+    } catch (e) {
+      finish(e as Error);
+      return;
+    }
+    child.stderr?.on('data', (c: Buffer) => {
+      stderrBuf += c.toString('utf8');
+      if (stderrBuf.length > 200000) stderrBuf = stderrBuf.slice(-200000);
+    });
+    child.on('error', (e) => finish(e));
+    child.on('close', () => {
+      const silences: Array<{ start: number; end: number }> = [];
+      let currentStart: number | null = null;
+      const lines = stderrBuf.split(/\r?\n/);
+      for (const line of lines) {
+        const sm = /silence_start:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
+        if (sm) {
+          currentStart = Number(sm[1]);
+          continue;
+        }
+        const em = /silence_end:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
+        if (em && currentStart !== null) {
+          const endVal = Number(em[1]);
+          if (endVal > currentStart) silences.push({ start: currentStart, end: endVal });
+          currentStart = null;
+        }
+      }
+      if (currentStart !== null && durationSec > currentStart) {
+        silences.push({ start: currentStart, end: durationSec });
+      }
+      const pad = 0.04;
+      const kept: Array<{ startSec: number; endSec: number }> = [];
+      let cursor = 0;
+      for (const sil of silences) {
+        const segEnd = Math.min(durationSec, sil.start + pad);
+        if (segEnd - cursor >= 0.12) {
+          kept.push({ startSec: Math.max(0, cursor), endSec: segEnd });
+        }
+        cursor = Math.max(cursor, sil.end - pad);
+      }
+      if (durationSec - cursor >= 0.12) {
+        kept.push({ startSec: Math.max(0, cursor), endSec: durationSec });
+      }
+      if (kept.length === 0 && durationSec > 0) {
+        kept.push({ startSec: 0, endSec: durationSec });
+      }
+      finish(null, kept);
+    });
+  });
 }
 
 /**
@@ -4128,23 +4778,51 @@ async function renderHtmlSceneToMp4(
     }
 
     const hasAudio = tracks.length > 0;
+    const rawTrim = opts.videoTrim;
+    const trimMute = Boolean(rawTrim?.mute);
+    const trimSpeed =
+      rawTrim && Number.isFinite(Number(rawTrim.speed))
+        ? Math.max(0.5, Math.min(2, Number(rawTrim.speed)))
+        : 1;
+    const trimStartSec =
+      rawTrim && Number.isFinite(Number(rawTrim.startSec))
+        ? Math.max(0, Number(rawTrim.startSec))
+        : 0;
+    const trimEndSec =
+      rawTrim &&
+      rawTrim.endSec !== null &&
+      rawTrim.endSec !== undefined &&
+      Number.isFinite(Number(rawTrim.endSec)) &&
+      Number(rawTrim.endSec) > trimStartSec
+        ? Number(rawTrim.endSec)
+        : null;
+    const includeAudio = hasAudio && !trimMute;
+
     const videoDurationSec = framesToRender / fps;
     const maxAudioEndSec = tracks.reduce(
       (acc, t) => Math.max(acc, Math.max(0, t.startSec) + Math.max(0, t.durationSec)),
       0
     );
-    const muxDurationSec = hasAudio
+    const muxDurationSec = includeAudio
       ? Math.max(videoDurationSec, maxAudioEndSec)
       : videoDurationSec;
 
     // Hold the final frame when any audio track outlasts the animation.
-    const stretchVideo = hasAudio && maxAudioEndSec > videoDurationSec + 0.05;
+    const stretchVideo = includeAudio && maxAudioEndSec > videoDurationSec + 0.05;
     const videoFilterParts: string[] = [];
     if (stretchVideo) {
       videoFilterParts.push(
         `tpad=stop_mode=clone:stop_duration=${(muxDurationSec - videoDurationSec).toFixed(3)}`
       );
     }
+    if (Math.abs(trimSpeed - 1) > 0.001) {
+      videoFilterParts.push(`setpts=PTS/${trimSpeed.toFixed(4)}`);
+    }
+
+    const effectiveStart = Math.min(trimStartSec, Math.max(0, muxDurationSec - 0.1));
+    const effectiveEnd = trimEndSec !== null ? Math.min(trimEndSec, muxDurationSec) : muxDurationSec;
+    const trimmedSourceDur = Math.max(0.1, effectiveEnd - effectiveStart);
+    const finalOutputDur = trimmedSourceDur / trimSpeed;
 
     const ffArgs: string[] = [
       '-y',
@@ -4154,21 +4832,25 @@ async function renderHtmlSceneToMp4(
       '-i', framesFile,
     ];
 
-    for (const tr of tracks) {
-      ffArgs.push('-i', tr.path);
+    if (includeAudio) {
+      for (const tr of tracks) {
+        ffArgs.push('-i', tr.path);
+      }
     }
 
-    const validDuckingRules = (opts.duckingRules ?? []).filter(
-      (r) =>
-        r &&
-        typeof r.voiceId === 'string' &&
-        typeof r.musicId === 'string' &&
-        tracks.some((t) => t.id === r.voiceId) &&
-        tracks.some((t) => t.id === r.musicId) &&
-        r.voiceId !== r.musicId
-    );
+    const validDuckingRules = includeAudio
+      ? (opts.duckingRules ?? []).filter(
+          (r) =>
+            r &&
+            typeof r.voiceId === 'string' &&
+            typeof r.musicId === 'string' &&
+            tracks.some((t) => t.id === r.voiceId) &&
+            tracks.some((t) => t.id === r.musicId) &&
+            r.voiceId !== r.musicId
+        )
+      : [];
 
-    if (tracks.length === 1) {
+    if (includeAudio && tracks.length === 1) {
       const tr = tracks[0];
       const delayMs = Math.max(0, Math.round(tr.startSec * 1000));
       const vol = Math.max(0, Math.min(2, Number.isFinite(tr.volume) ? tr.volume : 1));
@@ -4176,11 +4858,14 @@ async function renderHtmlSceneToMp4(
       if (delayMs > 0) afChain.push(`adelay=${delayMs}|${delayMs}`);
       if (Math.abs(vol - 1) > 0.001) afChain.push(`volume=${vol.toFixed(3)}`);
       afChain.push(`apad=whole_dur=${muxDurationSec.toFixed(3)}`);
+      if (Math.abs(trimSpeed - 1) > 0.001) {
+        afChain.push(`atempo=${trimSpeed.toFixed(4)}`);
+      }
       if (videoFilterParts.length > 0) {
         ffArgs.push('-vf', videoFilterParts.join(','));
       }
       ffArgs.push('-af', afChain.join(','));
-    } else if (tracks.length >= 2) {
+    } else if (includeAudio && tracks.length >= 2) {
       const fcParts: string[] = [];
       let vMap = '0:v';
       if (videoFilterParts.length > 0) {
@@ -4252,13 +4937,18 @@ async function renderHtmlSceneToMp4(
         mixLabels.push(rawLabel);
       });
 
+      const atempoPart = Math.abs(trimSpeed - 1) > 0.001 ? `,atempo=${trimSpeed.toFixed(4)}` : '';
       fcParts.push(
-        `${mixLabels.join('')}amix=inputs=${tracks.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${muxDurationSec.toFixed(3)}[aout]`
+        `${mixLabels.join('')}amix=inputs=${tracks.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${muxDurationSec.toFixed(3)}${atempoPart}[aout]`
       );
       ffArgs.push('-filter_complex', fcParts.join(';'));
       ffArgs.push('-map', vMap, '-map', '[aout]');
     } else if (videoFilterParts.length > 0) {
       ffArgs.push('-vf', videoFilterParts.join(','));
+    }
+
+    if (effectiveStart > 0.01) {
+      ffArgs.push('-ss', (effectiveStart / trimSpeed).toFixed(3));
     }
 
     ffArgs.push(
@@ -4267,8 +4957,8 @@ async function renderHtmlSceneToMp4(
       '-crf', '20',
       '-pix_fmt', 'yuv420p',
       '-r', String(fps),
-      ...(hasAudio ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2'] : []),
-      '-t', muxDurationSec.toFixed(3),
+      ...(includeAudio ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2'] : ['-an']),
+      '-t', finalOutputDur.toFixed(3),
       '-movflags', '+faststart',
       outputPath
     );
@@ -5665,10 +6355,24 @@ async function startServer() {
 
       const origin = resolvePublicOrigin(req);
       const resolvedLinkedImages = resolveLinkedImagesForPrompt(body, origin);
-      const enrichedBody: GenerateRequestBody =
-        resolvedLinkedImages.length > 0
-          ? { ...body, linkedImages: resolvedLinkedImages }
-          : body;
+      let premiereMeta: ProbedMediaMetadata | undefined;
+      if (body.outputMode === 'premiere-xml' && body.premiereSource) {
+        const confinedPath = resolveConfinedMediaPath(body.premiereSource);
+        if (!confinedPath) {
+          sendEvent('error', { error: 'Исходный медиафайл не найден или недоступен.' });
+          res.end();
+          return;
+        }
+        premiereMeta = await probeMediaMetadata(
+          confinedPath,
+          body.premiereSource.fileName || body.premiereSource.title
+        );
+      }
+      const enrichedBody: GenerateRequestBody = {
+        ...body,
+        ...(resolvedLinkedImages.length > 0 ? { linkedImages: resolvedLinkedImages } : {}),
+        ...(premiereMeta ? { premiereMeta } : {}),
+      };
 
       const finalPayload =
         enrichedBody.modelKind === 'image' || enrichedBody.modelKind === 'video'
@@ -5825,6 +6529,7 @@ async function startServer() {
         volume?: number;
       }>;
       duckingRules?: AudioDuckingRuleInput[];
+      videoTrim?: VideoTrimInput;
     };
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -6071,6 +6776,7 @@ async function startServer() {
         audioTracks: resolvedTracks,
         duckingRules: sanitizedDuckingRules,
         sfxVolume,
+        videoTrim: body.videoTrim,
         signal: abortController.signal,
         onRegisterProcess: (killFn) => {
           activeKillFn = killFn;
@@ -6115,6 +6821,331 @@ async function startServer() {
       for (const dir of tempAudioDirs) {
         try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       }
+    }
+  });
+
+  app.post('/api/premiere-xml', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        source?: PremiereSourceInput;
+        silenceThresholdDb?: number;
+        minPauseSec?: number;
+        sequenceName?: string;
+      };
+      if (!body.source) {
+        res.status(400).json({ error: 'Не подключён исходный медиафайл.' });
+        return;
+      }
+      const filePath = resolveConfinedMediaPath(body.source);
+      if (!filePath) {
+        res.status(404).json({ error: 'Медиафайл не найден на диске или вне разрешённых папок.' });
+        return;
+      }
+      const meta = await probeMediaMetadata(filePath, body.source.fileName || body.source.title);
+      const effectiveDuration =
+        meta.durationSec > 0
+          ? meta.durationSec
+          : Number(body.source.durationSec) > 0
+            ? Number(body.source.durationSec)
+            : 0;
+      if (effectiveDuration <= 0) {
+        res.status(422).json({ error: 'Не удалось определить длительность исходного файла.' });
+        return;
+      }
+      const thresholdDb = Number.isFinite(Number(body.silenceThresholdDb))
+        ? Number(body.silenceThresholdDb)
+        : -30;
+      const minPauseSec = Number.isFinite(Number(body.minPauseSec))
+        ? Number(body.minPauseSec)
+        : 0.5;
+      const segments = await detectSpeechSegments(filePath, effectiveDuration, thresholdDb, minPauseSec);
+      const keptDurationSec = segments.reduce((acc, s) => acc + Math.max(0, s.endSec - s.startSec), 0);
+      const seqName = (body.sequenceName || body.source.title || 'rough_cut').trim().slice(0, 80);
+      const filePathUrl = `file://localhost/${filePath.replace(/\\/g, '/')}`;
+      const xmlContent = buildPremiereFcp7Xml({
+        sequenceName: seqName,
+        fileName: meta.fileName,
+        filePathUrl,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        durationSec: effectiveDuration,
+        hasVideo: meta.hasVideo || !meta.hasAudio,
+        hasAudio: meta.hasAudio,
+        segments,
+      });
+      const saved = saveFileConfined(FILES_DIR, `rough_cut_${seqName}`, 'xml', xmlContent);
+      res.json({
+        xmlUrl: `/api/files/${encodeURIComponent(saved.fileName)}`,
+        xmlFileName: saved.fileName,
+        xmlContent,
+        clipsCount: segments.length,
+        keptDurationSec: Number(keptDurationSec.toFixed(2)),
+        sourceDurationSec: Number(effectiveDuration.toFixed(2)),
+        sourceFps: meta.fps,
+        workspaceRelPath: `files/${saved.fileName}`,
+        diskPath: saved.fullPath,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка локального создания Premiere XML.',
+      });
+    }
+  });
+
+  /** Checks availability and first version line of a CLI binary without using a shell. */
+  const checkCliBinary = (bin: string, args: string[]): Promise<{ ok: boolean; version?: string }> =>
+    new Promise((resolve) => {
+      let out = '';
+      let settled = false;
+      let child: ReturnType<typeof spawn> | null = null;
+      const finish = (ok: boolean, version?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok, version });
+      };
+      const timer = setTimeout(() => {
+        killProcessTree(child);
+        finish(false);
+      }, 5000);
+      try {
+        child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      } catch {
+        finish(false);
+        return;
+      }
+      const onData = (c: Buffer) => {
+        if (out.length < 400) out += c.toString('utf8');
+      };
+      child.stdout?.on('data', onData);
+      child.stderr?.on('data', onData);
+      child.on('error', () => finish(false));
+      child.on('close', (code) => {
+        const firstLine = out.split(/\r?\n/)[0]?.trim() || '';
+        finish(code === 0, firstLine ? firstLine.slice(0, 96) : undefined);
+      });
+    });
+
+  app.get('/api/system-check', async (_req, res) => {
+    try {
+      const [ffmpegCheck, ffprobeCheck, driverBrowser] = await Promise.all([
+        checkCliBinary(resolveFfmpegExecutable(), ['-version']),
+        checkCliBinary(resolveFfprobeExecutable(), ['-version']),
+        resolveDriverBrowserPath().catch(() => null),
+      ]);
+      const browserCandidates = resolveBrowserCandidates();
+      const matchedCandidate = browserCandidates.find((b) => {
+        try {
+          return fs.existsSync(b.path);
+        } catch {
+          return false;
+        }
+      });
+      const resolvedBrowser = driverBrowser || matchedCandidate || null;
+      res.json({
+        ffmpeg: ffmpegCheck.ok,
+        ffmpegVersion: ffmpegCheck.version || '',
+        ffprobe: ffprobeCheck.ok,
+        ffprobeVersion: ffprobeCheck.version || '',
+        browser: Boolean(resolvedBrowser),
+        browserLabel: resolvedBrowser?.label || '',
+        installCmd: 'winget install Gyan.FFmpeg',
+        routerAiUrl: 'https://routerai.ru/p/66FSDES3',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка диагностики системы.',
+      });
+    }
+  });
+
+  app.post('/api/split-audio', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        source?: PremiereSourceInput;
+        chunks?: Array<{
+          id?: string;
+          index?: number;
+          label?: string;
+          startSec?: number;
+          endSec?: number;
+        }>;
+        targetDurationSec?: number;
+      };
+      if (!body.source) {
+        res.status(400).json({ error: 'Не подключён аудиофайл.' });
+        return;
+      }
+      const chunks = Array.isArray(body.chunks) ? body.chunks : [];
+      if (chunks.length === 0) {
+        res.status(400).json({ error: 'Нет фрагментов сценария для нарезки аудио.' });
+        return;
+      }
+      const filePath = resolveConfinedMediaPath(body.source);
+      if (!filePath) {
+        res.status(404).json({ error: 'Аудиофайл не найден на диске или вне разрешённых папок.' });
+        return;
+      }
+      const meta = await probeMediaMetadata(filePath, body.source.fileName || body.source.title);
+      const totalDur =
+        meta.durationSec > 0
+          ? meta.durationSec
+          : Number(body.source.durationSec) > 0
+            ? Number(body.source.durationSec)
+            : 0;
+      if (totalDur <= 0) {
+        res.status(422).json({ error: 'Не удалось определить длительность аудиофайла.' });
+        return;
+      }
+
+      // Detect silences locally so split cuts snap to natural pauses between phrases.
+      const speechSegs = await detectSpeechSegments(filePath, totalDur, -30, 0.28);
+      const pauseMidpoints: number[] = [];
+      for (let i = 0; i < speechSegs.length - 1; i++) {
+        const gapStart = speechSegs[i].endSec;
+        const gapEnd = speechSegs[i + 1].startSec;
+        if (gapEnd > gapStart + 0.05) {
+          pauseMidpoints.push((gapStart + gapEnd) / 2);
+        }
+      }
+
+      // Compute proportional target cut points aligned to the nearest pause within ±35% of step.
+      const targetStep =
+        Number.isFinite(Number(body.targetDurationSec)) && Number(body.targetDurationSec) >= 3
+          ? Number(body.targetDurationSec)
+          : totalDur / chunks.length;
+      const chunkEstDurs = chunks.map((ch) => {
+        const raw = Number(ch.endSec) - Number(ch.startSec);
+        return Number.isFinite(raw) && raw > 0 ? raw : targetStep;
+      });
+      const sumEst = chunkEstDurs.reduce((a, b) => a + b, 0) || totalDur;
+
+      const boundaries: number[] = [0];
+      let acc = 0;
+      for (let i = 0; i < chunks.length - 1; i++) {
+        acc += (chunkEstDurs[i] / sumEst) * totalDur;
+        const prevB = boundaries[boundaries.length - 1];
+        const minB = prevB + 0.5;
+        const maxB = totalDur - 0.4 * (chunks.length - 1 - i);
+        const searchWindow = Math.max(1.5, Math.min(4.5, targetStep * 0.45));
+        let best = Math.min(maxB, Math.max(minB, acc));
+        let bestDist = Infinity;
+        for (const mid of pauseMidpoints) {
+          if (mid < minB || mid > maxB) continue;
+          const dist = Math.abs(mid - acc);
+          if (dist <= searchWindow && dist < bestDist) {
+            bestDist = dist;
+            best = mid;
+          }
+        }
+        boundaries.push(Number(best.toFixed(3)));
+      }
+      boundaries.push(Number(totalDur.toFixed(3)));
+
+      if (!fs.existsSync(AUDIO_SPLITS_DIR)) {
+        fs.mkdirSync(AUDIO_SPLITS_DIR, { recursive: true });
+      }
+      const batchStamp = Date.now();
+      const baseStem = sanitizeAssetStem(body.source.fileName || body.source.title, 'voice');
+      const results: Array<{
+        id: string;
+        index: number;
+        startSec: number;
+        endSec: number;
+        durationSec: number;
+        audioUrl: string;
+        audioFileName: string;
+        workspaceRelPath: string;
+        diskPath: string;
+      }> = [];
+
+      const sliceOne = (outPath: string, startSec: number, endSec: number): Promise<void> =>
+        new Promise((resolve, reject) => {
+          const dur = Math.max(0.15, endSec - startSec);
+          let child: ReturnType<typeof spawn> | null = null;
+          let errText = '';
+          let settled = false;
+          const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+          };
+          const timer = setTimeout(() => {
+            killProcessTree(child);
+            finish(new Error('Превышено время нарезки фрагмента аудио.'));
+          }, 30000);
+          try {
+            child = spawn(
+              resolveFfmpegExecutable(),
+              [
+                '-y',
+                '-hide_banner',
+                '-ss',
+                startSec.toFixed(3),
+                '-t',
+                dur.toFixed(3),
+                '-i',
+                filePath,
+                '-vn',
+                '-c:a',
+                'libmp3lame',
+                '-q:a',
+                '4',
+                '-ar',
+                '44100',
+                '-ac',
+                '2',
+                outPath,
+              ],
+              { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+            );
+          } catch (e) {
+            finish(e as Error);
+            return;
+          }
+          child.stderr?.on('data', (c: Buffer) => {
+            errText = (errText + c.toString('utf8')).slice(-2000);
+          });
+          child.on('error', (e) => finish(e));
+          child.on('close', (code) => {
+            if (code === 0) finish();
+            else finish(new Error(`ffmpeg split завершился с кодом ${code ?? '?'}: ${errText.slice(-180)}`));
+          });
+        });
+
+      const resolvedSplitsDir = path.resolve(AUDIO_SPLITS_DIR);
+      for (let i = 0; i < chunks.length; i++) {
+        const ch = chunks[i];
+        const startSec = boundaries[i];
+        const endSec = boundaries[i + 1];
+        const outName = `${baseStem}_${batchStamp}_s${i + 1}.mp3`;
+        const outPath = path.resolve(resolvedSplitsDir, outName);
+        if (!outPath.startsWith(resolvedSplitsDir + path.sep)) {
+          throw new Error('Недопустимый путь сохранения аудиофрагмента.');
+        }
+        await sliceOne(outPath, startSec, endSec);
+        registeredMediaPaths.add(outPath);
+        results.push({
+          id: ch.id || `scene-${i}`,
+          index: typeof ch.index === 'number' ? ch.index : i,
+          startSec: Number(startSec.toFixed(2)),
+          endSec: Number(endSec.toFixed(2)),
+          durationSec: Number(Math.max(0.15, endSec - startSec).toFixed(2)),
+          audioUrl: `/api/audio/splits/${encodeURIComponent(outName)}`,
+          audioFileName: outName,
+          workspaceRelPath: `audio/splits/${outName}`,
+          diskPath: outPath,
+        });
+      }
+
+      res.json({ chunks: results, sourceDurationSec: Number(totalDur.toFixed(2)) });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка нарезки аудио по паузам.',
+      });
     }
   });
 

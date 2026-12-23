@@ -1078,6 +1078,22 @@ ${trimmed}
       return;
     }
 
+    if (data.type === 'PLAYER_CSS_PAUSE') {
+      var pauseId = 'crods-css-pause';
+      var existing = document.getElementById(pauseId);
+      if (data.paused) {
+        if (!existing) {
+          var st = document.createElement('style');
+          st.id = pauseId;
+          st.textContent = '*,*::before,*::after{animation-play-state:paused!important;}';
+          (document.head || document.documentElement).appendChild(st);
+        }
+      } else if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+      return;
+    }
+
     if (data.type === 'PLAYER_SEEK') {
       duration = computeDuration();
       var target = Math.max(0, Math.min(duration, Number(data.timeSec) || 0));

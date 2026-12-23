@@ -151,6 +151,56 @@ function splitLongSentence(sentence: string, maxWords: number): string[] {
 }
 
 /**
+ * Removes Markdown markup (# headings, tables |...|, fenced code blocks, bold/italic, links)
+ * so Script Splitter produces clean spoken text chunks.
+ */
+export function stripMarkdownForSpeech(rawText: string): string {
+  if (!rawText) return '';
+  let text = rawText.replace(/\r\n/g, '\n');
+  // Remove fenced code blocks (```json ... ```, ``` ... ```)
+  text = text.replace(/```[\s\S]*?```/g, '\n');
+  // Remove HTML comments
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+  const lines = text.split('\n');
+  const cleanedLines: string[] = [];
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      cleanedLines.push('');
+      continue;
+    }
+    // Skip Markdown table rows (| col | col |) and separator rows (|---|---|)
+    if (/^\|.*\|$/.test(line) || /^[\s|:-]+$/.test(line)) {
+      continue;
+    }
+    // Skip horizontal rules
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) {
+      continue;
+    }
+    // Skip pure Markdown heading lines (# Heading, ## Section)
+    if (/^#{1,6}\s+/.test(line)) {
+      continue;
+    }
+    // Remove leading blockquote or list markers
+    const stripped = line
+      .replace(/^>\s+/, '')
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\d+\.\s+/, '')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/(\*\*|__)(.*?)\1/g, '$2')
+      .replace(/(\*|_)(.*?)\1/g, '$2');
+    if (stripped.trim()) cleanedLines.push(stripped.trim());
+  }
+  return cleanedLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+/**
  * Local zero-API script splitter.
  * Breaks voiceover text by sentences/clauses into balanced scene chunks at ~2.2 words/sec.
  */
@@ -158,7 +208,8 @@ export function splitScriptLocally(
   rawText: string,
   targetDurationSec: ScriptChunkDurationSec
 ): ScriptChunk[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim();
+  const cleaned = stripMarkdownForSpeech(rawText);
+  const normalized = cleaned.replace(/\r\n/g, '\n').replace(/[ \t]+/g, ' ').trim();
   if (!normalized) return [];
 
   const targetWords = Math.max(6, Math.round(targetDurationSec * WORDS_PER_SEC));

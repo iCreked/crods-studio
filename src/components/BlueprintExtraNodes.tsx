@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Captions,
   Check,
   ChevronDown,
+  Download,
+  FileCode2,
   Film,
+  Image as ImageIcon,
   Layers,
+  Loader2,
   Mic,
   Music,
   Palette,
@@ -14,6 +19,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
@@ -23,6 +29,10 @@ import type {
   CanvasCard,
   GeneratorConfig,
   GeneratorOutputMode,
+  ImagePrepConfig,
+  PremiereMinPauseSec,
+  PremiereSilenceThresholdDb,
+  PremiereXmlConfig,
   ScriptChunkDurationSec,
   ScriptSplitterConfig,
   SequenceConfig,
@@ -30,13 +40,24 @@ import type {
   StyleFontFamily,
   StyleTempo,
   StyleVariablesConfig,
+  SubtitleFontSize,
+  SubtitlePosition,
+  SubtitleStyleMode,
+  SubtitlesStyleConfig,
+  VideoTrimConfig,
+  VideoTrimSpeed,
 } from '../types/studio';
 import {
   DEFAULT_DUCKING_CONFIG,
   DEFAULT_GENERATOR_CONFIG,
+  DEFAULT_IMAGE_PREP_CONFIG,
+  DEFAULT_PREMIERE_XML_CONFIG,
   DEFAULT_SEQUENCE_CONFIG,
   DEFAULT_SPLITTER_CONFIG,
   DEFAULT_STYLE_CONFIG,
+  DEFAULT_SUBTITLES_CONFIG,
+  DEFAULT_TRIM_CONFIG,
+  buildImagePrepCssSummary,
   normalizeHexColor,
   splitScriptLocally,
 } from '../utils/scriptSplitter';
@@ -223,8 +244,11 @@ export interface SequenceBodyProps {
   slotCount: number;
   connectedScenes: Array<{ slotIndex: number; pinId: string; card: CanvasCard }>;
   globalAudioCount: number;
+  chainProgress?: { current: number; total: number } | null;
   onUpdateSequenceConfig?: (cardId: string, next: SequenceConfig) => void;
   onRenderSequence?: (card: CanvasCard) => void;
+  onGenerateChain?: (card: CanvasCard) => void;
+  onCancelChain?: (cardId: string) => void;
   onCancelRender?: (cardId: string) => void;
 }
 
@@ -233,13 +257,20 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
   slotCount,
   connectedScenes,
   globalAudioCount,
+  chainProgress,
   onUpdateSequenceConfig,
   onRenderSequence,
+  onGenerateChain,
+  onCancelChain,
   onCancelRender,
 }) => {
   const { t } = useI18n();
   const cfg = card.sequenceConfig ?? DEFAULT_SEQUENCE_CONFIG;
   const isRendering = card.status === 'rendering';
+  const isChainRunning = Boolean(chainProgress);
+  const emptyScenesCount = connectedScenes.filter(
+    (s) => s.card.cardType === 'video' && !s.card.code && !s.card.mediaUrl
+  ).length;
   const pct = Math.max(0, Math.min(100, Math.round(card.progressPercent ?? 0)));
   const slotMap = new Map(connectedScenes.map((s) => [s.slotIndex, s.card]));
 
@@ -308,7 +339,31 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
           </span>
         </div>
 
-        {isRendering ? (
+        {isChainRunning && chainProgress ? (
+          <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className="h-full bg-amber-400 transition-all duration-200"
+                style={{
+                  width: `${Math.max(
+                    6,
+                    Math.round((chainProgress.current / Math.max(1, chainProgress.total)) * 100)
+                  )}%`,
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => onCancelChain?.(card.id)}
+              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+            >
+              <X className="h-3.5 w-3.5" />
+              <span>
+                Stop · Generating {chainProgress.current} / {chainProgress.total}...
+              </span>
+            </button>
+          </div>
+        ) : isRendering ? (
           <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
               <div
@@ -326,16 +381,33 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            disabled={connectedScenes.length === 0}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={() => onRenderSequence?.(card)}
-            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-zinc-100 text-[11.5px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
-          >
-            <Film className="h-3.5 w-3.5" />
-            <span>{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
-          </button>
+          <div className="flex items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              disabled={emptyScenesCount === 0}
+              onClick={() => onGenerateChain?.(card)}
+              title={
+                emptyScenesCount > 0
+                  ? `Generate ${emptyScenesCount} empty scene(s) sequentially`
+                  : 'Connect empty scene nodes to Then slots first'
+              }
+              className="flex h-8 flex-1 items-center justify-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2 text-[10.5px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:border-white/[0.08] disabled:bg-white/[0.04] disabled:text-zinc-500"
+            >
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                ⚡ Generate Chain{emptyScenesCount > 0 ? ` (${emptyScenesCount})` : ''}
+              </span>
+            </button>
+            <button
+              type="button"
+              disabled={connectedScenes.length === 0}
+              onClick={() => onRenderSequence?.(card)}
+              className="flex h-8 flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-100 px-2 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
+            >
+              <Film className="h-3 w-3 shrink-0" />
+              <span className="truncate">{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
+            </button>
+          </div>
         )}
       </div>
     </div>
@@ -483,14 +555,20 @@ export interface ScriptSplitterBodyProps {
   card: CanvasCard;
   isSelected: boolean;
   linkedFileText?: string;
+  linkedAudioCard?: CanvasCard;
+  isSplittingAudio?: boolean;
   onUpdateSplitterConfig?: (cardId: string, next: ScriptSplitterConfig) => void;
+  onSplitScriptWithAudio?: (card: CanvasCard, chunks: ScriptSplitterConfig['chunks']) => void;
 }
 
 export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
   card,
   isSelected,
   linkedFileText,
+  linkedAudioCard,
+  isSplittingAudio = false,
   onUpdateSplitterConfig,
+  onSplitScriptWithAudio,
 }) => {
   const { t } = useI18n();
   const cfg = card.splitterConfig ?? DEFAULT_SPLITTER_CONFIG;
@@ -507,6 +585,9 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
       rawText: sourceText,
       chunks,
     });
+    if (linkedAudioCard && chunks.length > 0 && onSplitScriptWithAudio) {
+      onSplitScriptWithAudio(card, chunks);
+    }
   };
 
   return (
@@ -554,11 +635,12 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
 
         <button
           type="button"
+          disabled={isSplittingAudio}
           onClick={handleSplit}
-          className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400"
+          className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-wait disabled:opacity-70"
         >
           <Scissors className="h-3 w-3" />
-          <span>{t.nodeLibrary.extraNodes.splitterSplitBtn}</span>
+          <span>{isSplittingAudio ? 'Splitting audio...' : t.nodeLibrary.extraNodes.splitterSplitBtn}</span>
         </button>
       </div>
 
@@ -568,7 +650,9 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
             ? t.nodeLibrary.extraNodes.splitterChunkCount(cfg.chunks.length)
             : t.nodeLibrary.extraNodes.splitterNoChunks}
         </span>
-        <span>{t.nodeLibrary.extraNodes.splitterWordsPerSec}</span>
+        <span className={linkedAudioCard ? 'text-orange-300' : ''}>
+          {linkedAudioCard ? `♪ ${linkedAudioCard.title.slice(0, 14)}` : t.nodeLibrary.extraNodes.splitterWordsPerSec}
+        </span>
       </div>
 
       {cfg.chunks.length > 0 && (
@@ -586,6 +670,7 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
             >
               <span className="truncate text-[10px] text-zinc-200">{chunk.text}</span>
               <span className="shrink-0 font-mono text-[9px] text-amber-300/90">
+                {chunk.audioUrl ? '♪ ' : ''}
                 {chunk.label} · {chunk.timecode}
               </span>
             </div>
@@ -723,21 +808,27 @@ export const AudioDuckingNodeBody: React.FC<AudioDuckingBodyProps> = ({
     <div className="space-y-2.5 p-3">
       {/* Pin slot labels */}
       <div className="space-y-1">
-        <div className="flex h-[24px] items-center justify-between gap-2 rounded-md border border-orange-500/25 bg-orange-500/[0.06] px-2 text-[10.5px]">
-          <span className="flex items-center gap-1 text-orange-300">
-            <Mic className="h-3 w-3" />
+        <div className="flex h-[24px] items-center justify-between gap-2 overflow-hidden rounded-md border border-orange-500/25 bg-orange-500/[0.06] px-2">
+          <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-orange-300">
+            <Mic className="h-3 w-3 shrink-0" />
             {t.nodeLibrary.extraNodes.duckingVoice}
           </span>
-          <span className="truncate font-mono text-[10px] text-zinc-200">
+          <span
+            title={voiceCard ? voiceCard.customName || voiceCard.title : undefined}
+            className="flex-1 min-w-0 truncate text-right font-mono text-[10px] text-zinc-200"
+          >
             {voiceCard ? voiceCard.customName || voiceCard.title : t.nodeLibrary.extraNodes.duckingNotConnected}
           </span>
         </div>
-        <div className="flex h-[24px] items-center justify-between gap-2 rounded-md border border-orange-500/20 bg-white/[0.02] px-2 text-[10.5px]">
-          <span className="flex items-center gap-1 text-orange-200/80">
-            <Music className="h-3 w-3" />
+        <div className="flex h-[24px] items-center justify-between gap-2 overflow-hidden rounded-md border border-orange-500/20 bg-white/[0.02] px-2">
+          <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-orange-200/80">
+            <Music className="h-3 w-3 shrink-0" />
             {t.nodeLibrary.extraNodes.duckingMusic}
           </span>
-          <span className="truncate font-mono text-[10px] text-zinc-200">
+          <span
+            title={musicCard ? musicCard.customName || musicCard.title : undefined}
+            className="flex-1 min-w-0 truncate text-right font-mono text-[10px] text-zinc-200"
+          >
             {musicCard ? musicCard.customName || musicCard.title : t.nodeLibrary.extraNodes.duckingNotConnected}
           </span>
         </div>
@@ -930,6 +1021,515 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
   );
 };
 
+export interface SubtitlesStyleBodyProps {
+  card: CanvasCard;
+  onUpdateSubtitlesConfig?: (cardId: string, next: SubtitlesStyleConfig) => void;
+}
+
+export const SubtitlesStyleNodeBody: React.FC<SubtitlesStyleBodyProps> = ({
+  card,
+  onUpdateSubtitlesConfig,
+}) => {
+  const { t } = useI18n();
+  const cfg = card.subtitlesConfig ?? DEFAULT_SUBTITLES_CONFIG;
+  const patch = (next: Partial<SubtitlesStyleConfig>) =>
+    onUpdateSubtitlesConfig?.(card.id, { ...cfg, ...next });
+
+  return (
+    <div className="space-y-2.5 p-3" onPointerDown={(e) => e.stopPropagation()}>
+      {/* Style Selector */}
+      <div className="space-y-1">
+        <span className="block font-mono text-[9.5px] uppercase tracking-wider text-zinc-500">
+          {t.nodeLibrary.extraNodes.subtitlesStyleLabel}
+        </span>
+        <CustomSelect<SubtitleStyleMode>
+          value={cfg.mode}
+          accent="amber"
+          ariaLabel={t.nodeLibrary.extraNodes.subtitlesStyleLabel}
+          options={[
+            { value: 'karaoke', label: t.nodeLibrary.extraNodes.subtitlesModeKaraoke },
+            { value: 'classic', label: t.nodeLibrary.extraNodes.subtitlesModeClassic },
+            { value: 'headline', label: t.nodeLibrary.extraNodes.subtitlesModeHeadline },
+            { value: 'none', label: t.nodeLibrary.extraNodes.subtitlesModeNone },
+          ]}
+          onChange={(mode) => patch({ mode })}
+        />
+      </div>
+
+      {/* Vertical Position */}
+      <div className="space-y-1">
+        <span className="block font-mono text-[9.5px] uppercase tracking-wider text-zinc-500">
+          {t.nodeLibrary.extraNodes.subtitlesPosLabel}
+        </span>
+        <CustomSelect<SubtitlePosition>
+          value={cfg.position}
+          accent="amber"
+          ariaLabel={t.nodeLibrary.extraNodes.subtitlesPosLabel}
+          options={[
+            { value: 'bottom', label: t.nodeLibrary.extraNodes.subtitlesPosBottom },
+            { value: 'center', label: t.nodeLibrary.extraNodes.subtitlesPosCenter },
+            { value: 'top', label: t.nodeLibrary.extraNodes.subtitlesPosTop },
+          ]}
+          onChange={(position) => patch({ position })}
+        />
+      </div>
+
+      {/* Accent Color Picker */}
+      <ColorField
+        label={t.nodeLibrary.extraNodes.subtitlesAccentLabel}
+        value={cfg.accentColor}
+        onChange={(accentColor) => patch({ accentColor })}
+      />
+
+      {/* Font Size S / M / L */}
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10.5px] text-zinc-400">
+          {t.nodeLibrary.extraNodes.subtitlesSizeLabel}
+        </span>
+        <div className="grid grid-cols-3 gap-1 rounded-lg border border-white/[0.08] bg-[#0C0C10] p-0.5">
+          {(['S', 'M', 'L'] as SubtitleFontSize[]).map((sz) => {
+            const active = cfg.fontSize === sz;
+            return (
+              <button
+                key={sz}
+                type="button"
+                onClick={() => patch({ fontSize: sz })}
+                className={`h-6 w-8 rounded-md font-mono text-[10.5px] font-semibold transition-colors ${
+                  active
+                    ? 'bg-amber-500/90 text-zinc-950'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                }`}
+              >
+                {sz}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Live Micro-Preview */}
+      <div className="flex h-10 items-center justify-center rounded-lg border border-white/[0.06] bg-[#09090D] px-2 text-center">
+        {cfg.mode === 'none' ? (
+          <span className="font-mono text-[10px] text-zinc-600">—</span>
+        ) : (
+          <span
+            className={`font-semibold tracking-tight text-zinc-100 ${
+              cfg.fontSize === 'S'
+                ? 'text-[10px]'
+                : cfg.fontSize === 'L'
+                  ? 'text-[13.5px]'
+                  : 'text-[11.5px]'
+            }`}
+          >
+            {cfg.mode === 'karaoke' ? (
+              <>
+                <span className="text-zinc-400">CRODS </span>
+                <span style={{ color: normalizeHexColor(cfg.accentColor, '#FACC15') }}>LIVE</span>
+                <span className="text-zinc-400"> CUT</span>
+              </>
+            ) : cfg.mode === 'headline' ? (
+              <span style={{ color: normalizeHexColor(cfg.accentColor, '#FACC15') }}>
+                KEY HEADLINE
+              </span>
+            ) : (
+              'Classic subtitle phrase'
+            )}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export interface VideoTrimBodyProps {
+  card: CanvasCard;
+  sourceCard?: CanvasCard;
+  onUpdateTrimConfig?: (cardId: string, next: VideoTrimConfig) => void;
+}
+
+const TRIM_SPEED_OPTIONS: VideoTrimSpeed[] = [0.75, 1, 1.25, 1.5];
+
+export const VideoTrimNodeBody: React.FC<VideoTrimBodyProps> = ({
+  card,
+  sourceCard,
+  onUpdateTrimConfig,
+}) => {
+  const { t } = useI18n();
+  const cfg = card.trimConfig ?? DEFAULT_TRIM_CONFIG;
+  const patch = (next: Partial<VideoTrimConfig>) =>
+    onUpdateTrimConfig?.(card.id, { ...cfg, ...next });
+
+  const dur = Math.max(0, (cfg.endSec - cfg.startSec) / (cfg.speed || 1));
+
+  return (
+    <div className="space-y-2.5 p-3" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="flex h-[24px] items-center justify-between gap-2 rounded-md border border-white/[0.06] bg-white/[0.02] px-2 text-[10px]">
+        <span
+          className={`truncate font-mono ${sourceCard ? 'text-zinc-200' : 'text-zinc-500 italic'}`}
+        >
+          {sourceCard
+            ? t.nodeLibrary.extraNodes.trimSourceConnected(sourceCard.title || sourceCard.fileName || 'Media')
+            : t.nodeLibrary.extraNodes.trimSourceMissing}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <label className="space-y-1">
+          <span className="block font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+            {t.nodeLibrary.extraNodes.trimStartLabel}
+          </span>
+          <input
+            type="number"
+            min={0}
+            step={0.1}
+            value={cfg.startSec}
+            onChange={(e) => {
+              const v = Math.max(0, Number(e.target.value) || 0);
+              patch({ startSec: v, endSec: Math.max(v + 0.2, cfg.endSec) });
+            }}
+            className="h-7 w-full rounded-lg border border-white/10 bg-[#141417] px-2 font-mono text-[11px] text-white focus:border-blue-500/60 focus:outline-none select-text"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="block font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+            {t.nodeLibrary.extraNodes.trimEndLabel}
+          </span>
+          <input
+            type="number"
+            min={0.2}
+            step={0.1}
+            value={cfg.endSec}
+            onChange={(e) => {
+              const v = Math.max(cfg.startSec + 0.2, Number(e.target.value) || cfg.startSec + 1);
+              patch({ endSec: v });
+            }}
+            className="h-7 w-full rounded-lg border border-white/10 bg-[#141417] px-2 font-mono text-[11px] text-white focus:border-blue-500/60 focus:outline-none select-text"
+          />
+        </label>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex-1 space-y-1">
+          <span className="block font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+            {t.nodeLibrary.extraNodes.trimSpeedLabel}
+          </span>
+          <CustomSelect<VideoTrimSpeed>
+            value={cfg.speed}
+            ariaLabel={t.nodeLibrary.extraNodes.trimSpeedLabel}
+            options={TRIM_SPEED_OPTIONS.map((sp) => ({
+              value: sp,
+              label: `${sp.toFixed(sp === 1 || sp === 1.5 ? 2 : 2).replace(/\.00$/, '.0')}x`,
+            }))}
+            onChange={(speed) => patch({ speed })}
+          />
+        </div>
+        <div className="shrink-0 pt-4 font-mono text-[10.5px] text-zinc-400 tabular-nums">
+          ≈ {dur.toFixed(1)}s
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => patch({ mute: !cfg.mute })}
+        className={`flex h-7 w-full items-center gap-2 rounded-lg border px-2 text-[10.5px] transition-colors ${
+          cfg.mute
+            ? 'border-blue-500/40 bg-blue-500/15 text-blue-200'
+            : 'border-white/[0.08] bg-white/[0.02] text-zinc-300 hover:bg-white/[0.06]'
+        }`}
+      >
+        <span
+          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+            cfg.mute
+              ? 'border-blue-400 bg-blue-500 text-white'
+              : 'border-white/20 bg-[#0B0C10] text-transparent'
+          }`}
+        >
+          <Check className="h-2.5 w-2.5" />
+        </span>
+        <VolumeX className="h-3 w-3 shrink-0 opacity-75" />
+        <span className="truncate">{t.nodeLibrary.extraNodes.trimMuteLabel}</span>
+      </button>
+    </div>
+  );
+};
+
+export interface ImagePrepBodyProps {
+  card: CanvasCard;
+  imageCard?: CanvasCard;
+  onUpdateImagePrepConfig?: (cardId: string, next: ImagePrepConfig) => void;
+}
+
+export const ImagePrepNodeBody: React.FC<ImagePrepBodyProps> = ({
+  card,
+  imageCard,
+  onUpdateImagePrepConfig,
+}) => {
+  const { t } = useI18n();
+  const cfg = card.imagePrepConfig ?? DEFAULT_IMAGE_PREP_CONFIG;
+  const patch = (next: Partial<ImagePrepConfig>) =>
+    onUpdateImagePrepConfig?.(card.id, { ...cfg, ...next });
+
+  const { filter } = buildImagePrepCssSummary(cfg);
+  const previewSrc = imageCard?.previewImageUrl || imageCard?.mediaUrl;
+
+  const toggles: Array<{ key: keyof ImagePrepConfig; label: string }> = [
+    { key: 'bwContrast', label: t.nodeLibrary.extraNodes.imagePrepBw },
+    { key: 'filmGrain', label: t.nodeLibrary.extraNodes.imagePrepGrain },
+    { key: 'vignette', label: t.nodeLibrary.extraNodes.imagePrepVignette },
+    { key: 'frameRadius', label: t.nodeLibrary.extraNodes.imagePrepFrame },
+  ];
+
+  return (
+    <div className="space-y-2 p-3" onPointerDown={(e) => e.stopPropagation()}>
+      {/* Live Mini Preview */}
+      <div
+        className={`relative flex h-[74px] w-full items-center justify-center overflow-hidden bg-[#08080C] transition-all ${
+          cfg.frameRadius
+            ? 'rounded-[12px] border border-white/20'
+            : 'rounded-md border border-white/[0.06]'
+        }`}
+      >
+        {previewSrc ? (
+          <img
+            src={previewSrc}
+            alt={imageCard?.title || 'Preview'}
+            className="h-full w-full object-cover transition-all duration-150"
+            style={{ filter }}
+          />
+        ) : (
+          <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+            <ImageIcon className="h-3.5 w-3.5 text-purple-400/70" />
+            <span>{t.nodeLibrary.extraNodes.imagePrepNoImage}</span>
+          </div>
+        )}
+        {cfg.filmGrain && (
+          <div
+            className="pointer-events-none absolute inset-0 opacity-20 mix-blend-overlay"
+            style={{
+              backgroundImage:
+                'radial-gradient(rgba(255,255,255,0.65) 0.5px, transparent 0.5px)',
+              backgroundSize: '3px 3px',
+            }}
+          />
+        )}
+        {cfg.vignette && (
+          <div
+            className="pointer-events-none absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(circle, transparent 48%, rgba(0,0,0,0.68) 100%)',
+            }}
+          />
+        )}
+      </div>
+
+      {/* 4 Toggles */}
+      <div className="space-y-1">
+        {toggles.map((item) => {
+          const active = Boolean(cfg[item.key]);
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => patch({ [item.key]: !active })}
+              className={`flex h-6 w-full items-center justify-between gap-2 rounded-md border px-2 text-[10.5px] transition-colors ${
+                active
+                  ? 'border-purple-500/40 bg-purple-500/15 text-purple-100'
+                  : 'border-white/[0.06] bg-white/[0.02] text-zinc-300 hover:bg-white/[0.06]'
+              }`}
+            >
+              <span className="truncate">{item.label}</span>
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full transition-colors ${
+                  active ? 'bg-purple-400' : 'bg-white/15'
+                }`}
+              />
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
+export interface PremiereXmlBodyProps {
+  card: CanvasCard;
+  isSelectedForEdit: boolean;
+  mediaCard?: CanvasCard;
+  scriptCard?: CanvasCard;
+  onUpdatePremiereXmlConfig?: (cardId: string, next: PremiereXmlConfig) => void;
+  onGeneratePremiereXml?: (card: CanvasCard) => void;
+  onSelectForEdit?: (cardId: string) => void;
+}
+
+const THRESHOLD_OPTIONS: PremiereSilenceThresholdDb[] = [-35, -30, -25];
+const MIN_PAUSE_OPTIONS: PremiereMinPauseSec[] = [0.3, 0.5, 0.8];
+
+export const PremiereXmlNodeBody: React.FC<PremiereXmlBodyProps> = ({
+  card,
+  isSelectedForEdit,
+  mediaCard,
+  scriptCard,
+  onUpdatePremiereXmlConfig,
+  onGeneratePremiereXml,
+  onSelectForEdit,
+}) => {
+  const { t } = useI18n();
+  const cfg = card.premiereXmlConfig ?? DEFAULT_PREMIERE_XML_CONFIG;
+  const isBusy = card.status === 'rendering';
+  const patch = (next: Partial<PremiereXmlConfig>) =>
+    onUpdatePremiereXmlConfig?.(card.id, { ...cfg, ...next });
+
+  const handleDownloadXml = () => {
+    if (cfg.xmlUrl) {
+      const a = document.createElement('a');
+      a.href = cfg.xmlUrl;
+      a.download = cfg.xmlFileName || 'rough_cut.xml';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    if (cfg.xmlContent) {
+      const blob = new Blob([cfg.xmlContent], { type: 'application/xml;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = cfg.xmlFileName || 'rough_cut.xml';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+  };
+
+  return (
+    <div className="space-y-2 p-3" onPointerDown={(e) => e.stopPropagation()}>
+      {/* Connected inputs summary */}
+      <div className="space-y-1">
+        <div className="flex h-[22px] items-center rounded-md border border-white/[0.06] bg-white/[0.02] px-2 font-mono text-[9.5px]">
+          <span className={`truncate ${mediaCard ? 'text-zinc-200' : 'text-zinc-500 italic'}`}>
+            {mediaCard
+              ? t.nodeLibrary.extraNodes.xmlSourceLabel(
+                  mediaCard.customName || mediaCard.fileName || mediaCard.title
+                )
+              : t.nodeLibrary.extraNodes.xmlNoSource}
+          </span>
+        </div>
+        {scriptCard && (
+          <div className="flex h-[20px] items-center rounded-md border border-amber-500/20 bg-amber-500/[0.05] px-2 font-mono text-[9.5px] text-amber-200/90">
+            <span className="truncate">
+              {t.nodeLibrary.extraNodes.xmlScriptLabel(scriptCard.fileName || scriptCard.title)}
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Threshold & Min Pause */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <div className="space-y-1">
+          <span className="block font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+            {t.nodeLibrary.extraNodes.xmlThresholdLabel}
+          </span>
+          <CustomSelect<PremiereSilenceThresholdDb>
+            value={cfg.silenceThresholdDb}
+            accent="amber"
+            ariaLabel={t.nodeLibrary.extraNodes.xmlThresholdLabel}
+            options={THRESHOLD_OPTIONS.map((db) => ({ value: db, label: `${db} dB` }))}
+            onChange={(silenceThresholdDb) => patch({ silenceThresholdDb })}
+          />
+        </div>
+        <div className="space-y-1">
+          <span className="block font-mono text-[9px] uppercase tracking-wider text-zinc-500">
+            {t.nodeLibrary.extraNodes.xmlMinPauseLabel}
+          </span>
+          <CustomSelect<PremiereMinPauseSec>
+            value={cfg.minPauseSec}
+            accent="amber"
+            ariaLabel={t.nodeLibrary.extraNodes.xmlMinPauseLabel}
+            options={MIN_PAUSE_OPTIONS.map((sec) => ({ value: sec, label: `${sec}s` }))}
+            onChange={(minPauseSec) => patch({ minPauseSec })}
+          />
+        </div>
+      </div>
+
+      {/* Error */}
+      {cfg.errorMessage && (
+        <p className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[10px] text-rose-300">
+          {cfg.errorMessage}
+        </p>
+      )}
+
+      {/* Action Row: Create XML (0 ₽) */}
+      <button
+        type="button"
+        disabled={!mediaCard || isBusy}
+        onClick={() => onGeneratePremiereXml?.(card)}
+        className="flex h-7 w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
+      >
+        {isBusy ? (
+          <>
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>{t.nodeLibrary.extraNodes.xmlGenerating}</span>
+          </>
+        ) : (
+          <>
+            <FileCode2 className="h-3.5 w-3.5" />
+            <span>{t.nodeLibrary.extraNodes.xmlGenerateBtn}</span>
+          </>
+        )}
+      </button>
+
+      {/* Output XML badge + direct download */}
+      {(cfg.xmlUrl || cfg.xmlContent) && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-2 py-1.5">
+          <div className="min-w-0">
+            <div className="truncate font-mono text-[10px] font-medium text-amber-200">
+              {cfg.xmlFileName || 'rough_cut.xml'}
+            </div>
+            {(cfg.clipsCount ?? 0) > 0 && (
+              <div className="font-mono text-[9px] text-amber-300/75">
+                {t.nodeLibrary.extraNodes.xmlReadyMeta(
+                  cfg.clipsCount ?? 0,
+                  (cfg.keptDurationSec ?? 0).toFixed(1)
+                )}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleDownloadXml}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/20 px-2 text-[10px] font-medium text-amber-100 hover:bg-amber-500/30"
+          >
+            <Download className="h-3 w-3" />
+            <span>{t.nodeLibrary.extraNodes.xmlDownloadBtn}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Select for Chat (timecode XML mode) */}
+      <button
+        type="button"
+        onClick={() => onSelectForEdit?.(card.id)}
+        className={`flex h-7 w-full items-center justify-center gap-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
+          isSelectedForEdit
+            ? 'bg-blue-500 text-white shadow-[0_0_16px_rgba(59,130,246,0.35)]'
+            : 'bg-white/[0.08] text-zinc-100 hover:bg-white/[0.15]'
+        }`}
+      >
+        {isSelectedForEdit ? (
+          <Check className="h-3.5 w-3.5" />
+        ) : (
+          <Pencil className="h-3 w-3" />
+        )}
+        <span className="truncate">
+          {isSelectedForEdit ? t.common.selected : t.common.select}
+        </span>
+      </button>
+    </div>
+  );
+};
+
 // Lightweight static Blueprint card icons exported for header reuse
 export const EXTRA_NODE_ICONS = {
   sequence: Layers,
@@ -937,4 +1537,8 @@ export const EXTRA_NODE_ICONS = {
   splitter: Scissors,
   ducking: SlidersHorizontal,
   generator: Sparkles,
+  subtitles: Captions,
+  trim: Film,
+  'image-prep': ImageIcon,
+  'premiere-xml': FileCode2,
 };

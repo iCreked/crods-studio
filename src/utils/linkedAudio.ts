@@ -16,12 +16,16 @@ import type {
   CanvasCard,
   CanvasConnection,
   ConnectionColor,
+  ImagePrepConfig,
   InheritanceFilterConfig,
   PinType,
   PortSide,
   SceneAudioTrackPlacement,
   StyleVariablesConfig,
+  SubtitlesStyleConfig,
+  VideoTrimConfig,
 } from '../types/studio';
+import { DEFAULT_STYLE_CONFIG } from './scriptSplitter';
 
 export const DEFAULT_INHERITANCE_FILTER_CONFIG: InheritanceFilterConfig = {
   allowImages: true,
@@ -59,7 +63,15 @@ export function isImageCard(card: CanvasCard | undefined): boolean {
 export function getCardSourcePinType(card: CanvasCard | undefined): PinType {
   if (!card) return 'exec';
   if (card.cardType === 'audio' || card.cardType === 'ducking') return 'audio';
-  if (card.cardType === 'style' || card.cardType === 'splitter') return 'data';
+  if (
+    card.cardType === 'style' ||
+    card.cardType === 'splitter' ||
+    card.cardType === 'subtitles' ||
+    card.cardType === 'premiere-xml'
+  ) {
+    return 'data';
+  }
+  if (card.cardType === 'image-prep') return 'image';
   if (card.cardType === 'file') return isImageCard(card) ? 'image' : 'data';
   return 'exec';
 }
@@ -141,7 +153,8 @@ function isExecFlowNode(card: CanvasCard | undefined): boolean {
       (card.cardType === 'video' ||
         card.cardType === 'filter' ||
         card.cardType === 'sequence' ||
-        card.cardType === 'generator')
+        card.cardType === 'generator' ||
+        card.cardType === 'trim')
   );
 }
 
@@ -163,14 +176,25 @@ export function cardSupportsSidePin(
     if (side === 'left') return pinType === 'exec' || pinType === 'audio';
     return pinType === 'exec';
   }
-  if (card.cardType === 'style') {
+  if (card.cardType === 'style' || card.cardType === 'subtitles') {
     return side === 'right' && pinType === 'data';
   }
   if (card.cardType === 'splitter') {
-    return pinType === 'data';
+    return pinType === 'data' || pinType === 'audio';
   }
   if (card.cardType === 'ducking') {
     return pinType === 'audio';
+  }
+  if (card.cardType === 'trim') {
+    if (side === 'left') return pinType === 'exec' || pinType === 'image';
+    return pinType === 'exec';
+  }
+  if (card.cardType === 'image-prep') {
+    return pinType === 'image';
+  }
+  if (card.cardType === 'premiere-xml') {
+    if (side === 'left') return pinType === 'exec' || pinType === 'audio' || pinType === 'data';
+    return pinType === 'data';
   }
   // Source cards (audio / image / file) expose Output pin strictly on the right side
   return side === 'right' && getCardSourcePinType(card) === pinType;
@@ -244,38 +268,68 @@ export function isCompatiblePinConnection(
     const outCard = fromSide === 'right' ? fromCard : toCard;
     const inCard = fromSide === 'left' ? fromCard : toCard;
     if (fromPin === 'data') {
-      // file -> splitter, file/style/splitter -> video
       if (inCard.cardType === 'splitter') {
         return outCard.cardType === 'file' && !isImageCard(outCard);
       }
-      if (inCard.cardType === 'video') {
+      if (inCard.cardType === 'premiere-xml') {
+        return (
+          (outCard.cardType === 'file' && !isImageCard(outCard)) ||
+          outCard.cardType === 'splitter'
+        );
+      }
+      if (inCard.cardType === 'video' || inCard.cardType === 'generator') {
         return (
           (outCard.cardType === 'file' && !isImageCard(outCard)) ||
           outCard.cardType === 'style' ||
-          outCard.cardType === 'splitter'
+          outCard.cardType === 'subtitles' ||
+          outCard.cardType === 'splitter' ||
+          outCard.cardType === 'premiere-xml'
         );
       }
       return false;
     }
     if (fromPin === 'audio') {
-      // audio -> ducking, audio/ducking -> video, audio/ducking -> sequence
       if (inCard.cardType === 'ducking') {
+        return outCard.cardType === 'audio' || outCard.cardType === 'splitter';
+      }
+      if (inCard.cardType === 'splitter') {
         return outCard.cardType === 'audio';
       }
-      if (inCard.cardType === 'video' || inCard.cardType === 'sequence') {
-        return outCard.cardType === 'audio' || outCard.cardType === 'ducking';
+      if (
+        inCard.cardType === 'video' ||
+        inCard.cardType === 'sequence' ||
+        inCard.cardType === 'generator' ||
+        inCard.cardType === 'premiere-xml'
+      ) {
+        return (
+          outCard.cardType === 'audio' ||
+          outCard.cardType === 'ducking' ||
+          outCard.cardType === 'splitter'
+        );
       }
       return false;
     }
     // image pin
-    return inCard.cardType === 'video' && isImageCard(outCard);
+    const validImageOut = isImageCard(outCard) || outCard.cardType === 'image-prep';
+    if (inCard.cardType === 'image-prep') {
+      return isImageCard(outCard);
+    }
+    return (
+      (inCard.cardType === 'video' ||
+        inCard.cardType === 'generator' ||
+        inCard.cardType === 'trim') &&
+      validImageOut
+    );
   }
 
-  // White Exec pin connects video/filter/sequence (right Output) -> video/filter/sequence (left Input).
-  if (!isExecFlowNode(fromCard) || !isExecFlowNode(toCard)) return false;
+  // White Exec pin connects exec-flow nodes (or into premiere-xml left input).
+  const outCard = fromSide === 'right' ? fromCard : toCard;
+  const inCard = fromSide === 'left' ? fromCard : toCard;
+  if (!isExecFlowNode(outCard)) return false;
+  if (!isExecFlowNode(inCard) && inCard.cardType !== 'premiere-xml') return false;
 
-  const outputCardId = fromSide === 'right' ? fromCard.id : toCard.id;
-  const inputCardId = toSide === 'left' ? toCard.id : fromCard.id;
+  const outputCardId = outCard.id;
+  const inputCardId = inCard.id;
   const resolvedMap = cardMap ?? new Map<string, CanvasCard>([[fromCard.id, fromCard], [toCard.id, toCard]]);
   return !wouldCreateExecCycle(outputCardId, inputCardId, existingConnections, resolvedMap);
 }
@@ -338,6 +392,13 @@ export interface InheritedAssetsResult {
   /** Inherited or directly wired Style Variables (child overrides ancestor). */
   styleConfig?: StyleVariablesConfig;
   styleNodeId?: string;
+  /** Inherited or directly wired Subtitles Style (child overrides ancestor). */
+  subtitlesConfig?: SubtitlesStyleConfig;
+  subtitlesNodeId?: string;
+  /** Inherited or directly wired Video Trim / Speed settings. */
+  videoTrim?: VideoTrimConfig & { nodeId: string; sourceCard?: CanvasCard };
+  /** Per-image CSS Image Prep configs keyed by source image card id. */
+  imagePreps: Record<string, ImagePrepConfig>;
   /** Inherited or directly wired Script Splitter scene chunks (specific Scene K output pin). */
   scriptChunks: InheritedScriptChunkRef[];
   /** Active Audio Ducking rules arriving directly or inherited along white Exec wires. */
@@ -366,6 +427,10 @@ interface BranchStreamResult {
   videoRefs: CanvasCard[];
   styleConfig?: StyleVariablesConfig;
   styleNodeId?: string;
+  subtitlesConfig?: SubtitlesStyleConfig;
+  subtitlesNodeId?: string;
+  videoTrim?: VideoTrimConfig & { nodeId: string; sourceCard?: CanvasCard };
+  imagePreps: Record<string, ImagePrepConfig>;
   scriptChunks: InheritedScriptChunkRef[];
   duckingRules: AudioDuckingRule[];
   placementMap: Map<string, SceneAudioTrackPlacement>;
@@ -381,6 +446,10 @@ function createEmptyStream(): BranchStreamResult {
     videoRefs: [],
     styleConfig: undefined,
     styleNodeId: undefined,
+    subtitlesConfig: undefined,
+    subtitlesNodeId: undefined,
+    videoTrim: undefined,
+    imagePreps: {},
     scriptChunks: [],
     duckingRules: [],
     placementMap: new Map<string, SceneAudioTrackPlacement>(),
@@ -447,6 +516,14 @@ function resolveExecBranchStream(
       merged.styleConfig = parentStream.styleConfig;
       merged.styleNodeId = parentStream.styleNodeId;
     }
+    if (parentStream.subtitlesConfig) {
+      merged.subtitlesConfig = parentStream.subtitlesConfig;
+      merged.subtitlesNodeId = parentStream.subtitlesNodeId;
+    }
+    if (parentStream.videoTrim) {
+      merged.videoTrim = parentStream.videoTrim;
+    }
+    Object.assign(merged.imagePreps, parentStream.imagePreps);
     for (const chunk of parentStream.scriptChunks) {
       if (!seen.chunk.has(chunk.id)) {
         seen.chunk.add(chunk.id);
@@ -499,12 +576,12 @@ function resolveExecBranchStream(
     const filteredDucking = merged.duckingRules.filter(
       (r) => survivingAudioIds.has(r.voiceCardId) && survivingAudioIds.has(r.musicCardId)
     );
-    const allowStyle =
-      cfg.allowFiles && (!merged.styleNodeId || !disabledSet.has(merged.styleNodeId));
+    const allowStyle = !merged.styleNodeId || !disabledSet.has(merged.styleNodeId);
     const filteredChunks = cfg.allowFiles
       ? merged.scriptChunks.filter((ch) => !disabledSet.has(ch.splitterId))
       : [];
 
+    const allowSubtitles = !merged.subtitlesNodeId || !disabledSet.has(merged.subtitlesNodeId);
     return {
       audios: filteredAudios,
       images: filteredImages,
@@ -512,6 +589,10 @@ function resolveExecBranchStream(
       videoRefs: merged.videoRefs,
       styleConfig: allowStyle ? merged.styleConfig : undefined,
       styleNodeId: allowStyle ? merged.styleNodeId : undefined,
+      subtitlesConfig: allowSubtitles ? merged.subtitlesConfig : undefined,
+      subtitlesNodeId: allowSubtitles ? merged.subtitlesNodeId : undefined,
+      videoTrim: merged.videoTrim,
+      imagePreps: merged.imagePreps,
       scriptChunks: filteredChunks,
       duckingRules: filteredDucking,
       placementMap: filteredPlacements,
@@ -522,6 +603,31 @@ function resolveExecBranchStream(
 
   // 2b. Sequence node passes upstream stream cleanly through.
   if (node.cardType === 'sequence') {
+    return merged;
+  }
+
+  // 2c. Trim node captures its own trim/speed/mute settings and passes upstream media through.
+  if (node.cardType === 'trim') {
+    const rawTrim = node.trimConfig;
+    const directImageConn = connections.find(
+      (c) => c.toCardId === node.id && resolveConnectionPinType(c, cardMap) === 'image'
+    );
+    const directImageCard = directImageConn ? cardMap.get(directImageConn.fromCardId) : undefined;
+    const sourceCard =
+      merged.videoRefs[merged.videoRefs.length - 1] ??
+      (directImageCard && isImageCard(directImageCard) ? directImageCard : undefined);
+    if (directImageCard && isImageCard(directImageCard) && !seen.image.has(directImageCard.id)) {
+      seen.image.add(directImageCard.id);
+      merged.images.push(directImageCard);
+    }
+    merged.videoTrim = {
+      nodeId: node.id,
+      sourceCard,
+      startSec: typeof rawTrim?.startSec === 'number' && Number.isFinite(rawTrim.startSec) ? Math.max(0, rawTrim.startSec) : 0,
+      endSec: typeof rawTrim?.endSec === 'number' && Number.isFinite(rawTrim.endSec) ? Math.max(0, rawTrim.endSec) : 10,
+      speed: rawTrim?.speed ?? 1,
+      mute: Boolean(rawTrim?.mute),
+    };
     return merged;
   }
 
@@ -577,13 +683,50 @@ function resolveExecBranchStream(
           });
         }
       }
+    } else if (pinType === 'audio' && peer.cardType === 'splitter') {
+      const sourcePinId = (isTo ? conn.fromPinId : conn.toPinId) || '';
+      const chunkId = sourcePinId.replace(/^audio-/, '');
+      const chunks = peer.splitterConfig?.chunks ?? [];
+      const matched = chunkId ? chunks.find((ch) => ch.id === chunkId) : chunks[0];
+      const syntheticId = matched ? `${peer.id}:audio:${matched.id}` : '';
+      if (
+        matched &&
+        (matched.audioUrl || matched.diskPath || matched.workspaceRelPath) &&
+        !seen.audio.has(syntheticId)
+      ) {
+        seen.audio.add(syntheticId);
+        merged.audios.push({
+          ...peer,
+          id: syntheticId,
+          cardType: 'audio',
+          title: `${matched.label} (Audio)`,
+          fileName: matched.audioFileName || `${matched.label}.mp3`,
+          audioUrl: matched.audioUrl,
+          workspaceRelPath: matched.workspaceRelPath,
+          diskPath: matched.diskPath,
+          durationSec: matched.audioDurationSec ?? Math.max(1, matched.endSec - matched.startSec),
+          audioText: matched.text,
+        });
+      }
     } else if (pinType === 'image' && isImageCard(peer) && !seen.image.has(peer.id)) {
       seen.image.add(peer.id);
       merged.images.push(peer);
-    } else if (pinType === 'data' && peer.cardType === 'style' && peer.styleConfig) {
-      // Directly wired Style Variables override inherited ancestor style
-      merged.styleConfig = peer.styleConfig;
+    } else if (pinType === 'image' && peer.cardType === 'image-prep') {
+      const prepIn = getImagePrepInput(peer.id, Array.from(cardMap.values()), connections);
+      if (prepIn && !seen.image.has(prepIn.id)) {
+        seen.image.add(prepIn.id);
+        merged.images.push(prepIn);
+      }
+      if (prepIn && peer.imagePrepConfig) {
+        merged.imagePreps[prepIn.id] = peer.imagePrepConfig;
+      }
+    } else if (pinType === 'data' && peer.cardType === 'style') {
+      // Directly wired Style Variables ALWAYS override inherited ancestor style
+      merged.styleConfig = peer.styleConfig ?? DEFAULT_STYLE_CONFIG;
       merged.styleNodeId = peer.id;
+    } else if (pinType === 'data' && peer.cardType === 'subtitles' && peer.subtitlesConfig) {
+      merged.subtitlesConfig = peer.subtitlesConfig;
+      merged.subtitlesNodeId = peer.id;
     } else if (pinType === 'data' && peer.cardType === 'splitter') {
       const sourcePinId = isTo ? conn.fromPinId : conn.toPinId;
       const chunks = peer.splitterConfig?.chunks ?? [];
@@ -607,12 +750,24 @@ function resolveExecBranchStream(
       }
     } else if (
       pinType === 'data' &&
-      peer.cardType === 'file' &&
-      !isImageCard(peer) &&
+      ((peer.cardType === 'file' && !isImageCard(peer)) ||
+        (peer.cardType === 'premiere-xml' && Boolean(peer.premiereXmlConfig?.xmlContent))) &&
       !seen.file.has(peer.id)
     ) {
       seen.file.add(peer.id);
-      merged.files.push(peer);
+      if (peer.cardType === 'premiere-xml' && peer.premiereXmlConfig?.xmlContent) {
+        merged.files.push({
+          ...peer,
+          cardType: 'file',
+          fileExt: 'xml',
+          fileName: peer.premiereXmlConfig.xmlFileName || 'rough_cut.xml',
+          fileContent: peer.premiereXmlConfig.xmlContent,
+          workspaceRelPath: peer.premiereXmlConfig.workspaceRelPath,
+          diskPath: peer.premiereXmlConfig.diskPath,
+        });
+      } else {
+        merged.files.push(peer);
+      }
     }
   }
 
@@ -658,42 +813,36 @@ export function getInheritedAssets(
   cards: CanvasCard[],
   connections: CanvasConnection[]
 ): InheritedAssetsResult {
+  const emptyResult: InheritedAssetsResult = {
+    audios: [],
+    images: [],
+    files: [],
+    videoRefs: [],
+    styleConfig: undefined,
+    styleNodeId: undefined,
+    subtitlesConfig: undefined,
+    subtitlesNodeId: undefined,
+    videoTrim: undefined,
+    imagePreps: {},
+    scriptChunks: [],
+    duckingRules: [],
+    audioTrackPlacements: [],
+    sfxVolume: undefined,
+    hasConfiguredMixer: false,
+    hasInherited: false,
+    inheritedCount: 0,
+  };
   if (!videoNodeId) {
-    return {
-      audios: [],
-      images: [],
-      files: [],
-      videoRefs: [],
-      styleConfig: undefined,
-      styleNodeId: undefined,
-      scriptChunks: [],
-      duckingRules: [],
-      audioTrackPlacements: [],
-      sfxVolume: undefined,
-      hasConfiguredMixer: false,
-      hasInherited: false,
-      inheritedCount: 0,
-    };
+    return emptyResult;
   }
 
   const cardMap = new Map(cards.map((c) => [c.id, c]));
   const rootVideo = cardMap.get(videoNodeId);
-  if (!rootVideo || rootVideo.cardType !== 'video') {
-    return {
-      audios: [],
-      images: [],
-      files: [],
-      videoRefs: [],
-      styleConfig: undefined,
-      styleNodeId: undefined,
-      scriptChunks: [],
-      duckingRules: [],
-      audioTrackPlacements: [],
-      sfxVolume: undefined,
-      hasConfiguredMixer: false,
-      hasInherited: false,
-      inheritedCount: 0,
-    };
+  if (
+    !rootVideo ||
+    (rootVideo.cardType !== 'video' && rootVideo.cardType !== 'generator')
+  ) {
+    return emptyResult;
   }
 
   const directPeerIds = new Set<string>();
@@ -718,6 +867,12 @@ export function getInheritedAssets(
   if (stream.styleNodeId && !directPeerIds.has(stream.styleNodeId)) {
     inheritedCount++;
   }
+  if (stream.subtitlesNodeId && !directPeerIds.has(stream.subtitlesNodeId)) {
+    inheritedCount++;
+  }
+  if (stream.videoTrim && !directPeerIds.has(stream.videoTrim.nodeId)) {
+    inheritedCount++;
+  }
   for (const ch of stream.scriptChunks) {
     if (!directPeerIds.has(ch.splitterId)) inheritedCount++;
   }
@@ -729,6 +884,10 @@ export function getInheritedAssets(
     videoRefs,
     styleConfig: stream.styleConfig,
     styleNodeId: stream.styleNodeId,
+    subtitlesConfig: stream.subtitlesConfig,
+    subtitlesNodeId: stream.subtitlesNodeId,
+    videoTrim: stream.videoTrim,
+    imagePreps: stream.imagePreps,
     scriptChunks: stream.scriptChunks,
     duckingRules: stream.duckingRules,
     audioTrackPlacements: Array.from(stream.placementMap.values()),
@@ -737,6 +896,88 @@ export function getInheritedAssets(
     hasInherited: inheritedCount > 0,
     inheritedCount,
   };
+}
+
+/** Resolves the source image card wired into an Image Prep node's left purple input. */
+export function getImagePrepInput(
+  imagePrepCardId: string | null | undefined,
+  cards: CanvasCard[],
+  connections: CanvasConnection[]
+): CanvasCard | undefined {
+  if (!imagePrepCardId) return undefined;
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  for (const conn of connections) {
+    if (conn.toCardId !== imagePrepCardId) continue;
+    if (resolveConnectionPinType(conn, cardMap) !== 'image') continue;
+    const src = cardMap.get(conn.fromCardId);
+    if (src && isImageCard(src)) return src;
+  }
+  return undefined;
+}
+
+/** Resolves the media source card wired into a Video Trim / Speed node's left pin. */
+export function getTrimInputCard(
+  trimCardId: string | null | undefined,
+  cards: CanvasCard[],
+  connections: CanvasConnection[]
+): CanvasCard | undefined {
+  if (!trimCardId) return undefined;
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  for (const conn of connections) {
+    if (conn.toCardId !== trimCardId) continue;
+    const pt = resolveConnectionPinType(conn, cardMap);
+    if (pt !== 'exec' && pt !== 'image') continue;
+    const src = cardMap.get(conn.fromCardId);
+    if (src && (src.cardType === 'video' || isImageCard(src))) return src;
+  }
+  return undefined;
+}
+
+/** Resolves the media source (video/audio) and optional script file wired into Premiere XML Cut. */
+export function getPremiereXmlInputs(
+  xmlCardId: string | null | undefined,
+  cards: CanvasCard[],
+  connections: CanvasConnection[]
+): { mediaCard?: CanvasCard; scriptCard?: CanvasCard } {
+  if (!xmlCardId) return {};
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  let mediaCard: CanvasCard | undefined;
+  let scriptCard: CanvasCard | undefined;
+  for (const conn of connections) {
+    if (conn.toCardId !== xmlCardId) continue;
+    const pt = resolveConnectionPinType(conn, cardMap);
+    const src = cardMap.get(conn.fromCardId);
+    if (!src) continue;
+    if (pt === 'audio' && src.cardType === 'audio' && !mediaCard) {
+      mediaCard = src;
+    } else if (pt === 'exec' && src.cardType === 'video' && !mediaCard) {
+      mediaCard = src;
+    } else if (
+      pt === 'data' &&
+      ((src.cardType === 'file' && !isImageCard(src)) || src.cardType === 'splitter') &&
+      !scriptCard
+    ) {
+      scriptCard = src;
+    }
+  }
+  return { mediaCard, scriptCard };
+}
+
+/** Resolves the optional Audio Track wired into a Script Splitter node's left orange pin. */
+export function getSplitterInputAudio(
+  splitterCardId: string | null | undefined,
+  cards: CanvasCard[],
+  connections: CanvasConnection[]
+): CanvasCard | undefined {
+  if (!splitterCardId) return undefined;
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  for (const conn of connections) {
+    if (conn.toCardId !== splitterCardId) continue;
+    if (resolveConnectionPinType(conn, cardMap) !== 'audio') continue;
+    const src = cardMap.get(conn.fromCardId);
+    if (src && src.cardType === 'audio') return src;
+  }
+  return undefined;
 }
 
 /**

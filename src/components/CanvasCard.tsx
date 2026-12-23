@@ -34,9 +34,13 @@ import {
   AudioDuckingNodeBody,
   EXTRA_NODE_ICONS,
   GeneratorNodeBody,
+  ImagePrepNodeBody,
+  PremiereXmlNodeBody,
   ScriptSplitterNodeBody,
   SequenceNodeBody,
   StyleVariablesNodeBody,
+  SubtitlesStyleNodeBody,
+  VideoTrimNodeBody,
 } from './BlueprintExtraNodes';
 import { ScenePlayerControls } from './ScenePlayerControls';
 import type {
@@ -44,12 +48,16 @@ import type {
   CanvasCard as CanvasCardType,
   CanvasConnection,
   GeneratorConfig,
+  ImagePrepConfig,
   InheritanceFilterConfig,
   PinType,
   PortSide,
+  PremiereXmlConfig,
   ScriptSplitterConfig,
   SequenceConfig,
   StyleVariablesConfig,
+  SubtitlesStyleConfig,
+  VideoTrimConfig,
 } from '../types/studio';
 
 export interface ActiveDraftWireInfo {
@@ -127,9 +135,12 @@ interface CanvasCardProps {
   sequenceSlotCount?: number;
   sequenceConnectedScenes?: Array<{ slotIndex: number; pinId: string; card: CanvasCardType }>;
   sequenceGlobalAudioCount?: number;
+  sequenceChainProgress?: { current: number; total: number } | null;
   duckingVoiceCard?: CanvasCardType;
   duckingMusicCard?: CanvasCardType;
   splitterLinkedFileText?: string;
+  splitterLinkedAudioCard?: CanvasCardType;
+  isSplitterSplittingAudio?: boolean;
   generatorContextCounts?: {
     audios: number;
     images: number;
@@ -137,12 +148,24 @@ interface CanvasCardProps {
     hasStyle: boolean;
     chunks: number;
   };
+  trimSourceCard?: CanvasCardType;
+  imagePrepInputCard?: CanvasCardType;
+  xmlMediaCard?: CanvasCardType;
+  xmlScriptCard?: CanvasCardType;
   onUpdateSequenceConfig?: (cardId: string, config: SequenceConfig) => void;
   onUpdateStyleConfig?: (cardId: string, config: StyleVariablesConfig) => void;
   onUpdateSplitterConfig?: (cardId: string, config: ScriptSplitterConfig) => void;
+  onSplitScriptWithAudio?: (card: CanvasCardType, chunks: ScriptSplitterConfig['chunks']) => void;
   onUpdateDuckingConfig?: (cardId: string, config: AudioDuckingConfig) => void;
   onUpdateGeneratorConfig?: (cardId: string, config: GeneratorConfig) => void;
+  onUpdateSubtitlesConfig?: (cardId: string, config: SubtitlesStyleConfig) => void;
+  onUpdateTrimConfig?: (cardId: string, config: VideoTrimConfig) => void;
+  onUpdateImagePrepConfig?: (cardId: string, config: ImagePrepConfig) => void;
+  onUpdatePremiereXmlConfig?: (cardId: string, config: PremiereXmlConfig) => void;
+  onGeneratePremiereXml?: (card: CanvasCardType) => void;
   onRenderSequence?: (card: CanvasCardType) => void;
+  onGenerateChain?: (card: CanvasCardType) => void;
+  onCancelChain?: (cardId: string) => void;
   onStartConnection: (
     cardId: string,
     side: PortSide,
@@ -182,6 +205,18 @@ export function getCardPreviewBox(
   if (cardType === 'generator') {
     return { width: 298, height: 196 };
   }
+  if (cardType === 'subtitles') {
+    return { width: 296, height: 266 };
+  }
+  if (cardType === 'trim') {
+    return { width: 292, height: 214 };
+  }
+  if (cardType === 'image-prep') {
+    return { width: 288, height: 218 };
+  }
+  if (cardType === 'premiere-xml') {
+    return { width: 304, height: 282 };
+  }
   if (format === '9:16') return { width: 280, height: 498 };
   if (format === '1:1') return { width: 330, height: 330 };
   return { width: 432, height: 243 };
@@ -196,7 +231,11 @@ function getCardFooterHeight(cardType: CanvasCardType['cardType']): number {
     cardType === 'style' ||
     cardType === 'splitter' ||
     cardType === 'ducking' ||
-    cardType === 'generator'
+    cardType === 'generator' ||
+    cardType === 'subtitles' ||
+    cardType === 'trim' ||
+    cardType === 'image-prep' ||
+    cardType === 'premiere-xml'
   ) {
     return 0;
   }
@@ -260,11 +299,19 @@ export function getCardPinPosition(
 
   if (card.cardType === 'splitter') {
     if (side === 'left') {
+      if (pinType === 'audio' || pinId === 'audio-in') {
+        return { x, y: card.y + 124 };
+      }
       return { x, y: card.y + 88 };
     }
-    const m = /^scene-(\d+)$/.exec(pinId || '');
+    const cleanId = (pinId || '').replace(/^audio-/, '');
+    const m = /^scene-(\d+)$/.exec(cleanId);
     const chunkIdx = m ? Number(m[1]) : 0;
-    return { x, y: card.y + 204 + chunkIdx * 36 };
+    const baseY = card.y + 204 + chunkIdx * 36;
+    if (pinType === 'audio' || (pinId || '').startsWith('audio-')) {
+      return { x, y: baseY + 7 };
+    }
+    return { x, y: baseY - 7 };
   }
 
   if (card.cardType === 'ducking') {
@@ -277,7 +324,20 @@ export function getCardPinPosition(
     return { x, y: card.y + 66 };
   }
 
-  // Audio, Image, Style, Filter, and Data/File cards place their typed pin vertically centered.
+  if (card.cardType === 'trim') {
+    const center = Math.round(totalH / 2);
+    if (side === 'right') return { x, y: card.y + center };
+    return { x, y: card.y + center + (pinType === 'image' ? 18 : -18) };
+  }
+
+  if (card.cardType === 'premiere-xml') {
+    const center = Math.round(totalH / 2);
+    if (side === 'right') return { x, y: card.y + center };
+    const off = pinType === 'exec' ? -30 : pinType === 'audio' ? 0 : 30;
+    return { x, y: card.y + center + off };
+  }
+
+  // Audio, Image, Style, Subtitles, Image Prep, Filter, and Data/File cards place their typed pin vertically centered.
   return { x, y: card.y + Math.round(totalH / 2) };
 }
 
@@ -329,22 +389,38 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   sequenceSlotCount = 2,
   sequenceConnectedScenes = [],
   sequenceGlobalAudioCount = 0,
+  sequenceChainProgress,
   duckingVoiceCard,
   duckingMusicCard,
   splitterLinkedFileText,
+  splitterLinkedAudioCard,
+  isSplitterSplittingAudio,
   generatorContextCounts,
+  trimSourceCard,
+  imagePrepInputCard,
+  xmlMediaCard,
+  xmlScriptCard,
   onUpdateSequenceConfig,
   onUpdateStyleConfig,
   onUpdateSplitterConfig,
+  onSplitScriptWithAudio,
   onUpdateDuckingConfig,
   onUpdateGeneratorConfig,
+  onUpdateSubtitlesConfig,
+  onUpdateTrimConfig,
+  onUpdateImagePrepConfig,
+  onUpdatePremiereXmlConfig,
+  onGeneratePremiereXml,
   onRenderSequence,
+  onGenerateChain,
+  onCancelChain,
   onStartConnection,
   onCompleteConnection,
 }) => {
   const { t } = useI18n();
   const [isDragging, setIsDragging] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
   const [volume, setVolume] = useState(0.5);
   const [isMuted, setIsMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -559,12 +635,20 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       sendSceneCmd('PLAYER_VOLUME', { volume, muted: isMuted });
       sendSceneCmd('PLAYER_PAUSE');
       sendSceneCmd('PLAYER_SEEK', { timeSec: currentTimeRef.current });
+      sendSceneCmd('PLAYER_CSS_PAUSE', { paused: !(isPlaying || isHovered) });
     };
     const timers = [120, 500, 1500].map((delay) => window.setTimeout(sync, delay));
     return () => timers.forEach((t) => window.clearTimeout(t));
     // Volume/mute changes are handled by the PLAYER_VOLUME effect above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [replayKey, srcDoc, card.cardType, isMediaVideo]);
+
+  // Smart GPU pause: freeze CSS animations inside inactive unhovered video iframes.
+  useEffect(() => {
+    if (card.cardType !== 'video' || isMediaVideo || !shouldMountIframe) return;
+    sendSceneCmd('PLAYER_CSS_PAUSE', { paused: !(isPlaying || isHovered) });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, isHovered, card.cardType, isMediaVideo]);
 
   const handleTogglePlay = () => {
     const next = !isPlaying;
@@ -809,17 +893,23 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             card.cardType === 'style' ||
             card.cardType === 'splitter' ||
             card.cardType === 'ducking' ||
-            card.cardType === 'generator' ? (
+            card.cardType === 'generator' ||
+            card.cardType === 'subtitles' ||
+            card.cardType === 'trim' ||
+            card.cardType === 'image-prep' ||
+            card.cardType === 'premiere-xml' ? (
             (() => {
               const Icon = EXTRA_NODE_ICONS[card.cardType];
               const accent =
-                card.cardType === 'sequence'
+                card.cardType === 'sequence' || card.cardType === 'trim'
                   ? 'text-zinc-200'
                   : card.cardType === 'ducking'
                     ? 'text-orange-400'
                     : card.cardType === 'generator'
                       ? 'text-blue-400'
-                      : 'text-amber-400';
+                      : card.cardType === 'image-prep'
+                        ? 'text-purple-400'
+                        : 'text-amber-400';
               return (
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <Icon className={`h-3.5 w-3.5 shrink-0 ${accent}`} />
@@ -879,6 +969,26 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           {card.cardType === 'generator' && (
             <span className="font-mono text-[10px] text-blue-300/85 group-hover:hidden">
               {t.nodeLibrary.extraNodes.generatorBadge}
+            </span>
+          )}
+          {card.cardType === 'subtitles' && (
+            <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
+              {t.nodeLibrary.extraNodes.subtitlesBadge}
+            </span>
+          )}
+          {card.cardType === 'trim' && (
+            <span className="font-mono text-[10px] text-zinc-400 group-hover:hidden">
+              {t.nodeLibrary.extraNodes.trimBadge}
+            </span>
+          )}
+          {card.cardType === 'image-prep' && (
+            <span className="font-mono text-[10px] text-purple-300/85 group-hover:hidden">
+              {t.nodeLibrary.extraNodes.imagePrepBadge}
+            </span>
+          )}
+          {card.cardType === 'premiere-xml' && (
+            <span className="font-mono text-[10px] text-amber-300/85 group-hover:hidden">
+              {t.nodeLibrary.extraNodes.xmlBadge}
             </span>
           )}
           {isRendering && (
@@ -1218,8 +1328,11 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             slotCount={sequenceSlotCount}
             connectedScenes={sequenceConnectedScenes}
             globalAudioCount={sequenceGlobalAudioCount}
+            chainProgress={sequenceChainProgress}
             onUpdateSequenceConfig={onUpdateSequenceConfig}
             onRenderSequence={onRenderSequence}
+            onGenerateChain={onGenerateChain}
+            onCancelChain={onCancelChain}
             onCancelRender={onCancelRender}
           />
         </div>
@@ -1236,7 +1349,10 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             card={card}
             isSelected={isMultiSelected || isSelectedForEdit}
             linkedFileText={splitterLinkedFileText}
+            linkedAudioCard={splitterLinkedAudioCard}
+            isSplittingAudio={isSplitterSplittingAudio}
             onUpdateSplitterConfig={onUpdateSplitterConfig}
+            onSplitScriptWithAudio={onSplitScriptWithAudio}
           />
         </div>
       ) : card.cardType === 'ducking' ? (
@@ -1255,6 +1371,41 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             isSelectedForEdit={isSelectedForEdit}
             contextCounts={generatorContextCounts}
             onUpdateGeneratorConfig={onUpdateGeneratorConfig}
+            onSelectForEdit={onSelectForEdit}
+          />
+        </div>
+      ) : card.cardType === 'subtitles' ? (
+        <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
+          <SubtitlesStyleNodeBody
+            card={card}
+            onUpdateSubtitlesConfig={onUpdateSubtitlesConfig}
+          />
+        </div>
+      ) : card.cardType === 'trim' ? (
+        <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
+          <VideoTrimNodeBody
+            card={card}
+            sourceCard={trimSourceCard}
+            onUpdateTrimConfig={onUpdateTrimConfig}
+          />
+        </div>
+      ) : card.cardType === 'image-prep' ? (
+        <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
+          <ImagePrepNodeBody
+            card={card}
+            imageCard={imagePrepInputCard}
+            onUpdateImagePrepConfig={onUpdateImagePrepConfig}
+          />
+        </div>
+      ) : card.cardType === 'premiere-xml' ? (
+        <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
+          <PremiereXmlNodeBody
+            card={card}
+            isSelectedForEdit={isSelectedForEdit}
+            mediaCard={xmlMediaCard}
+            scriptCard={xmlScriptCard}
+            onUpdatePremiereXmlConfig={onUpdatePremiereXmlConfig}
+            onGeneratePremiereXml={onGeneratePremiereXml}
             onSelectForEdit={onSelectForEdit}
           />
         </div>
@@ -1745,20 +1896,34 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
     if (card.cardType === 'splitter') {
       if (side === 'left') {
-        return renderTypedPin('data', 'left', 88, 'script-in', 'Script File');
+        return (
+          <>
+            {renderTypedPin('data', 'left', 88, 'script-in', 'Script File')}
+            {renderTypedPin('audio', 'left', 124, 'audio-in', 'Audio Track')}
+          </>
+        );
       }
       const chunks = card.splitterConfig?.chunks ?? [];
       return (
         <>
-          {chunks.map((ch, idx) =>
-            renderTypedPin(
-              'data',
-              'right',
-              204 + idx * 36,
-              ch.id,
-              `${ch.label} (${ch.timecode})`
-            )
-          )}
+          {chunks.map((ch, idx) => (
+            <React.Fragment key={ch.id}>
+              {renderTypedPin(
+                'data',
+                'right',
+                204 + idx * 36 - 7,
+                ch.id,
+                `${ch.label} Text (${ch.timecode})`
+              )}
+              {renderTypedPin(
+                'audio',
+                'right',
+                204 + idx * 36 + 7,
+                `audio-${ch.id}`,
+                `${ch.label} Audio (${ch.timecode})`
+              )}
+            </React.Fragment>
+          ))}
         </>
       );
     }
@@ -1787,6 +1952,43 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       return renderTypedPin('audio', 'right', 80, 'mixed-out', 'Mixed Audio');
     }
 
+    if (card.cardType === 'subtitles') {
+      if (side === 'left') return null;
+      return renderTypedPin('data', 'right', pinCenterY, 'subtitles-out', 'Style Data');
+    }
+
+    if (card.cardType === 'trim') {
+      if (side === 'left') {
+        return (
+          <>
+            {renderTypedPin('exec', 'left', pinCenterY - 18, 'trim-video-in', 'Video')}
+            {renderTypedPin('image', 'left', pinCenterY + 18, 'trim-image-in', 'Image')}
+          </>
+        );
+      }
+      return renderTypedPin('exec', 'right', pinCenterY, 'trim-out', 'Clip Data');
+    }
+
+    if (card.cardType === 'image-prep') {
+      if (side === 'left') {
+        return renderTypedPin('image', 'left', pinCenterY, 'image-in', 'Image');
+      }
+      return renderTypedPin('image', 'right', pinCenterY, 'image-out', 'Processed Image');
+    }
+
+    if (card.cardType === 'premiere-xml') {
+      if (side === 'left') {
+        return (
+          <>
+            {renderTypedPin('exec', 'left', pinCenterY - 30, 'xml-video-in', 'Video')}
+            {renderTypedPin('audio', 'left', pinCenterY, 'xml-audio-in', 'Audio')}
+            {renderTypedPin('data', 'left', pinCenterY + 30, 'xml-script-in', 'Script')}
+          </>
+        );
+      }
+      return renderTypedPin('data', 'right', pinCenterY, 'xml-out', 'XML File');
+    }
+
     // Source cards (Audio, Image, Data/File) expose ONLY their Output pin on the right
     if (side === 'left') return null;
     const sourcePin = getCardSourcePinType(card);
@@ -1807,6 +2009,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           onSelectSingleCard?.(card.id);
         }
       }}
+      onPointerEnter={() => setIsHovered(true)}
+      onPointerLeave={() => setIsHovered(false)}
       onContextMenu={(e) => {
         const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toLowerCase();
         if (isRenaming || tag === 'input' || tag === 'textarea') return;

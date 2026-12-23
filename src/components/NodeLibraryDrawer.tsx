@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpDown,
+  Captions,
   Check,
+  ChevronDown,
   ChevronRight,
+  FileCode2,
   Film,
   GripVertical,
+  Image as ImageIcon,
   Layers,
   Mic,
   Music,
@@ -13,6 +18,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Video,
   X,
 } from 'lucide-react';
@@ -23,18 +29,23 @@ import type { SceneFormat } from '../types/studio';
 export type NodeLibraryPresetKind =
   | 'empty-video'
   | 'generator'
-  | 'filter'
   | 'sequence'
+  | 'trim'
+  | 'filter'
   | 'style'
+  | 'subtitles'
+  | 'image-prep'
   | 'splitter'
-  | 'ducking';
-export type NodeLibraryCategory = 'all' | 'scenes' | 'inheritance' | 'data-audio';
+  | 'ducking'
+  | 'premiere-xml';
+export type NodeLibraryCategory = 'favorites' | 'all' | 'scenes' | 'inheritance' | 'data-audio';
+export type NodeLibrarySortMode = 'default' | 'alpha' | 'favorites';
 
 export const NODE_PRESET_DRAG_MIME = 'application/x-crods-node-preset';
 
 interface NodeLibraryPresetItem {
   kind: NodeLibraryPresetKind;
-  category: Exclude<NodeLibraryCategory, 'all'>;
+  category: Exclude<NodeLibraryCategory, 'all' | 'favorites'>;
   title: string;
   keywords: string;
   description: string;
@@ -45,6 +56,8 @@ interface NodeLibraryDrawerProps {
   widthPx: number;
   selectedFormat: SceneFormat;
   cameraZoom: number;
+  favoritePresets: string[];
+  onToggleFavoritePreset: (preset: NodeLibraryPresetKind) => void;
   onClose: () => void;
   onInsertPreset: (preset: NodeLibraryPresetKind) => void;
   onDropPresetAtClient: (preset: NodeLibraryPresetKind, clientX: number, clientY: number) => void;
@@ -360,19 +373,19 @@ const NodeVisualBody: React.FC<{
 
         <div className="space-y-2.5 bg-[#0D0E13] p-3">
           <div className="space-y-1">
-            <div className="flex h-[24px] items-center justify-between rounded border border-orange-500/25 bg-orange-500/[0.06] px-2 text-[10px] text-orange-200">
-              <span className="flex items-center gap-1">
-                <Mic className="h-3 w-3" />
+            <div className="flex h-[24px] items-center justify-between gap-2 overflow-hidden rounded border border-orange-500/25 bg-orange-500/[0.06] px-2 text-[10px] text-orange-200">
+              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+                <Mic className="h-3 w-3 shrink-0" />
                 {t.nodeLibrary.extraNodes.duckingVoice}
               </span>
-              <span className="font-mono text-zinc-400">In 1</span>
+              <span className="flex-1 min-w-0 truncate text-right font-mono text-zinc-400">In 1</span>
             </div>
-            <div className="flex h-[24px] items-center justify-between rounded border border-orange-500/15 bg-white/[0.02] px-2 text-[10px] text-orange-200/80">
-              <span className="flex items-center gap-1">
-                <Music className="h-3 w-3" />
+            <div className="flex h-[24px] items-center justify-between gap-2 overflow-hidden rounded border border-orange-500/15 bg-white/[0.02] px-2 text-[10px] text-orange-200/80">
+              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
+                <Music className="h-3 w-3 shrink-0" />
                 {t.nodeLibrary.extraNodes.duckingMusic}
               </span>
-              <span className="font-mono text-zinc-400">In 2</span>
+              <span className="flex-1 min-w-0 truncate text-right font-mono text-zinc-400">In 2</span>
             </div>
           </div>
 
@@ -389,6 +402,171 @@ const NodeVisualBody: React.FC<{
           <div className="flex h-7 items-center justify-center gap-1.5 rounded-md border border-white/[0.1] bg-white/[0.04] text-[10.5px] text-zinc-200">
             <Play className="h-3 w-3 fill-current" />
             <span>{t.nodeLibrary.extraNodes.duckingPreviewPlay}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === 'subtitles') {
+    const box = getCardPreviewBox(format, 'subtitles');
+    return (
+      <div
+        className="relative rounded-[14px] border border-white/[0.11] bg-[#121217] shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${box.width}px` }}
+      >
+        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
+        <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Captions className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="truncate text-[12px] font-medium text-zinc-100">
+              {t.nodeLibrary.presets.subtitlesTitle}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] text-amber-300/80">
+            {t.nodeLibrary.extraNodes.subtitlesBadge}
+          </span>
+        </div>
+        <div className="space-y-2 bg-[#0D0E13] p-3">
+          <div className="flex h-6 items-center justify-between rounded-md border border-white/10 bg-[#141417] px-2 text-[10px] text-zinc-200">
+            <span className="truncate">{t.nodeLibrary.extraNodes.subtitlesModeKaraoke}</span>
+            <span className="text-zinc-500">▾</span>
+          </div>
+          <div className="flex h-6 items-center justify-between rounded-md border border-white/10 bg-[#141417] px-2 text-[10px] text-zinc-300">
+            <span className="truncate">{t.nodeLibrary.extraNodes.subtitlesPosBottom}</span>
+            <span className="text-zinc-500">▾</span>
+          </div>
+          <div className="flex items-center justify-between text-[10px] font-mono text-zinc-300">
+            <span className="text-zinc-500">{t.nodeLibrary.extraNodes.subtitlesAccentLabel}</span>
+            <span className="flex items-center gap-1">
+              <span className="h-3 w-3 rounded border border-white/20 bg-[#FACC15]" />
+              #FACC15
+            </span>
+          </div>
+          <div className="flex h-8 items-center justify-center rounded-md border border-white/[0.06] bg-[#09090D] text-[10.5px] font-semibold">
+            <span className="text-zinc-400">CRODS </span>
+            <span className="text-[#FACC15]">&nbsp;LIVE</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === 'trim') {
+    const box = getCardPreviewBox(format, 'trim');
+    return (
+      <div
+        className="relative rounded-[14px] border border-white/[0.11] bg-[#121217] shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${box.width}px` }}
+      >
+        <span className="absolute -left-[6px] top-[44%] h-2.5 w-2.5 -translate-y-1/2 rounded-sm border border-[#0B0B0F] bg-[#F8FAFC]" />
+        <span className="absolute -left-[6px] top-[62%] h-2.5 w-2.5 -translate-y-1/2 rounded-md border border-[#0B0B0F] bg-[#A855F7]" />
+        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-sm border border-[#0B0B0F] bg-[#F8FAFC]" />
+        <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Film className="h-3.5 w-3.5 shrink-0 text-zinc-200" />
+            <span className="truncate text-[12px] font-medium text-zinc-100">
+              {t.nodeLibrary.presets.trimTitle}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] text-zinc-400">
+            {t.nodeLibrary.extraNodes.trimBadge}
+          </span>
+        </div>
+        <div className="space-y-2 bg-[#0D0E13] p-3">
+          <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+            <div className="rounded-md border border-white/10 bg-[#141417] px-2 py-1 text-zinc-200">
+              0s
+            </div>
+            <div className="rounded-md border border-white/10 bg-[#141417] px-2 py-1 text-zinc-200">
+              10s
+            </div>
+          </div>
+          <div className="flex items-center justify-between rounded-md border border-white/10 bg-[#141417] px-2 py-1 text-[10px] text-zinc-200">
+            <span>1.0x</span>
+            <span className="font-mono text-zinc-500">≈ 10.0s</span>
+          </div>
+          <div className="h-6 rounded-md border border-white/[0.08] bg-white/[0.02] px-2 py-1 text-[10px] text-zinc-400 truncate">
+            {t.nodeLibrary.extraNodes.trimMuteLabel}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === 'image-prep') {
+    const box = getCardPreviewBox(format, 'image-prep');
+    return (
+      <div
+        className="relative rounded-[14px] border border-white/[0.11] bg-[#121217] shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${box.width}px` }}
+      >
+        <span className="absolute -left-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-md border border-[#0B0B0F] bg-[#A855F7]" />
+        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-md border border-[#0B0B0F] bg-[#A855F7]" />
+        <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-purple-400" />
+            <span className="truncate text-[12px] font-medium text-zinc-100">
+              {t.nodeLibrary.presets.imagePrepTitle}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] text-purple-300/80">
+            {t.nodeLibrary.extraNodes.imagePrepBadge}
+          </span>
+        </div>
+        <div className="space-y-1.5 bg-[#0D0E13] p-3">
+          <div className="flex h-11 items-center justify-center rounded-md border border-white/[0.08] bg-[#08080C] text-[10px] text-purple-300/70">
+            <ImageIcon className="h-4 w-4" />
+          </div>
+          <div className="flex h-5 items-center justify-between rounded border border-purple-500/35 bg-purple-500/15 px-2 text-[9.5px] text-purple-100">
+            <span className="truncate">{t.nodeLibrary.extraNodes.imagePrepBw}</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-purple-400" />
+          </div>
+          <div className="flex h-5 items-center justify-between rounded border border-white/[0.06] bg-white/[0.02] px-2 text-[9.5px] text-zinc-400">
+            <span className="truncate">{t.nodeLibrary.extraNodes.imagePrepGrain}</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-white/15" />
+          </div>
+          <div className="flex h-5 items-center justify-between rounded border border-white/[0.06] bg-white/[0.02] px-2 text-[9.5px] text-zinc-400">
+            <span className="truncate">{t.nodeLibrary.extraNodes.imagePrepVignette}</span>
+            <span className="h-1.5 w-1.5 rounded-full bg-white/15" />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === 'premiere-xml') {
+    const box = getCardPreviewBox(format, 'premiere-xml');
+    return (
+      <div
+        className="relative rounded-[14px] border border-white/[0.11] bg-[#121217] shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${box.width}px` }}
+      >
+        <span className="absolute -left-[6px] top-[38%] h-2.5 w-2.5 -translate-y-1/2 rounded-sm border border-[#0B0B0F] bg-[#F8FAFC]" />
+        <span className="absolute -left-[6px] top-[52%] h-2.5 w-2.5 -translate-y-1/2 rounded-full border border-[#0B0B0F] bg-[#F97316]" />
+        <span className="absolute -left-[6px] top-[66%] h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
+        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
+        <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <FileCode2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="truncate text-[12px] font-medium text-zinc-100">
+              {t.nodeLibrary.presets.premiereXmlTitle}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] text-amber-300/80">
+            {t.nodeLibrary.extraNodes.xmlBadge}
+          </span>
+        </div>
+        <div className="space-y-2 bg-[#0D0E13] p-3">
+          <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px] text-zinc-300">
+            <div className="rounded border border-white/10 bg-[#141417] px-2 py-1">-30 dB</div>
+            <div className="rounded border border-white/10 bg-[#141417] px-2 py-1">0.5s</div>
+          </div>
+          <div className="flex h-7 items-center justify-center rounded-lg bg-amber-500/90 text-[10.5px] font-semibold text-zinc-950">
+            {t.nodeLibrary.extraNodes.xmlGenerateBtn}
+          </div>
+          <div className="flex h-7 items-center justify-center rounded-lg bg-blue-500/85 text-[10.5px] font-semibold text-white">
+            {t.common.select}
           </div>
         </div>
       </div>
@@ -466,6 +644,8 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   widthPx,
   selectedFormat,
   cameraZoom,
+  favoritePresets,
+  onToggleFavoritePreset,
   onClose,
   onInsertPreset,
   onDropPresetAtClient,
@@ -474,9 +654,31 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   const asideRef = useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<NodeLibraryCategory>('all');
+  const [sortMode, setSortMode] = useState<NodeLibrarySortMode>('default');
+  const [isSortOpen, setIsSortOpen] = useState(false);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
   const [hoverTooltip, setHoverTooltip] = useState<HoverTooltipState | null>(null);
 
+  useEffect(() => {
+    if (!isSortOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+        setIsSortOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsSortOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isSortOpen]);
+
+  const favoriteSet = useMemo(() => new Set(favoritePresets), [favoritePresets]);
   const dragRef = useRef<DragState | null>(null);
   dragRef.current = dragState;
 
@@ -507,6 +709,14 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         description: t.nodeLibrary.presets.sequenceDesc,
       },
       {
+        kind: 'trim',
+        category: 'scenes',
+        title: t.nodeLibrary.presets.trimTitle,
+        keywords:
+          'video trim speed cut start end mute ffmpeg clip обрезка скорость звук клип отрезок',
+        description: t.nodeLibrary.presets.trimDesc,
+      },
+      {
         kind: 'filter',
         category: 'inheritance',
         title: t.nodeLibrary.presets.filterTitle,
@@ -521,6 +731,22 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         keywords:
           'style variables colors palette font tempo hex design переменные стиля цвета шрифт темп дизайн',
         description: t.nodeLibrary.presets.styleDesc,
+      },
+      {
+        kind: 'subtitles',
+        category: 'data-audio',
+        title: t.nodeLibrary.presets.subtitlesTitle,
+        keywords:
+          'subtitles karaoke captions style tiktok position font size color субтитры караоке стиль титры позиция размер цвет',
+        description: t.nodeLibrary.presets.subtitlesDesc,
+      },
+      {
+        kind: 'image-prep',
+        category: 'data-audio',
+        title: t.nodeLibrary.presets.imagePrepTitle,
+        keywords:
+          'image prep bw grayscale contrast grain vignette frame css filter обработка фото картинка чб зерно виньетка рамка цветокор',
+        description: t.nodeLibrary.presets.imagePrepDesc,
       },
       {
         kind: 'splitter',
@@ -538,12 +764,21 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
           'audio ducking sidechain voice music mixer volume приглушение музыки дакинг голос фон звук',
         description: t.nodeLibrary.presets.duckingDesc,
       },
+      {
+        kind: 'premiere-xml',
+        category: 'data-audio',
+        title: t.nodeLibrary.presets.premiereXmlTitle,
+        keywords:
+          'premiere xml rough cut silence detect fcp7 ffmpeg pauses timecode премьер нарезка пауз тишина таймкод xml',
+        description: t.nodeLibrary.presets.premiereXmlDesc,
+      },
     ],
     [t]
   );
 
   const categoryTabs = useMemo<Array<{ id: NodeLibraryCategory; label: string }>>(
     () => [
+      { id: 'favorites', label: t.nodeLibrary.tabFavorites },
       { id: 'all', label: t.nodeLibrary.tabAll },
       { id: 'scenes', label: t.nodeLibrary.tabScenes },
       { id: 'inheritance', label: t.nodeLibrary.tabInheritance },
@@ -554,8 +789,15 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return presetItems.filter((item) => {
-      if (activeCategory !== 'all' && item.category !== activeCategory) return false;
+    const list = presetItems.filter((item) => {
+      if (activeCategory === 'favorites' && !favoriteSet.has(item.kind)) return false;
+      if (
+        activeCategory !== 'all' &&
+        activeCategory !== 'favorites' &&
+        item.category !== activeCategory
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
@@ -563,7 +805,18 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         item.description.toLowerCase().includes(q)
       );
     });
-  }, [activeCategory, presetItems, searchQuery]);
+    if (sortMode === 'alpha') {
+      return [...list].sort((a, b) => a.title.localeCompare(b.title));
+    }
+    if (sortMode === 'favorites') {
+      return [...list].sort((a, b) => {
+        const fa = favoriteSet.has(a.kind) ? 0 : 1;
+        const fb = favoriteSet.has(b.kind) ? 0 : 1;
+        return fa - fb;
+      });
+    }
+    return list;
+  }, [activeCategory, favoriteSet, presetItems, searchQuery, sortMode]);
 
   // Clear tooltip when closing drawer or starting drag
   useEffect(() => {
@@ -678,34 +931,98 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
           </button>
         </div>
 
-        {/* Search & Category Filter Tabs */}
+        {/* Search, Compact Sort Dropdown & Category Chips */}
         <div className="shrink-0 space-y-2.5 border-b border-white/[0.06] px-3.5 py-3">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t.nodeLibrary.searchPlaceholder}
-              aria-label={t.nodeLibrary.searchPlaceholder}
-              className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#121218] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/[0.2] focus:outline-none select-text"
-            />
-            {searchQuery && (
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.nodeLibrary.searchPlaceholder}
+                aria-label={t.nodeLibrary.searchPlaceholder}
+                className="h-8 w-full rounded-lg border border-white/[0.08] bg-[#121218] pl-8 pr-7 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-white/[0.2] focus:outline-none select-text"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label={t.nodeLibrary.clearSearchAria}
+                  className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            <div ref={sortMenuRef} className="relative shrink-0">
               <button
                 type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label={t.nodeLibrary.clearSearchAria}
-                className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200"
+                aria-haspopup="listbox"
+                aria-expanded={isSortOpen}
+                aria-label={t.nodeLibrary.sortAria}
+                title={
+                  sortMode === 'alpha'
+                    ? t.nodeLibrary.sortAlpha
+                    : sortMode === 'favorites'
+                      ? t.nodeLibrary.sortFavoritesFirst
+                      : t.nodeLibrary.sortDefault
+                }
+                onClick={() => setIsSortOpen((prev) => !prev)}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/10 bg-[#141417] px-2 text-[11px] font-medium text-zinc-200 transition-colors hover:border-white/20 hover:bg-[#1A1A20] hover:text-white"
               >
-                <X className="h-3 w-3" />
+                <ArrowUpDown className="h-3.5 w-3.5 text-zinc-400" />
+                <ChevronDown
+                  className={`h-3 w-3 text-zinc-500 transition-transform ${
+                    isSortOpen ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
-            )}
+              {isSortOpen && (
+                <div
+                  role="listbox"
+                  aria-label={t.nodeLibrary.sortAria}
+                  className="absolute right-0 top-9 z-40 min-w-[168px] rounded-xl border border-white/10 bg-[#141417] p-1 shadow-[0_14px_36px_rgba(0,0,0,0.7)]"
+                >
+                  {(
+                    [
+                      { id: 'default', label: t.nodeLibrary.sortDefault },
+                      { id: 'alpha', label: t.nodeLibrary.sortAlpha },
+                      { id: 'favorites', label: t.nodeLibrary.sortFavoritesFirst },
+                    ] as Array<{ id: NodeLibrarySortMode; label: string }>
+                  ).map((opt) => {
+                    const active = sortMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onClick={() => {
+                          setSortMode(opt.id);
+                          setIsSortOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                          active
+                            ? 'bg-white/[0.1] font-medium text-white'
+                            : 'text-zinc-300 hover:bg-white/[0.05] hover:text-white'
+                        }`}
+                      >
+                        <span className="truncate">{opt.label}</span>
+                        {active && <Check className="h-3 w-3 shrink-0 text-zinc-200" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
           <div
             role="tablist"
             aria-label={t.nodeLibrary.categoriesAria}
-            className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.07] bg-[#101016] p-1"
+            className="flex flex-wrap gap-1.5"
           >
             {categoryTabs.map((tab) => {
               const isActive = activeCategory === tab.id;
@@ -716,10 +1033,12 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
                   role="tab"
                   aria-selected={isActive}
                   onClick={() => setActiveCategory(tab.id)}
-                  className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors truncate ${
+                  className={`rounded-full border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
                     isActive
-                      ? 'bg-white/[0.12] text-white shadow-sm'
-                      : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                      ? tab.id === 'favorites'
+                        ? 'border-amber-500/40 bg-amber-500/20 text-amber-200'
+                        : 'border-white/20 bg-white/[0.12] text-white'
+                      : 'border-white/[0.08] bg-[#121218] text-zinc-400 hover:border-white/[0.14] hover:bg-white/[0.05] hover:text-zinc-200'
                   }`}
                 >
                   {tab.label}
@@ -736,28 +1055,27 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         >
           {filteredItems.length === 0 ? (
             <div className="rounded-xl border border-dashed border-white/[0.08] bg-[#101015] px-4 py-8 text-center">
-              <div className="text-xs font-medium text-zinc-400">{t.nodeLibrary.emptyTitle}</div>
+              <div className="text-xs font-medium text-zinc-400">
+                {activeCategory === 'favorites' && !searchQuery.trim()
+                  ? t.nodeLibrary.favoritesEmptyTitle
+                  : t.nodeLibrary.emptyTitle}
+              </div>
               <div className="mt-1 text-[11px] text-zinc-600">
-                {t.nodeLibrary.emptyHint}
+                {activeCategory === 'favorites' && !searchQuery.trim()
+                  ? t.nodeLibrary.favoritesEmptyHint
+                  : t.nodeLibrary.emptyHint}
               </div>
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2.5">
               {filteredItems.map((item) => {
+                const isFav = favoriteSet.has(item.kind);
                 const isEmptyVideo = item.kind === 'empty-video';
+                const boxKind =
+                  item.kind === 'empty-video' ? 'video' : item.kind;
                 const previewNaturalW = isEmptyVideo
                   ? 280
-                  : item.kind === 'generator'
-                    ? getCardPreviewBox(selectedFormat, 'generator').width
-                    : item.kind === 'sequence'
-                      ? getCardPreviewBox(selectedFormat, 'sequence').width
-                      : item.kind === 'style'
-                        ? getCardPreviewBox(selectedFormat, 'style').width
-                        : item.kind === 'splitter'
-                          ? getCardPreviewBox(selectedFormat, 'splitter').width
-                          : item.kind === 'ducking'
-                            ? getCardPreviewBox(selectedFormat, 'ducking').width
-                            : getCardPreviewBox(selectedFormat, 'filter').width;
+                  : getCardPreviewBox(selectedFormat, boxKind).width;
                 const previewNaturalH = isEmptyVideo
                   ? 42 + (selectedFormat === '9:16' ? 230 : selectedFormat === '1:1' ? 210 : 168) + 58
                   : item.kind === 'generator'
@@ -766,11 +1084,19 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
                       ? 42 + 188
                       : item.kind === 'style'
                         ? 42 + 150
-                        : item.kind === 'splitter'
-                          ? 42 + 180
-                          : item.kind === 'ducking'
-                            ? 42 + 168
-                            : 42 + 148;
+                        : item.kind === 'subtitles'
+                          ? 42 + 168
+                          : item.kind === 'trim'
+                            ? 42 + 148
+                            : item.kind === 'image-prep'
+                              ? 42 + 156
+                              : item.kind === 'premiere-xml'
+                                ? 42 + 148
+                                : item.kind === 'splitter'
+                                  ? 42 + 180
+                                  : item.kind === 'ducking'
+                                    ? 42 + 168
+                                    : 42 + 148;
                 // Compute compact scale so both width (including protruding pins) and height fit cleanly in 2-col cell.
                 const colInnerW = Math.max(108, Math.floor((widthPx - 24 - 10) / 2) - 24);
                 const maxStageH = 112;
@@ -826,7 +1152,36 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
                       <span className="truncate text-[11px] font-medium text-zinc-100">
                         {item.title}
                       </span>
-                      <GripVertical className="h-3 w-3 shrink-0 text-zinc-600 transition-colors group-hover:text-zinc-400" />
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFavoritePreset(item.kind);
+                          }}
+                          title={
+                            isFav
+                              ? t.nodeLibrary.removeFavoriteAria
+                              : t.nodeLibrary.addFavoriteAria
+                          }
+                          aria-label={
+                            isFav
+                              ? t.nodeLibrary.removeFavoriteAria
+                              : t.nodeLibrary.addFavoriteAria
+                          }
+                          className={`inline-flex h-4 w-4 items-center justify-center rounded transition-colors ${
+                            isFav
+                              ? 'text-amber-400 hover:text-amber-300'
+                              : 'text-zinc-600 hover:text-zinc-300'
+                          }`}
+                        >
+                          <Star
+                            className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`}
+                          />
+                        </button>
+                        <GripVertical className="h-3 w-3 shrink-0 text-zinc-600 transition-colors group-hover:text-zinc-400" />
+                      </div>
                     </div>
 
                     {/* Scaled Live Miniature Replica of the Real Node (pins unclipped) */}

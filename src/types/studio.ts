@@ -153,6 +153,11 @@ export interface ScriptChunk {
   endSec: number;
   timecode: string;
   text: string;
+  audioUrl?: string;
+  audioFileName?: string;
+  workspaceRelPath?: string;
+  diskPath?: string;
+  audioDurationSec?: number;
 }
 
 export type ScriptChunkDurationSec = 6 | 8 | 10 | 12;

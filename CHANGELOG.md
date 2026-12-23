@@ -4,6 +4,38 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-23
+
+Feature release adding sequential chain generation, full pre-production node tooling, pause-aligned audio slicing, system diagnostics, and 60 FPS canvas optimizations.
+
+### Added
+
+- **Sequential Batch Generation (`⚡ Generate Chain`):** Added `⚡ Generate Chain` and `Stop` controls on the `Sequence` node to generate all empty wired video scenes (`Then 0`, `Then 1`, …) sequentially with per-scene context inheritance, live progress (`current / total`), and safe abort handling.
+- **Auto-Spawn Rendered `.mp4` Node:** Completed `Sequence` renders now automatically spawn a ready `media-video` card beside the `Sequence` node (`x + 420, y`) connected via a white `exec` wire.
+- **New Production & Prep Nodes:** Added **`Premiere XML Cut`** (local rough-cut XML generation from silence detection), **`Subtitles Style`**, **`Image Prep`**, and **`Video Trim / Speed`** nodes, alongside full input parity for **`Generator`** nodes.
+- **Pause-Aligned Audio Slicing in `Script Splitter`:** Added an orange `Audio Track` input pin (`audio-in`), Markdown stripping before splitting, and local FFmpeg `silencedetect` slicing (`POST /api/split-audio`) into `data/audio/splits/` exposing per-chunk yellow text and orange audio output pins.
+- **`Favorites ★` Tab & Compact Filters:** Added star toggles persisted in studio state, a `Favorites ★` filter tab, pill-style category chips, and a compact dark sort dropdown (`Default`, `A–Z`, `Favorites first`) beside the search input in `Node Library`.
+- **Quick Start & System Diagnostics (`?`):** Added a top-bar `?` button opening a modal powered by `GET /api/system-check` (`FFmpeg`, `FFprobe`, `Chrome / Edge`), copyable `winget install Gyan.FFmpeg` guidance, RouterAI setup link, pin legend, and a **Load Example Pipeline** generator that builds a 3-column production graph on free canvas space inside a group frame with 4 bilingual (`EN` / `RU`) sticky notes and smoothly pans/zooms to fit.
+
+### Changed & Fixed
+
+- **Guaranteed `Style Variables` Propagation:** Fixed upstream inheritance so `Style Variables` and `Subtitles Style` propagate consistently both directly and through `Inheritance Filter` nodes.
+- **60 FPS Performance & Crisp Zoom:** Added `animation-play-state: paused` for inactive unhovered scene iframes, increased `studio_state.json` auto-save debounce to `1000ms`, and removed `will-change: transform` / `translate3d` rasterization on the canvas world layer to keep text, borders, and icons sharp at `100%–300%` zoom.
+- **`Audio Ducking` Row Layout:** Shortened slot labels to `Voice` / `Music` (`Голос` / `Музыка`) with `shrink-0 whitespace-nowrap` and truncated connected track titles (`flex-1 min-w-0 truncate`) to prevent border and pin overlaps.
+
+## [1.1.0] - 2026-12-22
+
+### Added
+
+- **Universal `Generator` Node:** Added the `Generator` node supporting `Video`, `Image`, and `File .md` output modes, spawning generated results cleanly to the right of the node (`x + 420, y`).
+- **Two-Column `Node Library` Grid:** Upgraded the Node Library drawer layout to a compact two-column grid with full unclipped scaled previews and hover tooltips.
+
+### Changed
+
+- **Custom Dark Dropdowns:** Replaced native browser `<select>` elements inside Blueprint nodes with custom dark studio-styled dropdown menus.
+- **On-Hover / Drag Pin Visibility:** Hidden unconnected node pins at rest so they reveal smoothly on hover or while dragging a wire.
+- **Automatic Duration Inheritance from `Script Splitter`:** Propagated chunk target durations directly from `Script Splitter` into connected downstream scene nodes.
+
 ## [1.0.0] - 2026-12-22
 
 First public GitHub release of CRODS STUDIO as a lightweight local web studio.

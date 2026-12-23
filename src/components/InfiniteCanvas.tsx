@@ -10,11 +10,15 @@ import {
   getCardSourcePinType,
   getDuckingInputs,
   getFilterUpstreamAssets,
+  getImagePrepInput,
   getInheritedAssets,
   getPinDefaultColor,
   getPinHexColor,
+  getPremiereXmlInputs,
   getSequenceInputs,
   getSequenceSlotCount,
+  getSplitterInputAudio,
+  getTrimInputCard,
   isCompatiblePinConnection,
   normalizeAssetConnectionDirection,
   resolveConnectionPinType,
@@ -30,12 +34,16 @@ import type {
   CanvasTextSticker,
   ConnectionColor,
   GeneratorConfig,
+  ImagePrepConfig,
   InheritanceFilterConfig,
   PinType,
   PortSide,
+  PremiereXmlConfig,
   ScriptSplitterConfig,
   SequenceConfig,
   StyleVariablesConfig,
+  SubtitlesStyleConfig,
+  VideoTrimConfig,
 } from '../types/studio';
 
 const MIN_ZOOM = 0.1;
@@ -77,7 +85,17 @@ interface InfiniteCanvasProps {
   onUpdateSplitterConfig?: (cardId: string, config: ScriptSplitterConfig) => void;
   onUpdateDuckingConfig?: (cardId: string, config: AudioDuckingConfig) => void;
   onUpdateGeneratorConfig?: (cardId: string, config: GeneratorConfig) => void;
+  onUpdateSubtitlesConfig?: (cardId: string, config: SubtitlesStyleConfig) => void;
+  onUpdateTrimConfig?: (cardId: string, config: VideoTrimConfig) => void;
+  onUpdateImagePrepConfig?: (cardId: string, config: ImagePrepConfig) => void;
+  onUpdatePremiereXmlConfig?: (cardId: string, config: PremiereXmlConfig) => void;
+  onGeneratePremiereXml?: (card: CanvasCardType) => void;
   onRenderSequence?: (card: CanvasCardType) => void;
+  sequenceChainProgressById?: Record<string, { current: number; total: number }>;
+  onGenerateChain?: (card: CanvasCardType) => void;
+  onCancelChain?: (cardId: string) => void;
+  splittingAudioCardIds?: Record<string, boolean>;
+  onSplitScriptWithAudio?: (card: CanvasCardType, chunks: ScriptSplitterConfig['chunks']) => void;
   onAddConnection: (conn: Omit<CanvasConnection, 'id'>) => void;
   onUpdateConnection: (id: string, patch: Partial<CanvasConnection>) => void;
   onDeleteConnection: (id: string) => void;
@@ -224,7 +242,17 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onUpdateSplitterConfig,
   onUpdateDuckingConfig,
   onUpdateGeneratorConfig,
+  onUpdateSubtitlesConfig,
+  onUpdateTrimConfig,
+  onUpdateImagePrepConfig,
+  onUpdatePremiereXmlConfig,
+  onGeneratePremiereXml,
   onRenderSequence,
+  sequenceChainProgressById,
+  onGenerateChain,
+  onCancelChain,
+  splittingAudioCardIds,
+  onSplitScriptWithAudio,
   onAddConnection,
   onUpdateConnection,
   onDeleteConnection,
@@ -1079,7 +1107,11 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       preset === 'sequence' ||
       preset === 'style' ||
       preset === 'splitter' ||
-      preset === 'ducking'
+      preset === 'ducking' ||
+      preset === 'subtitles' ||
+      preset === 'trim' ||
+      preset === 'image-prep' ||
+      preset === 'premiere-xml'
     ) {
       onDropNodePreset?.(preset, worldX, worldY);
       return;
@@ -1182,17 +1214,25 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
             ? splitterChunkLabel
             : srcCard?.cardType === 'style'
               ? t.nodeLibrary.extraNodes.styleBadge
-              : srcCard?.cardType === 'ducking'
-                ? t.nodeLibrary.extraNodes.duckingBadge
-                : pinType === 'audio'
-                  ? sourceAudioCard?.customName?.trim() ||
-                    audioLabelMap.get(normalized.fromCardId) ||
-                    t.canvas.defaultWireLabels.audio
-                  : pinType === 'image'
-                    ? t.canvas.defaultWireLabels.image
-                    : pinType === 'data'
-                      ? t.canvas.defaultWireLabels.data
-                      : t.canvas.defaultWireLabels.exec;
+              : srcCard?.cardType === 'subtitles'
+                ? t.nodeLibrary.extraNodes.subtitlesBadge
+                : srcCard?.cardType === 'trim'
+                  ? t.nodeLibrary.extraNodes.trimBadge
+                  : srcCard?.cardType === 'image-prep'
+                    ? t.nodeLibrary.extraNodes.imagePrepBadge
+                    : srcCard?.cardType === 'premiere-xml'
+                      ? t.nodeLibrary.extraNodes.xmlBadge
+                      : srcCard?.cardType === 'ducking'
+                        ? t.nodeLibrary.extraNodes.duckingBadge
+                        : pinType === 'audio'
+                          ? sourceAudioCard?.customName?.trim() ||
+                            audioLabelMap.get(normalized.fromCardId) ||
+                            t.canvas.defaultWireLabels.audio
+                          : pinType === 'image'
+                            ? t.canvas.defaultWireLabels.image
+                            : pinType === 'data'
+                              ? t.canvas.defaultWireLabels.data
+                              : t.canvas.defaultWireLabels.exec;
 
         onAddConnection({
           ...normalized,
@@ -1479,6 +1519,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         className="pointer-events-none absolute left-0 top-0 origin-top-left"
         style={{
           transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`,
+          backfaceVisibility: 'visible',
         }}
       >
         {/* Group / Zone Frames (rendered behind arrows and cards) */}
@@ -1642,6 +1683,10 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                     return fileCard?.fileContent || undefined;
                   })()
                 : undefined;
+            const splitterLinkedAudioCard =
+              card.cardType === 'splitter'
+                ? getSplitterInputAudio(card.id, cards, connections)
+                : undefined;
             const generatorContextCounts =
               card.cardType === 'generator'
                 ? (() => {
@@ -1655,6 +1700,16 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                     };
                   })()
                 : undefined;
+            const trimSourceCard =
+              card.cardType === 'trim' ? getTrimInputCard(card.id, cards, connections) : undefined;
+            const imagePrepInputCard =
+              card.cardType === 'image-prep'
+                ? getImagePrepInput(card.id, cards, connections)
+                : undefined;
+            const xmlInputs =
+              card.cardType === 'premiere-xml'
+                ? getPremiereXmlInputs(card.id, cards, connections)
+                : null;
 
             return (
               <CanvasCard
@@ -1725,16 +1780,31 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 sequenceSlotCount={seqSlotCount}
                 sequenceConnectedScenes={seqInputs?.scenes ?? []}
                 sequenceGlobalAudioCount={seqInputs?.globalAudios.length ?? 0}
+                sequenceChainProgress={sequenceChainProgressById?.[card.id] ?? null}
                 duckingVoiceCard={duckInputs?.voiceCard}
                 duckingMusicCard={duckInputs?.musicCard}
                 splitterLinkedFileText={splitterLinkedFileText}
+                splitterLinkedAudioCard={splitterLinkedAudioCard}
+                isSplitterSplittingAudio={Boolean(splittingAudioCardIds?.[card.id])}
                 generatorContextCounts={generatorContextCounts}
+                trimSourceCard={trimSourceCard}
+                imagePrepInputCard={imagePrepInputCard}
+                xmlMediaCard={xmlInputs?.mediaCard}
+                xmlScriptCard={xmlInputs?.scriptCard}
                 onUpdateSequenceConfig={onUpdateSequenceConfig}
                 onUpdateStyleConfig={onUpdateStyleConfig}
                 onUpdateSplitterConfig={onUpdateSplitterConfig}
+                onSplitScriptWithAudio={onSplitScriptWithAudio}
                 onUpdateDuckingConfig={onUpdateDuckingConfig}
                 onUpdateGeneratorConfig={onUpdateGeneratorConfig}
+                onUpdateSubtitlesConfig={onUpdateSubtitlesConfig}
+                onUpdateTrimConfig={onUpdateTrimConfig}
+                onUpdateImagePrepConfig={onUpdateImagePrepConfig}
+                onUpdatePremiereXmlConfig={onUpdatePremiereXmlConfig}
+                onGeneratePremiereXml={onGeneratePremiereXml}
                 onRenderSequence={onRenderSequence}
+                onGenerateChain={onGenerateChain}
+                onCancelChain={onCancelChain}
                 onStartConnection={handleStartConnection}
                 onCompleteConnection={handleCompleteConnection}
               />

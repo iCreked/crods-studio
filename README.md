@@ -51,9 +51,30 @@ Connect up to **5 OpenAI-compatible API providers** simultaneously (e.g., Router
 
 Before exporting a scene to `.mp4`, the pre-render mixer allows per-track start offset (`startSec`) and gain adjustment for every linked/inherited audio node. Embedded scene SFX synthesized via the Web Audio API are rendered deterministically with `OfflineAudioContext` and mixed alongside external audio files through FFmpeg (`adelay` + `amix`), with instant render cancellation via `/api/render-video/cancel`.
 
+### Node Library (10 Nodes)
+
+Open the collapsible **Node Library** drawer to browse, search, pin, and drag nodes onto the canvas. Use the **`Favorites ★`** tab to keep frequently used nodes pinned, filter by category pills, and sort via the compact dropdown beside the search bar (`Default`, `A–Z`, `Favorites first`).
+
+| Category | Node | Function |
+| :--- | :--- | :--- |
+| **Scenes** | **Empty Scene** | Placeholder video node (`9:16`, `16:9`, `1:1`) ready to receive wired assets and generate animated HTML/GSAP scenes |
+| **Scenes** | **Generator** | Universal content generator accepting the same inputs as `Empty Scene` to produce `Video`, `Image`, or `Markdown` outputs |
+| **Scenes** | **Sequence** | Chains wired scenes (`Then 0..N`) + global audio, runs sequential batch generation (**`⚡ Generate Chain`** / **`Stop`**), renders final `.mp4`, and auto-spawns the output video node connected via a white `exec` wire |
+| **Inheritance** | **Inheritance Filter** | Selective pass-through gate between white `exec` wires to include/exclude inherited `images`, `audio`, `files`, or individual upstream assets |
+| **Data & Audio** | **Style Variables** | Global visual tokens (background, accent, text colors, font family, and tempo) propagated directly or transitively across scenes |
+| **Data & Audio** | **Subtitles Style** | Global caption styling rules (mode, position, font size, accent color) injected into downstream scenes and exports |
+| **Data & Audio** | **Script Splitter** | Strips Markdown (`#`, tables, code blocks, emphasis), splits scripts into timed chunks (`6s`/`8s`/`10s`/`12s`), and slices wired audio tracks locally at detected pauses into individual yellow text + orange audio outputs |
+| **Data & Audio** | **Audio Ducking** | Dual-input audio processor (`Voice` / `Music`) that automatically attenuates background music under speech with live Web Audio preview |
+| **Data & Audio** | **Image Prep** | Pre-processes wired image assets with CSS/filter presets before passing them into generation |
+| **Data & Audio** | **Premiere XML Cut** | Generates local Adobe Premiere Pro XML rough-cut timelines from silence-detected media tracks and optional scripts |
+
+### Quick Start & Diagnostics (`?`)
+
+Click the **`?`** button in the top-right toolbar to open the **Quick Start & System Check** modal. It verifies local availability of `FFmpeg`, `FFprobe`, and `Chrome / Edge`, displays a one-click copyable install command when FFmpeg is missing, documents the 4-color pin legend and left-to-right graph flow, and provides a one-click **Load Example Pipeline** button that spawns a complete 3-column production blueprint on free canvas space (with bilingual `EN` / `RU` sticky notes inside a group frame) and smoothly frames it in the viewport.
+
 ### Infinite Canvas & Localization
 
-- **Navigation:** `LMB` marquee selection on empty canvas (mutually exclusive for nodes or wires), `RMB` / `MMB` / `Space + LMB` pan, scroll wheel zoom with click-to-unlock inner scrolling for selected node lists and expanded audio transcripts.
+- **Navigation:** `LMB` marquee selection on empty canvas (mutually exclusive for nodes or wires), `RMB` / `MMB` / `Space + LMB` pan, crisp vector zoom (`100%–300%`) with click-to-unlock inner scrolling for selected node lists and expanded audio transcripts.
 - **Organization:** Collapsible Node Library drawer, text stickers with resize handles, color-coded group frames, multi-chat sessions sharing the same canvas, and drag-and-drop import for media and project files.
 - **Localization:** Built-in `English` (default) and `Russian` UI language switcher in Settings, persisted with workspace state.
 
@@ -65,7 +86,11 @@ Before exporting a scene to `.mp4`, the pre-render mixer allows per-track start 
 
 - **Node.js 22+** ([nodejs.org](https://nodejs.org/))
 - **Google Chrome** or **Microsoft Edge** (used for app-window launch and headless CDP frame capture)
-- **FFmpeg** *(optional, required only for `.mp4` video export and audio mixing)*
+- **FFmpeg & FFprobe** (required for `.mp4` rendering, `Audio Ducking` music attenuation, pause-aligned voiceover slicing in `Script Splitter`, and local `Premiere XML Cut` rough-cut generation):
+
+```bat
+winget install Gyan.FFmpeg
+```
 
 ### Steps
 
@@ -117,6 +142,8 @@ All provider, filesystem, TTS, and render calls are handled exclusively by the l
 | `POST /api/render-video` | Render an HTML scene frame-by-frame to `.mp4` via headless CDP + FFmpeg (SSE progress) |
 | `POST /api/render-video/cancel` | Terminate active Chrome/FFmpeg render processes and clean temp files |
 | `GET /api/render-video/browser-check` | Diagnostic check for headless Chromium launch compatibility |
+| `GET /api/system-check` | Diagnostics endpoint verifying `ffmpeg`, `ffprobe`, and Chromium/Edge availability |
+| `POST /api/split-audio` | Slice a linked audio file locally at detected pauses to align with `Script Splitter` chunks |
 | `POST /api/workspace/scan` | Scan a local workspace folder for rule files (`DESIGN.md`, `RULES.md`, `CLAUDE.md`, `skills/`) |
 | `POST /api/workspace/save-file` | Persist generated project/media files to the active workspace directory |
 

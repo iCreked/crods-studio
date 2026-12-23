@@ -19,7 +19,7 @@ export const ConfirmDeleteChatModal: React.FC<ConfirmDeleteChatModalProps> = ({
   return (
     <AnimatedModal isOpen={Boolean(session)} onClose={onCancel}>
       {session && (
-        <div className="mx-auto w-full max-w-md rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl overflow-hidden">
+        <div className="mx-auto w-full max-w-[92vw] sm:max-w-md max-h-[88vh] overflow-y-auto rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl">
           <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-100">
               <Trash2 className="h-4 w-4 text-zinc-400" />

@@ -1,7 +1,7 @@
 {
   "name": "crods-studio",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Local node-based production studio for generating interactive motion scenes, TTS voiceovers, and frame-accurate MP4 renders.",
   "author": "CRODS STUDIO",
   "type": "module",

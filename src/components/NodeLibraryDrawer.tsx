@@ -979,7 +979,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
           transform: isOpen ? 'translate3d(0, 0, 0)' : 'translate3d(100%, 0, 0)',
           transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
         }}
-        className={`absolute right-0 top-0 bottom-0 z-30 flex flex-col border-l border-white/[0.08] bg-[#0B0B0F]/96 text-[#F4F4F5] shadow-[-16px_0_48px_rgba(0,0,0,0.65)] backdrop-blur-xl will-change-transform select-none ${
+        className={`absolute right-0 top-0 bottom-0 z-40 flex flex-col border-l border-white/[0.08] bg-[#0B0B0F]/96 text-[#F4F4F5] shadow-[-20px_0_56px_rgba(0,0,0,0.78)] backdrop-blur-xl will-change-transform select-none ${
           isOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
         }`}
       >

@@ -614,9 +614,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       className="chat-font relative flex h-full w-full flex-col bg-[#0B0B0D] text-[#F4F4F5] select-none"
     >
       {/* Airy Ultra-Minimal Header (borderless controls, hairline bottom divider) */}
-      <header className="shrink-0 border-b border-white/[0.06] px-4 pt-3 pb-2 space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <h1 className="text-[11.5px] font-semibold tracking-[0.06em] text-zinc-200 whitespace-nowrap shrink-0">
+      <header className="shrink-0 border-b border-white/[0.06] px-3 min-[1200px]:px-4 pt-3 pb-2 space-y-1.5">
+        <div className="flex items-center justify-between gap-1 min-[1200px]:gap-2">
+          <h1 className="min-w-0 truncate text-[11.5px] font-semibold tracking-[0.06em] text-zinc-200">
             CRODS STUDIO
           </h1>
 
@@ -728,7 +728,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       </header>
 
       {/* Airy Message Feed */}
-      <div className="flex-1 overflow-y-auto px-5 py-5 space-y-6 select-text">
+      <div className="flex-1 overflow-y-auto px-3.5 min-[1200px]:px-5 py-5 space-y-6 select-text">
         {messages.length === 0 ? (
           <div className="flex h-full flex-col justify-center pb-10">
             <h2 className="text-[15px] font-medium tracking-[-0.015em] text-zinc-200">

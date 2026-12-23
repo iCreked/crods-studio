@@ -73,11 +73,12 @@ Open the collapsible **`Library`** drawer to browse, search, favorite, and drag 
 
 ### Quick Start & Diagnostics (`?`)
 
-Click the **`?`** button in the top-right toolbar to open the **Quick Start & System Check** modal. It verifies local availability of `FFmpeg`, `FFprobe`, and `Chrome / Edge`, displays a one-click copyable install command when FFmpeg is missing, documents the 4-color pin legend and left-to-right graph flow, and provides a one-click **Load Example Pipeline** button that spawns a complete 3-column production blueprint on free canvas space (with bilingual `EN` / `RU` sticky notes inside a group frame) and smoothly frames it in the viewport.
+Click the **`?`** button in the top-right toolbar to open the **Quick Start & System Check** modal (`v1.2.1`). It verifies local availability of `FFmpeg`, `FFprobe`, and `Chrome / Edge`, offers a **1-click Install FFmpeg & FFprobe** button (installing into the app's local `bin/` folder) alongside a manual builds link, documents the wire distinction (**solid white** for Sequence assembly vs. **dashed cyan** for upstream inheritance) and 4-color pin legend, and provides two compact 100%-wired tutorial graphs (**`⚡ Example 1: Quick Shorts`** and **`✂️ Example 2: Trim & Audio`**) that spawn cleanly on free canvas space and frame smoothly in the viewport.
 
 ### Multi-Canvas Tabs, Shortcuts & Localization
 
 - **Multi-Canvas Tabs:** Manage multiple independent canvases from the top tab bar (`+` to create, double-click or pencil icon to rename, `×` to delete with confirmation when more than one tab exists). Each canvas persists its own camera (`pan`/`zoom`), nodes, wires, stickers, and group frames in `data/studio_state.json`.
+- **Inline Card Controls:** Cycle aspect ratios (`9:16` / `16:9` / `1:1`) directly from the header pill on `Empty Scene`, AI `video`, and `Generator` (`video`) cards, rename `audio` / `file` / disk `video` cards directly on disk with live scene link propagation, and swap connected `image` pins live inside generated scenes.
 - **Keyboard Shortcuts:** `Ctrl+Z` (Undo, up to 30 steps per canvas), `Ctrl+Shift+Z` / `Ctrl+Y` (Redo), `Ctrl+C` / `Ctrl+V` (copy/paste selected nodes, stickers, and internal wires offset by `+40px`), `Ctrl+A` (select all on active canvas), `Delete`/`Backspace` to remove selections, and `Enter` to confirm deletion modals. Shortcuts are automatically ignored when typing inside form fields.
 - **Navigation:** `LMB` marquee selection on empty canvas (mutually exclusive for nodes or wires), `RMB` / `MMB` / `Space + LMB` pan, crisp vector zoom (`100%–300%`) with click-to-unlock inner scrolling for selected node lists and expanded audio transcripts.
 - **Organization:** Collapsible **`Library`** drawer with pinned `Text Note` and `Group Frame` cards, explicit group ownership (`groupId`) preventing accidental capture of unrelated cards, multi-chat sessions, and drag-and-drop import for media and project files.
@@ -91,7 +92,7 @@ Click the **`?`** button in the top-right toolbar to open the **Quick Start & Sy
 
 - **Node.js 22+** ([nodejs.org](https://nodejs.org/))
 - **Google Chrome** or **Microsoft Edge** (used for app-window launch and headless CDP frame capture)
-- **FFmpeg & FFprobe** (required for `.mp4` rendering, `Audio Ducking` music attenuation, pause-aligned voiceover slicing in `Script Splitter`, and local `Premiere XML Cut` rough-cut generation):
+- **FFmpeg & FFprobe** (required for `.mp4` rendering, `Audio Ducking` music attenuation, pause-aligned voiceover slicing in `Script Splitter`, and local `Premiere XML Cut` rough-cut generation — can be installed in 1 click inside **Quick Start (`?`)** or via `winget`):
 
 ```bat
 winget install Gyan.FFmpeg
@@ -147,7 +148,9 @@ All provider, filesystem, TTS, and render calls are handled exclusively by the l
 | `POST /api/render-video` | Render an HTML scene frame-by-frame to `.mp4` via headless CDP + FFmpeg (SSE progress) |
 | `POST /api/render-video/cancel` | Terminate active Chrome/FFmpeg render processes and clean temp files |
 | `GET /api/render-video/browser-check` | Diagnostic check for headless Chromium launch compatibility |
-| `GET /api/system-check` | Diagnostics endpoint verifying `ffmpeg`, `ffprobe`, and Chromium/Edge availability |
+| `GET /api/system-check` | Diagnostics endpoint verifying `ffmpeg`, `ffprobe` (bundled `bin/` or `PATH`), and Chromium/Edge availability |
+| `POST /api/install-ffmpeg` | Download and extract `ffmpeg` / `ffprobe` binaries locally into `<APP_ROOT>/bin/` |
+| `POST /api/rename-file` | Safely rename an existing audio, image, video, or project file on disk with conflict checks |
 | `POST /api/split-audio` | Slice a linked audio file locally at detected pauses to align with `Script Splitter` chunks |
 | `POST /api/workspace/scan` | Scan a local workspace folder for rule files (`DESIGN.md`, `RULES.md`, `CLAUDE.md`, `skills/`) |
 | `POST /api/workspace/save-file` | Persist generated project/media files to the active workspace directory |

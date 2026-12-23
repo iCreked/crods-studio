@@ -6,6 +6,8 @@ import net from 'net';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { ProxyAgent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -823,6 +825,102 @@ function readWorkspaceFolderFromSavedState(): string {
   }
 }
 
+function stripTimestampSuffixFromStem(stem: string): string {
+  return stem.replace(/(?:[_-]\d{10,}(?:_\d+)?|_\d{1,3})$/, '');
+}
+
+/**
+ * Fallback media lookup when a project backup references a moved/renamed file
+ * or a timestamped copy on another machine. Searches known studio media roots
+ * (max depth 2) by exact basename or cleaned stem + extension.
+ */
+function findMediaByBasenameFallback(
+  rawNameOrPath: string,
+  extraWsRoot?: string
+): string | null {
+  try {
+    const cleanedInput = rawNameOrPath.trim().split('?')[0];
+    if (!cleanedInput) return null;
+    const base = path.basename(cleanedInput);
+    if (!base) return null;
+    const ext = path.extname(base).toLowerCase();
+    const stem = ext ? base.slice(0, base.length - ext.length) : base;
+    const cleanStem = stripTimestampSuffixFromStem(stem).toLowerCase();
+    const lowerBase = base.toLowerCase();
+
+    const wsCandidate = (extraWsRoot || readWorkspaceFolderFromSavedState() || '').trim();
+    const wsRoot =
+      wsCandidate && fs.existsSync(path.resolve(wsCandidate)) && fs.statSync(path.resolve(wsCandidate)).isDirectory()
+        ? path.resolve(wsCandidate)
+        : '';
+
+    const roots = [MEDIA_DIR, IMAGES_DIR, FILES_DIR, AUDIO_DIR, RENDERS_DIR, DATA_DIR];
+    if (wsRoot) {
+      roots.unshift(wsRoot, path.join(wsRoot, 'output'), path.join(wsRoot, 'media'), path.join(wsRoot, 'images'));
+    }
+
+    let exactMatch: string | null = null;
+    const bestFuzzyHolder: { match: { fullPath: string; mtimeMs: number } | null } = { match: null };
+    const visitedDirs = new Set<string>();
+
+    const scanDir = (dir: string, depth: number) => {
+      if (exactMatch || depth > 2) return;
+      const resolvedDir = path.resolve(dir);
+      if (visitedDirs.has(resolvedDir)) return;
+      visitedDirs.add(resolvedDir);
+      if (!fs.existsSync(resolvedDir)) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (exactMatch) break;
+        const full = path.join(resolvedDir, entry.name);
+        if (entry.isDirectory()) {
+          if (depth < 2 && entry.name !== 'node_modules' && !entry.name.startsWith('.')) {
+            scanDir(full, depth + 1);
+          }
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const entryLower = entry.name.toLowerCase();
+        if (entryLower === lowerBase) {
+          exactMatch = full;
+          return;
+        }
+        if (ext && cleanStem.length >= 2) {
+          const entryExt = path.extname(entry.name).toLowerCase();
+          if (entryExt === ext) {
+            const entryStem = entry.name.slice(0, entry.name.length - entryExt.length);
+            const entryClean = stripTimestampSuffixFromStem(entryStem).toLowerCase();
+            if (entryClean === cleanStem) {
+              try {
+                const st = fs.statSync(full);
+                if (!bestFuzzyHolder.match || st.mtimeMs > bestFuzzyHolder.match.mtimeMs) {
+                  bestFuzzyHolder.match = { fullPath: full, mtimeMs: st.mtimeMs };
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+    };
+
+    for (const root of roots) {
+      if (exactMatch) break;
+      scanDir(root, 0);
+    }
+
+    return exactMatch || bestFuzzyHolder.match?.fullPath || null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveLinkedImagesForPrompt(
   body: GenerateRequestBody,
   origin: string
@@ -890,6 +988,15 @@ function resolveLinkedImagesForPrompt(
         }
       } catch {
         // ignore
+      }
+    }
+
+    // 3b. Auto-recovery fallback by filename / cleaned stem across media directories
+    if (!resolvedDiskPath) {
+      const hint = img.diskPath || img.workspaceRelPath || img.fileName || img.previewImageUrl || '';
+      const recovered = hint ? findMediaByBasenameFallback(hint, wsRoot) : null;
+      if (recovered && fs.existsSync(recovered) && fs.statSync(recovered).isFile()) {
+        resolvedDiskPath = recovered;
       }
     }
 
@@ -4155,18 +4262,39 @@ interface SceneRenderOptions {
   onProgress: (p: { percent: number; renderedFrames: number; totalFrames: number; stage: string }) => void;
 }
 
-/** Resolves the ffmpeg binary, honouring FFMPEG_PATH. */
-function resolveFfmpegExecutable(): string {
-  const override = (process.env.FFMPEG_PATH || '').trim();
+/** Resolves a local studio binary (<APP_ROOT>/bin) before falling back to PATH. */
+function resolveBundledOrSystemBinary(name: 'ffmpeg' | 'ffprobe', envVar: string): string {
+  const override = (process.env[envVar] || '').trim();
   if (override && fs.existsSync(override)) return override;
-  return 'ffmpeg';
+  const exeName = process.platform === 'win32' ? `${name}.exe` : name;
+  const candidates = [
+    path.join(APP_ROOT, 'bin', exeName),
+    path.join(process.cwd(), 'bin', exeName),
+    path.join(DATA_DIR, 'bin', exeName),
+    ...(process.platform !== 'win32'
+      ? [path.join(APP_ROOT, 'bin', name), path.join(process.cwd(), 'bin', name)]
+      : []),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return name;
 }
 
-/** Resolves the ffprobe binary, honouring FFPROBE_PATH. */
+/** Resolves the ffmpeg binary, honouring FFMPEG_PATH and <APP_ROOT>/bin. */
+function resolveFfmpegExecutable(): string {
+  return resolveBundledOrSystemBinary('ffmpeg', 'FFMPEG_PATH');
+}
+
+/** Resolves the ffprobe binary, honouring FFPROBE_PATH and <APP_ROOT>/bin. */
 function resolveFfprobeExecutable(): string {
-  const override = (process.env.FFPROBE_PATH || '').trim();
-  if (override && fs.existsSync(override)) return override;
-  return 'ffprobe';
+  return resolveBundledOrSystemBinary('ffprobe', 'FFPROBE_PATH');
 }
 
 /** Confines media lookups to allowed studio directories or explicitly registered paths. */
@@ -4238,6 +4366,17 @@ function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
         const ok = isAllowed(path.join(dir, relName));
         if (ok) return ok;
       }
+    }
+  }
+
+  // Fallback by basename/stem in studio media & workspace folders
+  const fallbackHint =
+    source.diskPath || source.workspaceRelPath || source.mediaUrl || source.audioUrl || '';
+  if (fallbackHint) {
+    const recovered = findMediaByBasenameFallback(fallbackHint, wsRoot);
+    if (recovered) {
+      const ok = isAllowed(recovered);
+      if (ok) return ok;
     }
   }
 
@@ -5165,6 +5304,31 @@ async function startServer() {
     },
     express.static(IMAGES_DIR)
   );
+  // Basename fallback if an imported project backup points to a renamed/moved image filename
+  app.get('/api/images/*', (req, res) => {
+    try {
+      const reqSubPath = decodeURIComponent((req.params as Record<string, string>)[0] || '');
+      const recovered = reqSubPath ? findMediaByBasenameFallback(reqSubPath) : null;
+      if (!recovered || !fs.existsSync(recovered) || !fs.statSync(recovered).isFile()) {
+        res.status(404).json({ error: 'Изображение не найдено.' });
+        return;
+      }
+      const ext = path.extname(recovered).toLowerCase();
+      const mimeType = MEDIA_MIME_BY_EXT[ext];
+      if (!mimeType || !mimeType.startsWith('image/')) {
+        res.status(404).json({ error: 'Изображение не найдено.' });
+        return;
+      }
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.sendFile(recovered);
+    } catch {
+      res.status(404).json({ error: 'Изображение не найдено.' });
+    }
+  });
   app.use(
     '/api/files',
     (_req, res, next) => {
@@ -5203,6 +5367,14 @@ async function startServer() {
         const dataCand = path.resolve(DATA_DIR, rawPath.replace(/^[/\\]+/, ''));
         if (dataCand.startsWith(DATA_DIR + path.sep)) {
           candidate = dataCand;
+        }
+      }
+
+      if (!candidate || !fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) {
+        const recovered = findMediaByBasenameFallback(rawPath, wsResolved);
+        if (recovered && fs.existsSync(recovered) && fs.statSync(recovered).isFile()) {
+          candidate = path.resolve(recovered);
+          registeredMediaPaths.add(candidate);
         }
       }
 
@@ -7022,9 +7194,11 @@ async function startServer() {
 
   app.get('/api/system-check', async (_req, res) => {
     try {
+      const ffmpegBin = resolveFfmpegExecutable();
+      const ffprobeBin = resolveFfprobeExecutable();
       const [ffmpegCheck, ffprobeCheck, driverBrowser] = await Promise.all([
-        checkCliBinary(resolveFfmpegExecutable(), ['-version']),
-        checkCliBinary(resolveFfprobeExecutable(), ['-version']),
+        checkCliBinary(ffmpegBin, ['-version']),
+        checkCliBinary(ffprobeBin, ['-version']),
         resolveDriverBrowserPath().catch(() => null),
       ]);
       const browserCandidates = resolveBrowserCandidates();
@@ -7039,8 +7213,10 @@ async function startServer() {
       res.json({
         ffmpeg: ffmpegCheck.ok,
         ffmpegVersion: ffmpegCheck.version || '',
+        ffmpegPath: ffmpegCheck.ok ? ffmpegBin : '',
         ffprobe: ffprobeCheck.ok,
         ffprobeVersion: ffprobeCheck.version || '',
+        ffprobePath: ffprobeCheck.ok ? ffprobeBin : '',
         browser: Boolean(resolvedBrowser),
         browserLabel: resolvedBrowser?.label || '',
         installCmd: 'winget install Gyan.FFmpeg',
@@ -7049,6 +7225,305 @@ async function startServer() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Ошибка диагностики системы.',
+      });
+    }
+  });
+
+  let activeFfmpegInstallPromise: Promise<{
+    ok: boolean;
+    ffmpeg: boolean;
+    ffmpegVersion: string;
+    ffmpegPath: string;
+    ffprobe: boolean;
+    ffprobeVersion: string;
+    ffprobePath: string;
+  }> | null = null;
+
+  app.post('/api/install-ffmpeg', async (_req, res) => {
+    try {
+      if (process.platform !== 'win32') {
+        res.status(400).json({
+          error:
+            'Автоустановка рассчитана на Windows. На Linux/macOS установите ffmpeg через системный пакетный менеджер (apt/brew).',
+        });
+        return;
+      }
+
+      if (!activeFfmpegInstallPromise) {
+        activeFfmpegInstallPromise = (async () => {
+          const binDir = path.join(APP_ROOT, 'bin');
+          fs.mkdirSync(binDir, { recursive: true });
+          const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-ffmpeg-'));
+          const zipPath = path.join(tempRoot, 'ffmpeg-release-essentials.zip');
+          const extractDir = path.join(tempRoot, 'extracted');
+
+          try {
+            const downloadUrl = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
+            const controller = new AbortController();
+            const timeout = setTimeout(() => controller.abort(), 180000);
+            let resp: Response;
+            try {
+              resp = await providerFetch(downloadUrl, {
+                method: 'GET',
+                redirect: 'follow',
+                signal: controller.signal,
+              });
+            } finally {
+              clearTimeout(timeout);
+            }
+
+            if (!resp.ok || !resp.body) {
+              throw new Error(`Не удалось скачать архив FFmpeg (HTTP ${resp.status}).`);
+            }
+
+            const nodeStream = Readable.fromWeb(resp.body as unknown as import('stream/web').ReadableStream);
+            await pipeline(nodeStream, fs.createWriteStream(zipPath));
+
+            fs.mkdirSync(extractDir, { recursive: true });
+            await new Promise<void>((resolve, reject) => {
+              const escapedZip = zipPath.replace(/'/g, "''");
+              const escapedDest = extractDir.replace(/'/g, "''");
+              const ps = spawn(
+                'powershell.exe',
+                [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-Command',
+                  `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`,
+                ],
+                { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+              );
+              let errOut = '';
+              ps.stderr?.on('data', (chunk: Buffer) => {
+                if (errOut.length < 1000) errOut += chunk.toString('utf8');
+              });
+              ps.on('error', (err) => reject(err));
+              ps.on('close', (code) => {
+                if (code === 0) resolve();
+                else reject(new Error(errOut.trim() || `Ошибка распаковки архива (код ${code})`));
+              });
+            });
+
+            const foundBinaries: { ffmpeg?: string; ffprobe?: string } = {};
+            const walkExtract = (dir: string) => {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walkExtract(full);
+                } else if (entry.isFile()) {
+                  const low = entry.name.toLowerCase();
+                  if (low === 'ffmpeg.exe' && !foundBinaries.ffmpeg) foundBinaries.ffmpeg = full;
+                  if (low === 'ffprobe.exe' && !foundBinaries.ffprobe) foundBinaries.ffprobe = full;
+                }
+              }
+            };
+            walkExtract(extractDir);
+
+            if (!foundBinaries.ffmpeg || !foundBinaries.ffprobe) {
+              throw new Error('В скачанном архиве не найдены ffmpeg.exe и ffprobe.exe.');
+            }
+
+            const installBinary = (src: string, targetName: string) => {
+              const dst = path.join(binDir, targetName);
+              const tmpDst = `${dst}.new`;
+              fs.copyFileSync(src, tmpDst);
+              if (fs.existsSync(dst)) {
+                try {
+                  fs.unlinkSync(dst);
+                } catch {
+                  // ignore
+                }
+              }
+              fs.renameSync(tmpDst, dst);
+            };
+
+            installBinary(foundBinaries.ffmpeg, 'ffmpeg.exe');
+            installBinary(foundBinaries.ffprobe, 'ffprobe.exe');
+
+            const ffmpegBin = resolveFfmpegExecutable();
+            const ffprobeBin = resolveFfprobeExecutable();
+            const [ffmpegCheck, ffprobeCheck] = await Promise.all([
+              checkCliBinary(ffmpegBin, ['-version']),
+              checkCliBinary(ffprobeBin, ['-version']),
+            ]);
+
+            if (!ffmpegCheck.ok || !ffprobeCheck.ok) {
+              throw new Error('Бинарники установлены, но проверка --version завершилась ошибкой.');
+            }
+
+            return {
+              ok: true,
+              ffmpeg: ffmpegCheck.ok,
+              ffmpegVersion: ffmpegCheck.version || '',
+              ffmpegPath: ffmpegBin,
+              ffprobe: ffprobeCheck.ok,
+              ffprobeVersion: ffprobeCheck.version || '',
+              ffprobePath: ffprobeBin,
+            };
+          } finally {
+            try {
+              fs.rmSync(tempRoot, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        })().finally(() => {
+          activeFfmpegInstallPromise = null;
+        });
+      }
+
+      const result = await activeFfmpegInstallPromise;
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка установки FFmpeg.',
+      });
+    }
+  });
+
+  app.post('/api/rename-file', (req, res) => {
+    try {
+      const { diskPath, workspaceRelPath, newName, workspaceFolderPath } = (req.body || {}) as {
+        diskPath?: string;
+        workspaceRelPath?: string;
+        newName?: string;
+        workspaceFolderPath?: string;
+      };
+
+      const rawNew = (newName || '').trim();
+      if (!rawNew) {
+        res.status(400).json({ error: 'Новое имя файла не может быть пустым.' });
+        return;
+      }
+
+      const wsCandidate = (workspaceFolderPath || readWorkspaceFolderFromSavedState() || '').trim();
+      const wsRoot =
+        wsCandidate && fs.existsSync(path.resolve(wsCandidate)) && fs.statSync(path.resolve(wsCandidate)).isDirectory()
+          ? path.resolve(wsCandidate)
+          : '';
+
+      const allowedRoots = [path.resolve(DATA_DIR)];
+      if (wsRoot) allowedRoots.push(wsRoot);
+
+      const isInsideAllowedRoot = (candidate: string): boolean => {
+        const norm = path.resolve(candidate);
+        return allowedRoots.some((root) => norm.startsWith(root + path.sep));
+      };
+
+      let sourcePath = '';
+      if (diskPath?.trim()) {
+        const cand = path.resolve(diskPath.trim());
+        if (isInsideAllowedRoot(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          sourcePath = cand;
+        }
+      }
+      if (!sourcePath && workspaceRelPath?.trim()) {
+        const relClean = workspaceRelPath.trim().replace(/^[/\\]+/, '');
+        if (wsRoot) {
+          const cand = path.resolve(wsRoot, relClean);
+          if (cand.startsWith(wsRoot + path.sep) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            sourcePath = cand;
+          }
+        }
+        if (!sourcePath) {
+          const cand = path.resolve(DATA_DIR, relClean);
+          if (cand.startsWith(DATA_DIR + path.sep) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+            sourcePath = cand;
+          }
+        }
+      }
+
+      if (!sourcePath) {
+        res.status(404).json({ error: 'Исходный файл на диске не найден или находится вне рабочей папки.' });
+        return;
+      }
+
+      const origExt = path.extname(sourcePath);
+      const rawBase = path.basename(rawNew);
+      const rawStem =
+        origExt && rawBase.toLowerCase().endsWith(origExt.toLowerCase())
+          ? rawBase.slice(0, rawBase.length - origExt.length)
+          : rawBase;
+
+      const safeStem = rawStem
+        .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+        .replace(/^[\s.]+|[\s.]+$/g, '')
+        .slice(0, 140);
+
+      if (!safeStem || safeStem === '.' || safeStem === '..') {
+        res.status(400).json({ error: 'Недопустимое имя файла.' });
+        return;
+      }
+
+      const targetName = `${safeStem}${origExt}`;
+      const dir = path.dirname(sourcePath);
+      const targetPath = path.resolve(dir, targetName);
+      if (!isInsideAllowedRoot(targetPath)) {
+        res.status(403).json({ error: 'Целевой путь вне разрешённых папок.' });
+        return;
+      }
+
+      if (sourcePath !== targetPath) {
+        const isCaseOnlyRename = sourcePath.toLowerCase() === targetPath.toLowerCase();
+        if (fs.existsSync(targetPath) && !isCaseOnlyRename) {
+          res.status(409).json({ error: `Файл «${targetName}» уже существует в этой папке.` });
+          return;
+        }
+        if (isCaseOnlyRename) {
+          const tempName = path.join(dir, `.rename_${Date.now()}_${targetName}`);
+          fs.renameSync(sourcePath, tempName);
+          fs.renameSync(tempName, targetPath);
+        } else {
+          fs.renameSync(sourcePath, targetPath);
+        }
+      }
+
+      registeredMediaPaths.delete(sourcePath);
+      registeredMediaPaths.add(targetPath);
+
+      const toForwardRel = (rootDir: string, filePath: string): string | null => {
+        const rd = path.resolve(rootDir);
+        if (!filePath.startsWith(rd + path.sep)) return null;
+        return path.relative(rd, filePath).split(path.sep).join('/');
+      };
+
+      const audioRel = toForwardRel(AUDIO_DIR, targetPath);
+      const renderRel = toForwardRel(RENDERS_DIR, targetPath);
+      const imageRel = toForwardRel(IMAGES_DIR, targetPath);
+      const fileRel = toForwardRel(FILES_DIR, targetPath);
+      const wsRel = wsRoot ? toForwardRel(wsRoot, targetPath) : null;
+
+      const encodeRelUrl = (prefix: string, rel: string) =>
+        `${prefix}/${rel.split('/').map(encodeURIComponent).join('/')}`;
+
+      const resolvedUrl = audioRel
+        ? encodeRelUrl('/api/audio', audioRel)
+        : renderRel
+          ? encodeRelUrl('/api/renders', renderRel)
+          : imageRel
+            ? encodeRelUrl('/api/images', imageRel)
+            : fileRel
+              ? encodeRelUrl('/api/files', fileRel)
+              : `/api/media?path=${encodeURIComponent(targetPath)}`;
+
+      const resolvedMediaUrl = renderRel
+        ? encodeRelUrl('/api/renders', renderRel)
+        : `/api/media?path=${encodeURIComponent(targetPath)}`;
+
+      res.json({
+        ok: true,
+        fileName: targetName,
+        fileExt: origExt.replace(/^\./, '').toLowerCase(),
+        diskPath: targetPath,
+        prevDiskPath: sourcePath,
+        prevFileName: path.basename(sourcePath),
+        workspaceRelPath: wsRel ?? (workspaceRelPath ? `${path.posix.dirname(workspaceRelPath.replace(/\\/g, '/')) === '.' ? '' : `${path.posix.dirname(workspaceRelPath.replace(/\\/g, '/'))}/`}${targetName}` : undefined),
+        url: resolvedUrl,
+        mediaUrl: resolvedMediaUrl,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка переименования файла на диске.',
       });
     }
   });

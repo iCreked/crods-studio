@@ -395,9 +395,9 @@ export const PreRenderAudioMixerModal: React.FC<PreRenderAudioMixerModalProps> =
 
   return (
     <AnimatedModal isOpen={isOpen && Boolean(card)} onClose={() => { stopPreview(); onCancel(); }}>
-      <div className="mx-auto w-full max-w-[520px] rounded-2xl border border-white/[0.1] bg-[#0F0F13] shadow-2xl select-none">
+      <div className="mx-auto flex max-h-[88vh] w-full max-w-[92vw] sm:max-w-[520px] flex-col overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#0F0F13] shadow-2xl select-none">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-white/[0.06] px-5 py-4">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-orange-500/30 bg-orange-500/12 text-orange-300">
               <Volume2 className="h-4 w-4" />
@@ -425,7 +425,7 @@ export const PreRenderAudioMixerModal: React.FC<PreRenderAudioMixerModalProps> =
         </div>
 
         {/* Tracks List */}
-        <div className="max-h-[56vh] overflow-y-auto px-5 py-4 space-y-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-3">
           {tracks.map((track) => {
             const pct = Math.round(track.volume * 100);
             const sliderFillPct = Math.round((track.volume / 1.5) * 100);
@@ -558,7 +558,7 @@ export const PreRenderAudioMixerModal: React.FC<PreRenderAudioMixerModalProps> =
         </div>
 
         {/* Footer: 5s Mix Preview + Cancel / Confirm */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.06] px-5 py-3.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-white/[0.06] px-5 py-3.5">
           <button
             type="button"
             onClick={() => void handleTogglePreview()}

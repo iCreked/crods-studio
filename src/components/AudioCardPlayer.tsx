@@ -14,7 +14,7 @@ import {
 import { formatDurationSec } from '../data/presets';
 import { useI18n } from '../i18n';
 import { useNodeScrollGuard } from '../hooks/useNodeScrollGuard';
-import { buildFallbackWaveform } from '../utils/audioWaveform';
+import { normalizeWaveformBars, WAVEFORM_BAR_COUNT } from '../utils/audioWaveform';
 import type { CanvasCard } from '../types/studio';
 
 interface AudioCardPlayerProps {
@@ -25,7 +25,21 @@ interface AudioCardPlayerProps {
   onOpenFolder?: () => void;
 }
 
-export const AudioCardPlayer: React.FC<AudioCardPlayerProps> = ({
+const WaveformBars = React.memo<{ bars: number[]; activeCount: number }>(({ bars, activeCount }) => (
+  <>
+    {bars.map((amp, idx) => (
+      <div
+        key={idx}
+        className={`flex-1 rounded-full transition-colors duration-75 ${
+          idx < activeCount ? 'bg-blue-400' : 'bg-white/[0.16]'
+        }`}
+        style={{ height: `${Math.max(16, Math.round(amp * 100))}%` }}
+      />
+    ))}
+  </>
+));
+
+const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
   card,
   width,
   height,
@@ -71,8 +85,11 @@ export const AudioCardPlayer: React.FC<AudioCardPlayerProps> = ({
   }, [volume, isMuted, card.audioUrl]);
 
   const bars = useMemo(() => {
-    if (card.waveform && card.waveform.length > 0) return card.waveform;
-    return buildFallbackWaveform(`${card.id}:${card.title}:${card.audioText || ''}`, 42);
+    return normalizeWaveformBars(
+      card.waveform,
+      `${card.id}:${card.title}:${card.audioText || ''}`,
+      WAVEFORM_BAR_COUNT
+    );
   }, [card.audioText, card.id, card.title, card.waveform]);
 
   const fullText = (card.audioText || card.summary || '').trim();
@@ -109,6 +126,7 @@ export const AudioCardPlayer: React.FC<AudioCardPlayerProps> = ({
   };
 
   const progressRatio = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
+  const activeBarCount = Math.round(progressRatio * bars.length);
   const effectiveVolume = isMuted ? 0 : volume;
   const volumePct = Math.round(effectiveVolume * 100);
 
@@ -361,19 +379,7 @@ export const AudioCardPlayer: React.FC<AudioCardPlayerProps> = ({
           }}
           className="relative flex h-9 flex-1 cursor-pointer items-center gap-[2px] select-none"
         >
-          {bars.map((amp, idx) => {
-            const barRatio = (idx + 0.5) / bars.length;
-            const active = barRatio <= progressRatio;
-            return (
-              <div
-                key={idx}
-                className={`flex-1 rounded-full transition-colors duration-75 ${
-                  active ? 'bg-blue-400' : 'bg-white/[0.16]'
-                }`}
-                style={{ height: `${Math.max(16, Math.round(amp * 100))}%` }}
-              />
-            );
-          })}
+          <WaveformBars bars={bars} activeCount={activeBarCount} />
         </div>
       </div>
 
@@ -442,3 +448,5 @@ export const AudioCardPlayer: React.FC<AudioCardPlayerProps> = ({
     </div>
   );
 };
+
+export const AudioCardPlayer = React.memo(AudioCardPlayerInner);

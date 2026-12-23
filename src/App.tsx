@@ -15,7 +15,7 @@ import {
   PreRenderAudioMixerModal,
   hasSceneEmbeddedWebAudio,
 } from './components/PreRenderAudioMixerModal';
-import { QuickStartModal } from './components/QuickStartModal';
+import { QuickStartModal, type ExampleGraphPreset } from './components/QuickStartModal';
 import { SettingsModal } from './components/SettingsModal';
 import { WelcomeModal } from './components/WelcomeModal';
 import { WorkspaceModal } from './components/WorkspaceModal';
@@ -35,7 +35,11 @@ import {
   resolveTtsRatePer1kChars,
   resolveVoicePresetLabel,
 } from './data/presets';
-import { analyzeAudioBufferSource, buildFallbackWaveform } from './utils/audioWaveform';
+import {
+  WAVEFORM_BAR_COUNT,
+  analyzeAudioBufferSource,
+  buildFallbackWaveform,
+} from './utils/audioWaveform';
 import {
   DEFAULT_INHERITANCE_FILTER_CONFIG,
   buildAudioLabelMap,
@@ -871,18 +875,47 @@ export default function App() {
 
   const chatOverlayWidthPx = useMemo(() => {
     if (isChatCollapsed) return 0;
-    if (windowWidth >= 1024) {
+    if (windowWidth >= 1200) {
       return Math.round((windowWidth * splitPercent) / 100);
     }
-    return Math.min(Math.round(windowWidth * 0.92), 380);
+    if (windowWidth < 640) {
+      return Math.min(Math.round(windowWidth * 0.92), 360);
+    }
+    return Math.min(360, Math.max(270, Math.round(windowWidth * 0.24)));
   }, [isChatCollapsed, splitPercent, windowWidth]);
 
   const libraryPanelWidthPx = useMemo(
-    () => Math.min(windowWidth - 24, Math.min(420, Math.max(380, Math.round(windowWidth * 0.3)))),
+    () =>
+      Math.min(
+        windowWidth - 16,
+        windowWidth < 1200
+          ? Math.min(360, Math.max(300, Math.round(windowWidth * 0.36)))
+          : Math.min(420, Math.max(360, Math.round(windowWidth * 0.28)))
+      ),
     [windowWidth]
   );
 
   const libraryOverlayWidthPx = isLibraryOpen ? libraryPanelWidthPx : 0;
+
+  useEffect(() => {
+    if (windowWidth < 1150 && isLibraryOpen && !isChatCollapsed) {
+      setIsChatCollapsed(true);
+    }
+  }, [windowWidth, isLibraryOpen, isChatCollapsed]);
+
+  const handleOpenLibrary = useCallback(() => {
+    if (windowWidth < 1150) {
+      setIsChatCollapsed(true);
+    }
+    setIsLibraryOpen(true);
+  }, [windowWidth]);
+
+  const handleExpandChat = useCallback(() => {
+    if (windowWidth < 1150) {
+      setIsLibraryOpen(false);
+    }
+    setIsChatCollapsed(false);
+  }, [windowWidth]);
 
   const computeNextCardPosition = useCallback(
     (
@@ -1076,7 +1109,7 @@ export default function App() {
             readFileAsDataUrl(file),
             file.arrayBuffer(),
           ]);
-          const analyzed = await analyzeAudioBufferSource(arrayBuf, 42);
+          const analyzed = await analyzeAudioBufferSource(arrayBuf, WAVEFORM_BAR_COUNT);
           const saved = await saveFileToWorkspace(file.name, dataUrl, {
             isBase64: true,
             rawFile: file,
@@ -1102,7 +1135,7 @@ export default function App() {
             audioUrl: dataUrl,
             voiceLabel: currT.toasts.localFileLabel,
             durationSec: analyzed?.durationSec ?? 0,
-            waveform: analyzed?.waveform ?? buildFallbackWaveform(file.name, 42),
+            waveform: analyzed?.waveform ?? buildFallbackWaveform(file.name, WAVEFORM_BAR_COUNT),
             fileName: file.name,
             fileExt: ext,
             fileSizeBytes: file.size,
@@ -1311,8 +1344,8 @@ export default function App() {
       const targetFormat: SceneFormat =
         activeTarget &&
         activeTarget.cardType !== 'audio' &&
-        activeTarget.cardType !== 'generator' &&
-        activeTarget.cardType !== 'premiere-xml'
+        activeTarget.cardType !== 'premiere-xml' &&
+        !(activeTarget.cardType === 'generator' && generatorMode !== 'video')
           ? activeTarget.format
           : selectedFormat;
       const nextVersion = isFillingEmptyNode
@@ -2228,7 +2261,7 @@ export default function App() {
         voiceId: activeVoiceId,
         voiceLabel,
         ttsModelId: voiceSettings.modelId,
-        waveform: buildFallbackWaveform(trimmed, 42),
+        waveform: buildFallbackWaveform(trimmed, WAVEFORM_BAR_COUNT),
         fileExt: 'mp3',
       };
 
@@ -2342,12 +2375,12 @@ export default function App() {
         }
 
         let decodedDuration = data.durationSecEstimate ?? 0;
-        let decodedWaveform = buildFallbackWaveform(`${trimmed}:${data.fileName}`, 42);
+        let decodedWaveform = buildFallbackWaveform(`${trimmed}:${data.fileName}`, WAVEFORM_BAR_COUNT);
         try {
           const audioResp = await fetch(data.audioUrl, { signal: controller.signal });
           if (audioResp.ok) {
             const buf = await audioResp.arrayBuffer();
-            const analyzed = await analyzeAudioBufferSource(buf, 42);
+            const analyzed = await analyzeAudioBufferSource(buf, WAVEFORM_BAR_COUNT);
             if (analyzed) {
               if (analyzed.durationSec > 0) decodedDuration = analyzed.durationSec;
               if (analyzed.waveform.length > 0) decodedWaveform = analyzed.waveform;
@@ -3607,637 +3640,704 @@ export default function App() {
     [activeLang, cards, connections, showToast]
   );
 
-  const handleLoadExampleGraph = useCallback(() => {
-    const isRu = activeLang === 'ru';
-    const stamp = Date.now();
-    const groupId = `ex-group-${stamp}`;
+  const handleLoadExampleGraph = useCallback(
+    (preset: ExampleGraphPreset = 'shorts') => {
+      const isRu = activeLang === 'ru';
+      const stamp = Date.now();
+      const groupId = `ex-group-${stamp}`;
 
-    const styleId = `ex-style-${stamp}`;
-    const subtitlesId = `ex-subs-${stamp}`;
-    const splitterId = `ex-splitter-${stamp}`;
-    const duckingId = `ex-ducking-${stamp}`;
-    const xmlId = `ex-xml-${stamp}`;
+      const hasExisting = cards.length > 0;
+      const startX = hasExisting
+        ? Math.round(
+            Math.max(
+              ...cards.map((c) => c.x + getCardPreviewBox(c.format, c.cardType).width)
+            ) + 360
+          )
+        : 120;
+      const startY = hasExisting
+        ? Math.round(Math.min(...cards.map((c) => c.y)))
+        : 120;
 
-    const scene1Id = `ex-scene-0-${stamp}`;
-    const filterId = `ex-filter-${stamp}`;
-    const scene2Id = `ex-scene-1-${stamp}`;
-    const genId = `ex-gen-${stamp}`;
+      const sceneBox = getCardPreviewBox(selectedFormat, 'video');
+      const sceneW = sceneBox.width;
+      const sceneH = sceneBox.height + 42 + 72;
 
-    const seqId = `ex-seq-${stamp}`;
-    const imgPrepId = `ex-imgprep-${stamp}`;
+      const padX = 48;
+      const gapX = 410;
+      const col2StepX = Math.max(gapX, sceneW + 110);
+      const col1X = startX + padX;
+      const col2X = col1X + gapX;
+      const col3X = col2X + col2StepX;
+      const stickerRowY = startY + 54;
+      const colY = startY + 195;
 
-    // 1. Always spawn strictly on free space so existing nodes are never overlapped.
-    const hasExisting = cards.length > 0;
-    const startX = hasExisting
-      ? Math.round(
-          Math.max(
-            ...cards.map((c) => c.x + getCardPreviewBox(c.format, c.cardType).width)
-          ) + 360
-        )
-      : 120;
-    const startY = hasExisting
-      ? Math.round(Math.min(...cards.map((c) => c.y)))
-      : 120;
+      const now = formatTime();
+      const emptyUsage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
 
-    // 2. Clean 3-column layout with generous spacing (no overlapping at any aspect ratio).
-    const sceneBox = getCardPreviewBox(selectedFormat, 'video');
-    const sceneW = sceneBox.width;
-    const sceneH = sceneBox.height + 42 + 72; // header + stage + footer
+      let exampleCards: CanvasCard[] = [];
+      let exampleConnections: CanvasConnection[] = [];
+      let exampleStickers: CanvasTextSticker[] = [];
+      let exampleGroup: CanvasGroupFrame;
+      let groupW = 900;
+      let groupH = 680;
+      let toastDoneText = '';
 
-    const padX = 52;
-    const gapX = 430;
-    const gapY = 230;
-    const col2StepX = Math.max(gapX, sceneW + 110);
+      if (preset === 'trim-audio') {
+        const srcVideoId = `ex2-src-${stamp}`;
+        const duckingId = `ex2-duck-${stamp}`;
+        const trimId = `ex2-trim-${stamp}`;
+        const xmlId = `ex2-xml-${stamp}`;
 
-    const col1X = startX + padX;
-    const col2X = col1X + gapX;
-    const col3X = col2X + col2StepX;
+        const row1Y = colY;
+        const row2Y = row1Y + Math.max(sceneH + 64, 340);
+        const rightColX = col1X + Math.max(gapX, sceneW + 110);
+        const legendY = row2Y + 335;
 
-    const stickerRowY = startY + 58;
-    const colY = startY + 210;
+        groupW = rightColX + 340 + padX - startX;
+        groupH = legendY + 90 - startY;
 
-    // Column 1 Y coordinates (Sources)
-    const styleY = colY;
-    const subsY = styleY + Math.max(gapY + 80, 310);
-    const splitterY = subsY + Math.max(gapY + 120, 355);
-    const duckingY = splitterY + Math.max(gapY + 145, 375);
-    const xmlY = duckingY + Math.max(gapY + 55, 285);
-
-    // Column 2 Y coordinates (Generation & Filtering)
-    const scene1Y = colY;
-    const filterY = scene1Y + Math.max(gapY, sceneH + 72);
-    const scene2Y = filterY + Math.max(gapY + 90, 320);
-    const genY = Math.max(xmlY - 30, scene2Y + Math.max(gapY, sceneH + 80));
-
-    // Column 3 Y coordinates (Final Assembly)
-    const seqY = Math.round((scene1Y + scene2Y) / 2);
-    const imgPrepY = genY;
-
-    const col1Bottom = xmlY + 324;
-    const col2Bottom = genY + 238;
-    const col3Bottom = imgPrepY + 260;
-    const contentBottom = Math.max(col1Bottom, col2Bottom, col3Bottom);
-
-    const legendStickerY = contentBottom + 56;
-    const groupW = col3X + 320 + padX - startX;
-    const groupH = legendStickerY + 96 - startY;
-
-    const sampleChunks = isRu
-      ? [
+        exampleCards = [
           {
-            id: 'scene-0',
-            index: 0,
-            label: 'Сцена 1',
-            startSec: 0,
-            endSec: 8,
-            timecode: '00:00 – 00:08',
-            text: 'Хук: крупный заголовок «Монтаж за минуты вместо часов» на тёмном фоне с неоновым акцентом.',
+            id: srcVideoId,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col1X,
+            y: row1Y,
+            title: isRu ? 'Исходное видео' : 'Source Video',
+            summary: isRu
+              ? 'Подключите или перетащите исходный ролик'
+              : 'Drop or select source video scene',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
           },
           {
-            id: 'scene-1',
-            index: 1,
-            label: 'Сцена 2',
-            startSec: 8,
-            endSec: 16,
-            timecode: '00:08 – 00:16',
-            text: 'Демонстрация пайплайна: карточки соединяются светящимися линиями и собираются в финальный ролик.',
-          },
-        ]
-      : [
-          {
-            id: 'scene-0',
-            index: 0,
-            label: 'Scene 1',
-            startSec: 0,
-            endSec: 8,
-            timecode: '00:00 – 00:08',
-            text: 'Hook: bold kinetic title "Edit in minutes, not hours" on a dark canvas with a crisp neon accent.',
+            id: duckingId,
+            cardType: 'ducking',
+            x: col1X,
+            y: row2Y,
+            title: 'Audio Ducking',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            duckingConfig: { ...DEFAULT_DUCKING_CONFIG },
           },
           {
-            id: 'scene-1',
-            index: 1,
-            label: 'Scene 2',
-            startSec: 8,
-            endSec: 16,
-            timecode: '00:08 – 00:16',
-            text: 'Pipeline reveal: connected Blueprint nodes flow into a single final montage sequence.',
+            id: trimId,
+            cardType: 'trim',
+            x: rightColX,
+            y: row1Y,
+            title: isRu ? 'Video Trim / Speed' : 'Video Trim / Speed',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            trimConfig: { ...DEFAULT_TRIM_CONFIG, startSec: 1, endSec: 9, speed: 1.25 },
+          },
+          {
+            id: xmlId,
+            cardType: 'premiere-xml',
+            x: rightColX,
+            y: row2Y,
+            title: 'Premiere XML Cut',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            premiereXmlConfig: { ...DEFAULT_PREMIERE_XML_CONFIG },
           },
         ];
 
-    const now = formatTime();
-    const emptyUsage = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
-
-    const exampleCards: CanvasCard[] = [
-      // Column 1: Sources
-      {
-        id: styleId,
-        cardType: 'style',
-        x: col1X,
-        y: styleY,
-        title: isRu ? 'Стиль проекта' : 'Style Variables',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        styleConfig: { ...DEFAULT_STYLE_CONFIG },
-      },
-      {
-        id: subtitlesId,
-        cardType: 'subtitles',
-        x: col1X,
-        y: subsY,
-        title: isRu ? 'Стиль субтитров' : 'Subtitles Style',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        subtitlesConfig: { ...DEFAULT_SUBTITLES_CONFIG },
-      },
-      {
-        id: splitterId,
-        cardType: 'splitter',
-        x: col1X,
-        y: splitterY,
-        title: isRu ? 'Сценарий (пример)' : 'Script Splitter',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        splitterConfig: {
-          ...DEFAULT_SPLITTER_CONFIG,
-          rawText: sampleChunks.map((ch) => ch.text).join('\n\n'),
-          targetDurationSec: 8,
-          chunks: sampleChunks,
-        },
-      },
-      {
-        id: duckingId,
-        cardType: 'ducking',
-        x: col1X,
-        y: duckingY,
-        title: isRu ? 'Audio Ducking' : 'Audio Ducking',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        duckingConfig: { ...DEFAULT_DUCKING_CONFIG },
-      },
-      {
-        id: xmlId,
-        cardType: 'premiere-xml',
-        x: col1X,
-        y: xmlY,
-        title: isRu ? 'Premiere XML Cut' : 'Premiere XML Cut',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        premiereXmlConfig: { ...DEFAULT_PREMIERE_XML_CONFIG },
-      },
-
-      // Column 2: Generation & Filtering
-      {
-        id: scene1Id,
-        cardType: 'video',
-        videoSourceType: 'scene',
-        x: col2X,
-        y: scene1Y,
-        title: isRu ? 'Пустая сцена 1' : 'Empty Scene 1',
-        summary: tRef.current.cards.awaitingGeneration,
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-      },
-      {
-        id: filterId,
-        cardType: 'filter',
-        x: col2X,
-        y: filterY,
-        title: isRu ? 'Фильтр наследования' : 'Inheritance Filter',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        filterConfig: { ...DEFAULT_INHERITANCE_FILTER_CONFIG },
-      },
-      {
-        id: scene2Id,
-        cardType: 'video',
-        videoSourceType: 'scene',
-        x: col2X,
-        y: scene2Y,
-        title: isRu ? 'Пустая сцена 2' : 'Empty Scene 2',
-        summary: tRef.current.cards.awaitingGeneration,
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-      },
-      {
-        id: genId,
-        cardType: 'generator',
-        x: col2X,
-        y: genY,
-        title: isRu ? 'Generator (Изображение)' : 'Generator (Image)',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        generatorConfig: {
-          ...DEFAULT_GENERATOR_CONFIG,
-          mode: 'image',
-        },
-      },
-
-      // Column 3: Final Assembly
-      {
-        id: seqId,
-        cardType: 'sequence',
-        x: col3X,
-        y: seqY,
-        title: isRu ? 'Sequence (Сборка MP4)' : 'Sequence (Final MP4)',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG },
-      },
-      {
-        id: imgPrepId,
-        cardType: 'image-prep',
-        x: col3X,
-        y: imgPrepY,
-        title: isRu ? 'Image Prep (Ассет)' : 'Image Prep (Asset)',
-        summary: '',
-        version: 1,
-        format: selectedFormat,
-        status: 'ready',
-        costRub: 0,
-        usage: emptyUsage,
-        modelId: '',
-        modelLabel: '',
-        createdAt: now,
-        imagePrepConfig: { ...DEFAULT_IMAGE_PREP_CONFIG },
-      },
-    ];
-
-    const exampleConnections: CanvasConnection[] = [
-      // Style Variables -> Scene 1 (yellow data)
-      {
-        id: `ex-c-style-${stamp}`,
-        fromCardId: styleId,
-        fromSide: 'right',
-        fromPinId: 'style-out',
-        toCardId: scene1Id,
-        toSide: 'left',
-        color: 'yellow',
-        pinType: 'data',
-        label: isRu ? 'Стиль' : 'Style',
-      },
-      // Subtitles Style -> Scene 1 (yellow data)
-      {
-        id: `ex-c-subs-${stamp}`,
-        fromCardId: subtitlesId,
-        fromSide: 'right',
-        fromPinId: 'subtitles-out',
-        toCardId: scene1Id,
-        toSide: 'left',
-        color: 'yellow',
-        pinType: 'data',
-        label: isRu ? 'Субтитры' : 'Subtitles',
-      },
-      // Script Splitter Scene 0 -> Scene 1 (yellow data)
-      {
-        id: `ex-c-split0-${stamp}`,
-        fromCardId: splitterId,
-        fromSide: 'right',
-        fromPinId: 'scene-0',
-        toCardId: scene1Id,
-        toSide: 'left',
-        color: 'yellow',
-        pinType: 'data',
-        label: isRu ? 'Сцена 1' : 'Scene 1',
-      },
-      // Script Splitter Scene 1 -> Scene 2 (yellow data)
-      {
-        id: `ex-c-split1-${stamp}`,
-        fromCardId: splitterId,
-        fromSide: 'right',
-        fromPinId: 'scene-1',
-        toCardId: scene2Id,
-        toSide: 'left',
-        color: 'yellow',
-        pinType: 'data',
-        label: isRu ? 'Сцена 2' : 'Scene 2',
-      },
-      // Scene 1 -> Inheritance Filter -> Scene 2 (white exec inheritance chain)
-      {
-        id: `ex-c-s1-flt-${stamp}`,
-        fromCardId: scene1Id,
-        fromSide: 'right',
-        toCardId: filterId,
-        toSide: 'left',
-        color: 'white',
-        pinType: 'exec',
-        label: isRu ? 'Наследование' : 'Inherit',
-      },
-      {
-        id: `ex-c-flt-s2-${stamp}`,
-        fromCardId: filterId,
-        fromSide: 'right',
-        toCardId: scene2Id,
-        toSide: 'left',
-        color: 'white',
-        pinType: 'exec',
-        label: isRu ? 'Фильтр' : 'Filtered',
-      },
-      // Scene 1 & Scene 2 -> Sequence Then 0 / Then 1 (white exec)
-      {
-        id: `ex-c-seq0-${stamp}`,
-        fromCardId: scene1Id,
-        fromSide: 'right',
-        toCardId: seqId,
-        toSide: 'left',
-        toPinId: 'then-0',
-        color: 'white',
-        pinType: 'exec',
-        label: 'Then 0',
-      },
-      {
-        id: `ex-c-seq1-${stamp}`,
-        fromCardId: scene2Id,
-        fromSide: 'right',
-        toCardId: seqId,
-        toSide: 'left',
-        toPinId: 'then-1',
-        color: 'white',
-        pinType: 'exec',
-        label: 'Then 1',
-      },
-      // Audio Ducking -> Sequence Global Audio (orange audio)
-      {
-        id: `ex-c-duck-seq-${stamp}`,
-        fromCardId: duckingId,
-        fromSide: 'right',
-        toCardId: seqId,
-        toSide: 'left',
-        toPinId: 'audio-global',
-        color: 'orange',
-        pinType: 'audio',
-        label: isRu ? 'Общий звук' : 'Global Audio',
-      },
-      // Generator (Image) -> Image Prep (purple image)
-      {
-        id: `ex-c-gen-prep-${stamp}`,
-        fromCardId: genId,
-        fromSide: 'right',
-        toCardId: imgPrepId,
-        toSide: 'left',
-        color: 'purple',
-        pinType: 'image',
-        label: isRu ? 'Изображение' : 'Image',
-      },
-    ];
-
-    const exampleGroup: CanvasGroupFrame = {
-      id: groupId,
-      x: startX,
-      y: startY,
-      width: groupW,
-      height: groupH,
-      title: isRu ? 'Пример: Полный цикл сборки' : 'Example: Full Production Pipeline',
-      color: 'blue',
-    };
-
-    const exampleStickers: CanvasTextSticker[] = isRu
-      ? [
+        exampleConnections = [
           {
-            id: `ex-note-1-${stamp}`,
-            x: col1X,
-            y: stickerRowY,
-            width: 316,
-            text: '1. Источники данных\nЗадайте общий стиль, субтитры и разбейте сценарий на куски. Audio Ducking приглушит музыку под голос, а Premiere XML Cut подготовит нарезку.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'amber',
+            id: `ex2-c-src-trim-${stamp}`,
+            fromCardId: srcVideoId,
+            fromSide: 'right',
+            toCardId: trimId,
+            toSide: 'left',
+            color: 'white',
+            pinType: 'exec',
+            label: isRu ? 'Обрезка / Скорость' : 'Trim / Speed',
           },
           {
-            id: `ex-note-2-${stamp}`,
-            x: col2X,
-            y: stickerRowY,
-            width: Math.max(320, sceneW),
-            text: '2. Генерация и наследование\nПустая сцена 1 получает стиль, субтитры и кусок №1. Белый провод через Inheritance Filter передаёт контекст дальше в Сцену 2. Внизу — пример создания ассета.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'blue',
+            id: `ex2-c-src-xml-${stamp}`,
+            fromCardId: srcVideoId,
+            fromSide: 'right',
+            toCardId: xmlId,
+            toSide: 'left',
+            toPinId: 'xml-video-in',
+            color: 'white',
+            pinType: 'exec',
+            label: isRu ? 'Видеоисточник' : 'Video Source',
           },
           {
-            id: `ex-note-3-${stamp}`,
-            x: col3X,
-            y: stickerRowY,
-            width: 320,
-            text: '3. Финальная сборка\nПодключите сцены в Then 0, Then 1... и нажмите «⚡ Generate Chain» на ноде Sequence, затем «Render Sequence» для готового MP4. Image Prep обрабатывает картинки.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'emerald',
-          },
-          {
-            id: `ex-note-4-${stamp}`,
-            x: col1X,
-            y: legendStickerY,
-            width: col3X + 320 - col1X,
-            text: 'Цвета пинов:   ⚪ Белый — Exec / цепочка и наследование   ·   🟡 Жёлтый — стиль, субтитры и текст сценария   ·   🟠 Оранжевый — аудио и дакинг   ·   🟣 Фиолетовый — изображения и кадры',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'slate',
-          },
-        ]
-      : [
-          {
-            id: `ex-note-1-${stamp}`,
-            x: col1X,
-            y: stickerRowY,
-            width: 316,
-            text: '1. Sources\nSet global Style, Subtitles, and split your script into scene chunks. Audio Ducking lowers music under voice; Premiere XML Cut prepares timeline cuts.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'amber',
-          },
-          {
-            id: `ex-note-2-${stamp}`,
-            x: col2X,
-            y: stickerRowY,
-            width: Math.max(320, sceneW),
-            text: '2. Generation & Filtering\nEmpty Scene 1 receives Style, Subtitles, and Chunk 1. The white wire through Inheritance Filter passes context to Scene 2. Generator below creates image assets.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'blue',
-          },
-          {
-            id: `ex-note-3-${stamp}`,
-            x: col3X,
-            y: stickerRowY,
-            width: 320,
-            text: '3. Final Assembly\nWire scenes into Then 0, Then 1..., click "⚡ Generate Chain" on Sequence, then "Render Sequence" for the final MP4. Image Prep styles generated images.',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'emerald',
-          },
-          {
-            id: `ex-note-4-${stamp}`,
-            x: col1X,
-            y: legendStickerY,
-            width: col3X + 320 - col1X,
-            text: 'Pin colors:   ⚪ White — Exec / sequence & inheritance   ·   🟡 Yellow — Style, subtitles & script data   ·   🟠 Orange — Audio & ducking   ·   🟣 Purple — Images & visual assets',
-            font: 'sans',
-            size: 'sm',
-            style: 'glass',
-            color: 'slate',
+            id: `ex2-c-duck-xml-${stamp}`,
+            fromCardId: duckingId,
+            fromSide: 'right',
+            toCardId: xmlId,
+            toSide: 'left',
+            toPinId: 'xml-audio-in',
+            color: 'orange',
+            pinType: 'audio',
+            label: isRu ? 'Аудио-микс' : 'Audio Mix',
           },
         ];
 
-    const undoSnap = cloneCanvasSnapshot({
-      cards,
-      connections,
-      textStickers,
-      groupFrames,
-    });
-    const prevUndo = undoStacksRef.current[activeCanvasId] ?? [];
-    undoStacksRef.current[activeCanvasId] = [
-      ...prevUndo.slice(-(MAX_UNDO_STEPS - 1)),
-      undoSnap,
-    ];
-    redoStacksRef.current[activeCanvasId] = [];
-    setGroupFrames((prev) => [...prev, exampleGroup]);
-    setTextStickers((prev) => [
-      ...prev,
-      ...exampleStickers.map((s) => ({ ...s, groupId })),
-    ]);
-    setCards((prev) => [
-      ...prev,
-      ...exampleCards.map((c) => ({ ...c, groupId })),
-    ]);
-    setConnections((prev) => [...prev, ...exampleConnections]);
-    setQuickStartOpen(false);
+        exampleGroup = {
+          id: groupId,
+          x: startX,
+          y: startY,
+          width: groupW,
+          height: groupH,
+          title: isRu ? 'Пример 2: Нарезка и звук' : 'Example 2: Trim & Audio',
+          color: 'emerald',
+        };
 
-    // 3. Smoothly pan & zoom the camera to frame the entire example pipeline.
-    const rect = containerRef.current?.getBoundingClientRect();
-    const viewW = rect?.width ?? windowWidth;
-    const viewH = rect?.height ?? 800;
-    const safeLeft = Math.min(chatOverlayWidthPx, Math.max(0, viewW - 240));
-    const safeRight = Math.min(libraryOverlayWidthPx, Math.max(0, viewW - safeLeft - 200));
-    const availW = Math.max(240, viewW - safeLeft - safeRight);
+        exampleStickers = isRu
+          ? [
+              {
+                id: `ex2-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: Math.max(320, sceneW),
+                text: '1. Исходники (Видео и Дакинг)\nПеретащите видео в верхнюю ноду или сгенерируйте сцену. В Audio Ducking можно подключить голос и музыку для приглушения фона.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `ex2-n2-${stamp}`,
+                x: rightColX,
+                y: stickerRowY,
+                width: 320,
+                text: '2. Тримминг и Premiere XML\nVideo Trim задаёт фрагмент и скорость ролика, а Premiere XML Cut автоматически вырезает тишину в .xml таймлайн.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+              {
+                id: `ex2-n3-${stamp}`,
+                x: col1X,
+                y: legendY,
+                width: rightColX + 320 - col1X,
+                text: 'Провода:  🩵 Пунктир — наследование видеопотока  ·  🟠 Оранжевый — аудиодорожки и дакинг',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'slate',
+              },
+            ]
+          : [
+              {
+                id: `ex2-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: Math.max(320, sceneW),
+                text: '1. Media & Audio Ducking\nDrop a video into Source Video or generate a scene. Wire Voice and Music into Audio Ducking to auto-attenuate background tracks.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `ex2-n2-${stamp}`,
+                x: rightColX,
+                y: stickerRowY,
+                width: 320,
+                text: '2. Trim & Premiere XML Cut\nVideo Trim / Speed defines start/end seconds and speed; Premiere XML Cut strips pauses into a ready FCP7 .xml timeline.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+              {
+                id: `ex2-n3-${stamp}`,
+                x: col1X,
+                y: legendY,
+                width: rightColX + 320 - col1X,
+                text: 'Wires:  🩵 Dashed Cyan — Video context inheritance  ·  🟠 Orange — Audio & ducking routing',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'slate',
+              },
+            ];
 
-    const targetZoom = Math.min(
-      0.95,
-      Math.max(0.16, Math.min((availW - 64) / groupW, (viewH - 64) / groupH))
-    );
-    const targetX = safeLeft + (availW - groupW * targetZoom) / 2 - startX * targetZoom;
-    const targetY = (viewH - groupH * targetZoom) / 2 - startY * targetZoom;
-
-    if (cameraAnimRef.current !== null) {
-      window.cancelAnimationFrame(cameraAnimRef.current);
-      cameraAnimRef.current = null;
-    }
-    const fromX = camera.x;
-    const fromY = camera.y;
-    const fromZoom = camera.zoom;
-    const startedAt = performance.now();
-    const durationMs = 520;
-
-    const animateCamera = (nowMs: number) => {
-      const tNorm = Math.min(1, (nowMs - startedAt) / durationMs);
-      const eased = 1 - Math.pow(1 - tNorm, 3);
-      setCamera({
-        x: fromX + (targetX - fromX) * eased,
-        y: fromY + (targetY - fromY) * eased,
-        zoom: fromZoom + (targetZoom - fromZoom) * eased,
-      });
-      if (tNorm < 1) {
-        cameraAnimRef.current = window.requestAnimationFrame(animateCamera);
+        toastDoneText = isRu
+          ? 'Пример «Нарезка и звук» добавлен на холст.'
+          : 'Trim & Audio example added to canvas.';
       } else {
+        // Preset 1: Quick Shorts pipeline
+        const styleId = `ex1-style-${stamp}`;
+        const subtitlesId = `ex1-subs-${stamp}`;
+        const splitterId = `ex1-split-${stamp}`;
+        const scene1Id = `ex1-s1-${stamp}`;
+        const scene2Id = `ex1-s2-${stamp}`;
+        const seqId = `ex1-seq-${stamp}`;
+
+        const styleY = colY;
+        const subsY = styleY + 295;
+        const splitterY = subsY + 345;
+
+        const scene1Y = colY;
+        const scene2Y = scene1Y + Math.max(sceneH + 64, 340);
+        const seqY = Math.round((scene1Y + scene2Y) / 2);
+
+        const col1Bottom = splitterY + 370;
+        const col2Bottom = scene2Y + sceneH + 30;
+        const contentBottom = Math.max(col1Bottom, col2Bottom);
+        const legendY = contentBottom + 44;
+
+        groupW = col3X + 330 + padX - startX;
+        groupH = legendY + 90 - startY;
+
+        const sampleChunks = isRu
+          ? [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Сцена 1',
+                startSec: 0,
+                endSec: 8,
+                timecode: '00:00 – 00:08',
+                text: 'Хук: крупный заголовок «Монтаж за минуты вместо часов» на тёмном фоне с неоновым акцентом.',
+              },
+              {
+                id: 'scene-1',
+                index: 1,
+                label: 'Сцена 2',
+                startSec: 8,
+                endSec: 16,
+                timecode: '00:08 – 00:16',
+                text: 'Демонстрация пайплайна: карточки соединяются светящимися линиями и собираются в финальный ролик.',
+              },
+            ]
+          : [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Scene 1',
+                startSec: 0,
+                endSec: 8,
+                timecode: '00:00 – 00:08',
+                text: 'Hook: bold kinetic title "Edit in minutes, not hours" on a dark canvas with a crisp neon accent.',
+              },
+              {
+                id: 'scene-1',
+                index: 1,
+                label: 'Scene 2',
+                startSec: 8,
+                endSec: 16,
+                timecode: '00:08 – 00:16',
+                text: 'Pipeline reveal: connected Blueprint nodes flow into a single final montage sequence.',
+              },
+            ];
+
+        exampleCards = [
+          {
+            id: styleId,
+            cardType: 'style',
+            x: col1X,
+            y: styleY,
+            title: isRu ? 'Стиль проекта' : 'Style Variables',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            styleConfig: { ...DEFAULT_STYLE_CONFIG },
+          },
+          {
+            id: subtitlesId,
+            cardType: 'subtitles',
+            x: col1X,
+            y: subsY,
+            title: isRu ? 'Стиль субтитров' : 'Subtitles Style',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            subtitlesConfig: { ...DEFAULT_SUBTITLES_CONFIG },
+          },
+          {
+            id: splitterId,
+            cardType: 'splitter',
+            x: col1X,
+            y: splitterY,
+            title: isRu ? 'Сценарий (Shorts)' : 'Script Splitter',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            splitterConfig: {
+              ...DEFAULT_SPLITTER_CONFIG,
+              rawText: sampleChunks.map((ch) => ch.text).join('\n\n'),
+              targetDurationSec: 8,
+              chunks: sampleChunks,
+            },
+          },
+          {
+            id: scene1Id,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col2X,
+            y: scene1Y,
+            title: isRu ? 'Пустая сцена 1' : 'Empty Scene 1',
+            summary: tRef.current.cards.awaitingGeneration,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: scene2Id,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col2X,
+            y: scene2Y,
+            title: isRu ? 'Пустая сцена 2' : 'Empty Scene 2',
+            summary: tRef.current.cards.awaitingGeneration,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: seqId,
+            cardType: 'sequence',
+            x: col3X,
+            y: seqY,
+            title: isRu ? 'Sequence (Сборка MP4)' : 'Sequence (Final MP4)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG },
+          },
+        ];
+
+        exampleConnections = [
+          {
+            id: `ex1-c-style-${stamp}`,
+            fromCardId: styleId,
+            fromSide: 'right',
+            fromPinId: 'style-out',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Стиль' : 'Style',
+          },
+          {
+            id: `ex1-c-subs-${stamp}`,
+            fromCardId: subtitlesId,
+            fromSide: 'right',
+            fromPinId: 'subtitles-out',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Субтитры' : 'Subtitles',
+          },
+          {
+            id: `ex1-c-split0-${stamp}`,
+            fromCardId: splitterId,
+            fromSide: 'right',
+            fromPinId: 'scene-0',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Сцена 1' : 'Scene 1',
+          },
+          {
+            id: `ex1-c-split1-${stamp}`,
+            fromCardId: splitterId,
+            fromSide: 'right',
+            fromPinId: 'scene-1',
+            toCardId: scene2Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Сцена 2' : 'Scene 2',
+          },
+          {
+            id: `ex1-c-inherit-${stamp}`,
+            fromCardId: scene1Id,
+            fromSide: 'right',
+            toCardId: scene2Id,
+            toSide: 'left',
+            color: 'white',
+            pinType: 'exec',
+            label: isRu ? 'Наследование' : 'Inherit',
+          },
+          {
+            id: `ex1-c-seq0-${stamp}`,
+            fromCardId: scene1Id,
+            fromSide: 'right',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'then-0',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Then 0',
+          },
+          {
+            id: `ex1-c-seq1-${stamp}`,
+            fromCardId: scene2Id,
+            fromSide: 'right',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'then-1',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Then 1',
+          },
+        ];
+
+        exampleGroup = {
+          id: groupId,
+          x: startX,
+          y: startY,
+          width: groupW,
+          height: groupH,
+          title: isRu ? 'Пример 1: Быстрый Shorts' : 'Example 1: Quick Shorts',
+          color: 'blue',
+        };
+
+        exampleStickers = isRu
+          ? [
+              {
+                id: `ex1-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 316,
+                text: '1. Токены и текст\nStyle Variables и Subtitles задают общий дизайн и субтитры. Script Splitter режет текст на сцены.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `ex1-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: Math.max(320, sceneW),
+                text: '2. Цепочка сцен\nСцена 1 передаёт стиль и субтитры в Сцену 2 по пунктирному голубому проводу наследования.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `ex1-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: 320,
+                text: '3. Сборка MP4\nБелые провода подают сцены в Sequence (Then 0, Then 1). Нажмите «⚡ Generate Chain», а затем «Render Sequence».',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+              {
+                id: `ex1-n4-${stamp}`,
+                x: col1X,
+                y: legendY,
+                width: col3X + 320 - col1X,
+                text: 'Провода:  ⚪ Сплошной белый — Sequence (Then 0..N)  ·  🩵 Пунктир — наследование  ·  🟡 Жёлтый — стиль, субтитры и куски текста',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'slate',
+              },
+            ]
+          : [
+              {
+                id: `ex1-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 316,
+                text: '1. Tokens & Script\nStyle Variables and Subtitles lock global styling. Script Splitter breaks your script into timed chunks.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `ex1-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: Math.max(320, sceneW),
+                text: '2. Scene Inheritance\nEmpty Scene 1 inherits Style & Subtitles and passes context to Empty Scene 2 via the dashed cyan inheritance wire.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `ex1-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: 320,
+                text: '3. Final MP4 Assembly\nSolid white wires queue scenes into Sequence (Then 0, Then 1). Click "⚡ Generate Chain", then "Render Sequence".',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+              {
+                id: `ex1-n4-${stamp}`,
+                x: col1X,
+                y: legendY,
+                width: col3X + 320 - col1X,
+                text: 'Wires:  ⚪ Solid White — Sequence Flow  ·  🩵 Dashed Cyan — Context Inheritance  ·  🟡 Yellow — Style, subtitles & script data',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'slate',
+              },
+            ];
+
+        toastDoneText = isRu
+          ? 'Пример «Быстрый Shorts» добавлен — нажмите «⚡ Generate Chain» на ноде Sequence.'
+          : 'Quick Shorts example added — click "⚡ Generate Chain" on the Sequence node.';
+      }
+
+      const undoSnap = cloneCanvasSnapshot({
+        cards,
+        connections,
+        textStickers,
+        groupFrames,
+      });
+      const prevUndo = undoStacksRef.current[activeCanvasId] ?? [];
+      undoStacksRef.current[activeCanvasId] = [
+        ...prevUndo.slice(-(MAX_UNDO_STEPS - 1)),
+        undoSnap,
+      ];
+      redoStacksRef.current[activeCanvasId] = [];
+      setGroupFrames((prev) => [...prev, exampleGroup]);
+      setTextStickers((prev) => [
+        ...prev,
+        ...exampleStickers.map((s) => ({ ...s, groupId })),
+      ]);
+      setCards((prev) => [
+        ...prev,
+        ...exampleCards.map((c) => ({ ...c, groupId })),
+      ]);
+      setConnections((prev) => [...prev, ...exampleConnections]);
+      setQuickStartOpen(false);
+
+      // Smoothly pan & zoom camera to frame the entire spawned example group.
+      const rect = containerRef.current?.getBoundingClientRect();
+      const viewW = rect?.width ?? windowWidth;
+      const viewH = rect?.height ?? 800;
+      const safeLeft = Math.min(chatOverlayWidthPx, Math.max(0, viewW - 240));
+      const safeRight = Math.min(libraryOverlayWidthPx, Math.max(0, viewW - safeLeft - 200));
+      const availW = Math.max(240, viewW - safeLeft - safeRight);
+
+      const targetZoom = Math.min(
+        0.95,
+        Math.max(0.16, Math.min((availW - 64) / groupW, (viewH - 64) / groupH))
+      );
+      const targetX = safeLeft + (availW - groupW * targetZoom) / 2 - startX * targetZoom;
+      const targetY = (viewH - groupH * targetZoom) / 2 - startY * targetZoom;
+
+      if (cameraAnimRef.current !== null) {
+        window.cancelAnimationFrame(cameraAnimRef.current);
         cameraAnimRef.current = null;
       }
-    };
-    cameraAnimRef.current = window.requestAnimationFrame(animateCamera);
+      const fromX = camera.x;
+      const fromY = camera.y;
+      const fromZoom = camera.zoom;
+      const startedAt = performance.now();
+      const durationMs = 520;
 
-    showToast(
-      isRu
-        ? 'Учебная схема добавлена — нажмите «⚡ Generate Chain» на ноде Sequence.'
-        : 'Example pipeline added — click "⚡ Generate Chain" on the Sequence node.'
-    );
-  }, [
-    activeCanvasId,
-    activeLang,
-    camera.x,
-    camera.y,
-    camera.zoom,
-    cards,
-    chatOverlayWidthPx,
-    connections,
-    groupFrames,
-    libraryOverlayWidthPx,
-    selectedFormat,
-    showToast,
-    textStickers,
-    windowWidth,
-  ]);
+      const animateCamera = (nowMs: number) => {
+        const tNorm = Math.min(1, (nowMs - startedAt) / durationMs);
+        const eased = 1 - Math.pow(1 - tNorm, 3);
+        setCamera({
+          x: fromX + (targetX - fromX) * eased,
+          y: fromY + (targetY - fromY) * eased,
+          zoom: fromZoom + (targetZoom - fromZoom) * eased,
+        });
+        if (tNorm < 1) {
+          cameraAnimRef.current = window.requestAnimationFrame(animateCamera);
+        } else {
+          cameraAnimRef.current = null;
+        }
+      };
+      cameraAnimRef.current = window.requestAnimationFrame(animateCamera);
+
+      showToast(toastDoneText);
+    },
+    [
+      activeCanvasId,
+      activeLang,
+      camera.x,
+      camera.y,
+      camera.zoom,
+      cards,
+      chatOverlayWidthPx,
+      connections,
+      groupFrames,
+      libraryOverlayWidthPx,
+      selectedFormat,
+      showToast,
+      textStickers,
+      windowWidth,
+    ]
+  );
 
   const handleCancelRender = useCallback(
     (cardId: string) => {
@@ -4784,9 +4884,35 @@ export default function App() {
         );
       }
       setAttachedAudioIds([]);
-      setSelectedForEditId((prev) => (prev === cardId ? null : cardId));
+      setSelectedForEditId((prev) => {
+        const nextId = prev === cardId ? null : cardId;
+        if (
+          nextId &&
+          (target.cardType === 'video' ||
+            (target.cardType === 'generator' &&
+              target.generatorConfig?.mode !== 'image' &&
+              target.generatorConfig?.mode !== 'markdown'))
+        ) {
+          setSelectedFormat(target.format);
+        }
+        return nextId;
+      });
     },
     [cards]
+  );
+
+  const handleChangeCardFormat = useCallback(
+    (cardId: string, nextFormat: SceneFormat) => {
+      pushUndoSnapshot();
+      setCards((prev) =>
+        prev.map((c) => (c.id === cardId && c.format !== nextFormat ? { ...c, format: nextFormat } : c))
+      );
+      if (selectedForEditId === cardId) {
+        setSelectedFormat(nextFormat);
+      }
+      showToast(tRef.current.toasts.formatChanged(nextFormat));
+    },
+    [pushUndoSnapshot, selectedForEditId, showToast]
   );
 
   const handleDeleteConnections = useCallback(
@@ -4859,6 +4985,98 @@ export default function App() {
           color: defaultColor,
         },
       ]);
+
+      // Live <img src> swap when wiring a purple image pin into an already-generated scene
+      if (pinType === 'image') {
+        const fromCard = cardMap.get(conn.fromCardId);
+        const toCard = cardMap.get(conn.toCardId);
+        const imageCard =
+          fromCard && fromCard.cardType === 'file'
+            ? fromCard
+            : toCard && toCard.cardType === 'file'
+              ? toCard
+              : undefined;
+        const sceneCard =
+          toCard && toCard.cardType === 'video' && toCard.videoSourceType !== 'media-video' && toCard.code
+            ? toCard
+            : fromCard &&
+                fromCard.cardType === 'video' &&
+                fromCard.videoSourceType !== 'media-video' &&
+                fromCard.code
+              ? fromCard
+              : undefined;
+
+        if (imageCard && sceneCard && sceneCard.code) {
+          const newImgUrl = imageCard.diskPath
+            ? `/api/media?path=${encodeURIComponent(imageCard.diskPath)}`
+            : imageCard.workspaceRelPath
+              ? `/api/media?path=${encodeURIComponent(imageCard.workspaceRelPath)}`
+              : imageCard.previewImageUrl || '';
+          if (newImgUrl) {
+            const stripStem = (raw: string) =>
+              raw
+                .split('?')[0]
+                .replace(/^.*[\\/]/, '')
+                .replace(/\.[^.]+$/, '')
+                .replace(/(?:[_-]\d{10,}(?:_\d+)?|_\d{1,3})$/, '')
+                .toLowerCase();
+
+            const targetStem = stripStem(
+              imageCard.fileName || imageCard.workspaceRelPath || imageCard.title || ''
+            );
+
+            // Preserve URLs/stems belonging to other already-wired images on this scene
+            const otherConnectedUrls = new Set<string>();
+            const otherConnectedStems = new Set<string>();
+            for (const c of connections) {
+              if (resolveConnectionPinType(c, cardMap) !== 'image') continue;
+              const peerId =
+                c.toCardId === sceneCard.id
+                  ? c.fromCardId
+                  : c.fromCardId === sceneCard.id
+                    ? c.toCardId
+                    : '';
+              if (!peerId || peerId === imageCard.id) continue;
+              const peer = cardMap.get(peerId);
+              if (!peer) continue;
+              if (peer.diskPath) otherConnectedUrls.add(`/api/media?path=${encodeURIComponent(peer.diskPath)}`);
+              if (peer.previewImageUrl) otherConnectedUrls.add(peer.previewImageUrl);
+              const peerStem = stripStem(peer.fileName || peer.title || '');
+              if (peerStem) otherConnectedStems.add(peerStem);
+            }
+
+            let swapped = false;
+            const nextCode = sceneCard.code.replace(
+              /(<img\b[^>]*\bsrc\s*=\s*)(["'])([^"']+)\2([^>]*>)/gi,
+              (full, prefix: string, quote: string, srcVal: string, suffix: string) => {
+                if (otherConnectedUrls.has(srcVal)) return full;
+                const srcStem = stripStem(
+                  srcVal.includes('path=')
+                    ? decodeURIComponent(srcVal.split('path=')[1] || '')
+                    : srcVal
+                );
+                if (srcStem && otherConnectedStems.has(srcStem) && srcStem !== targetStem) {
+                  return full;
+                }
+                const looksLocalMedia =
+                  /\/api\/(?:media|images|files)|^data:image\//i.test(srcVal) ||
+                  (Boolean(targetStem) && srcStem === targetStem);
+                if (looksLocalMedia) {
+                  swapped = true;
+                  return `${prefix}${quote}${newImgUrl}${quote}${suffix}`;
+                }
+                return full;
+              }
+            );
+
+            if (swapped && nextCode !== sceneCard.code) {
+              setCards((prev) =>
+                prev.map((c) => (c.id === sceneCard.id ? { ...c, code: nextCode } : c))
+              );
+            }
+          }
+        }
+      }
     },
     [cards, connections, pushUndoSnapshot]
   );
@@ -5411,18 +5629,23 @@ export default function App() {
   }, []);
 
   const handleRenameCard = useCallback(
-    (cardId: string, rawName: string) => {
+    async (cardId: string, rawName: string) => {
       const trimmed = rawName.trim();
-      const nextName = trimmed || undefined;
       const target = cards.find((c) => c.id === cardId);
-      const prevCustom = target?.customName?.trim() || '';
-      const autoLabel = target?.cardType === 'audio' ? buildAudioLabelMap(cards).get(cardId) || 'Аудио' : '';
+      if (!target) return;
 
-      setCards((prev) =>
-        prev.map((c) => (c.id === cardId ? { ...c, customName: nextName } : c))
-      );
+      const prevCustom = target.customName?.trim() || '';
+      const autoLabel =
+        target.cardType === 'audio' ? buildAudioLabelMap(cards).get(cardId) || 'Аудио' : '';
 
-      if (target && target.cardType === 'audio') {
+      const isDiskBacked = Boolean(target.diskPath || target.workspaceRelPath);
+
+      if (!isDiskBacked) {
+        if (target.cardType !== 'audio') return;
+        const nextName = trimmed || undefined;
+        setCards((prev) =>
+          prev.map((c) => (c.id === cardId ? { ...c, customName: nextName } : c))
+        );
         setConnections((conns) =>
           conns.map((conn) => {
             if (conn.pinType !== 'audio') return conn;
@@ -5440,9 +5663,160 @@ export default function App() {
             return conn;
           })
         );
+        return;
+      }
+
+      if (!trimmed) return;
+      const currentStem = (target.fileName || target.title || '').replace(/\.[^.]+$/, '');
+      if (trimmed === currentStem && (target.customName || '') === trimmed) {
+        return;
+      }
+
+      try {
+        const resp = await fetch('/api/rename-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            diskPath: target.diskPath,
+            workspaceRelPath: target.workspaceRelPath,
+            newName: trimmed,
+            workspaceFolderPath: workspaceFolderPath || undefined,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          fileName?: string;
+          fileExt?: string;
+          diskPath?: string;
+          prevDiskPath?: string;
+          prevFileName?: string;
+          workspaceRelPath?: string;
+          url?: string;
+          mediaUrl?: string;
+          error?: string;
+        };
+
+        if (!resp.ok || !data.ok || !data.fileName || !data.diskPath) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+
+        const nextFileName = data.fileName;
+        const nextDiskPath = data.diskPath;
+        const prevDiskPath = data.prevDiskPath || target.diskPath || '';
+        const prevFileName = data.prevFileName || target.fileName || '';
+        const nextUrl = data.url || `/api/media?path=${encodeURIComponent(nextDiskPath)}`;
+        const nextMediaUrl = data.mediaUrl || `/api/media?path=${encodeURIComponent(nextDiskPath)}`;
+
+        // Collect all old URLs/paths belonging to this file so connected scene HTML updates cleanly
+        const oldStrings: Array<[string, string]> = [];
+        if (prevDiskPath) {
+          oldStrings.push([
+            `/api/media?path=${encodeURIComponent(prevDiskPath)}`,
+            `/api/media?path=${encodeURIComponent(nextDiskPath)}`,
+          ]);
+          oldStrings.push([prevDiskPath, nextDiskPath]);
+        }
+        if (target.previewImageUrl && !target.previewImageUrl.startsWith('data:')) {
+          oldStrings.push([target.previewImageUrl, nextMediaUrl]);
+        }
+        if (target.mediaUrl && !target.mediaUrl.startsWith('data:')) {
+          oldStrings.push([target.mediaUrl, nextMediaUrl]);
+        }
+        if (target.audioUrl && !target.audioUrl.startsWith('data:')) {
+          oldStrings.push([target.audioUrl, nextUrl]);
+        }
+        if (prevFileName) {
+          const oldEnc = encodeURIComponent(prevFileName);
+          const newEnc = encodeURIComponent(nextFileName);
+          for (const prefix of ['/api/images/', '/api/renders/', '/api/audio/', '/api/files/']) {
+            oldStrings.push([`${prefix}${oldEnc}`, `${prefix}${newEnc}`]);
+          }
+        }
+
+        const rewriteHtmlRefs = (code: string): string => {
+          let updated = code;
+          for (const [fromStr, toStr] of oldStrings) {
+            if (fromStr && updated.includes(fromStr)) {
+              updated = updated.split(fromStr).join(toStr);
+            }
+          }
+          return updated;
+        };
+
+        setCards((prev) =>
+          prev.map((c) => {
+            if (c.id === cardId) {
+              return {
+                ...c,
+                customName: trimmed,
+                title: nextFileName,
+                fileName: nextFileName,
+                fileExt: data.fileExt || c.fileExt,
+                diskPath: nextDiskPath,
+                workspaceRelPath: data.workspaceRelPath ?? c.workspaceRelPath,
+                audioUrl:
+                  c.cardType === 'audio' && c.audioUrl && !c.audioUrl.startsWith('data:')
+                    ? nextUrl
+                    : c.audioUrl,
+                mediaUrl:
+                  c.cardType === 'video' && c.videoSourceType === 'media-video'
+                    ? nextMediaUrl
+                    : c.mediaUrl && !c.mediaUrl.startsWith('data:')
+                      ? nextMediaUrl
+                      : c.mediaUrl,
+                previewImageUrl:
+                  c.previewImageUrl && !c.previewImageUrl.startsWith('data:')
+                    ? nextMediaUrl
+                    : c.previewImageUrl,
+              };
+            }
+            let nextCard = c;
+            if (prevDiskPath && c.attachedAudioPath === prevDiskPath) {
+              nextCard = { ...nextCard, attachedAudioPath: nextDiskPath };
+            }
+            if (c.code) {
+              const rewritten = rewriteHtmlRefs(c.code);
+              if (rewritten !== c.code) {
+                nextCard = { ...nextCard, code: rewritten };
+              }
+            }
+            return nextCard;
+          })
+        );
+
+        setConnections((conns) =>
+          conns.map((conn) => {
+            if (conn.fromCardId !== cardId && conn.toCardId !== cardId) return conn;
+            const currentLabel = (conn.label || '').trim();
+            if (conn.pinType === 'audio') {
+              if (
+                !currentLabel ||
+                currentLabel === 'Аудио' ||
+                currentLabel === 'Звук' ||
+                currentLabel === autoLabel ||
+                (prevCustom && currentLabel === prevCustom) ||
+                (prevFileName && currentLabel === prevFileName)
+              ) {
+                return { ...conn, label: trimmed };
+              }
+            } else if (
+              currentLabel &&
+              ((prevCustom && currentLabel === prevCustom) ||
+                (prevFileName && currentLabel === prevFileName))
+            ) {
+              return { ...conn, label: nextFileName };
+            }
+            return conn;
+          })
+        );
+
+        showToast(tRef.current.toasts.fileRenamed(nextFileName));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error';
+        showToast(tRef.current.toasts.fileRenameError(msg));
       }
     },
-    [cards]
+    [cards, showToast, workspaceFolderPath]
   );
 
   const handleUpdateCardCode = useCallback((cardId: string, newCode: string) => {
@@ -5642,7 +6016,7 @@ export default function App() {
         <main className="absolute inset-0 z-0">
           <button
             type="button"
-            onClick={() => setIsChatCollapsed(false)}
+            onClick={handleExpandChat}
             aria-hidden={!isChatCollapsed}
             tabIndex={isChatCollapsed ? 0 : -1}
             title={t.canvas.expandChatTooltip}
@@ -5655,132 +6029,142 @@ export default function App() {
           >
             <PanelLeftOpen className="h-4 w-4" />
           </button>
-          <div
-            className={`absolute top-3.5 right-3.5 z-30 flex items-center gap-1.5 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-              !isLibraryOpen
-                ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto delay-75'
-                : 'opacity-0 scale-90 translate-x-3 pointer-events-none'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => setQuickStartOpen(true)}
-              aria-hidden={isLibraryOpen}
-              tabIndex={isLibraryOpen ? -1 : 0}
-              title={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
-              aria-label={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.1] bg-[#121216]/85 text-zinc-300 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
-            >
-              <HelpCircle className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsLibraryOpen(true)}
-              aria-hidden={isLibraryOpen}
-              tabIndex={isLibraryOpen ? -1 : 0}
-              title={t.canvas.libraryOpenTooltip}
-              aria-label={t.canvas.libraryOpenTooltip}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#121216]/85 px-2.5 text-xs font-medium text-zinc-200 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
-            >
-              <Layers className="h-3.5 w-3.5 text-zinc-300" />
-              <span>{t.canvas.libraryButton}</span>
-            </button>
-          </div>
 
-          {/* Multi-Canvas Tabs Bar */}
+          {/* Multi-Canvas Tabs Bar + Top-Right Controls */}
           <div
             style={{
-              left: `${chatOverlayWidthPx + (isChatCollapsed ? 52 : 12)}px`,
-              right: `${libraryOverlayWidthPx + (isLibraryOpen ? 12 : 158)}px`,
+              left: `${chatOverlayWidthPx + (isChatCollapsed ? 54 : 12)}px`,
+              right: `${libraryOverlayWidthPx + 14}px`,
             }}
-            className="pointer-events-none absolute top-3.5 z-30 flex items-center transition-[left,right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            className="pointer-events-none absolute top-3.5 z-30 flex items-center justify-between gap-2 transition-[left,right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
           >
-            <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-white/[0.1] bg-[#121216]/85 p-1 shadow-xl backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              {canvases.map((tab) => {
-                const isActive = tab.id === activeCanvasId;
-                const isEditing = editingCanvasTabId === tab.id;
-                return (
-                  <div
-                    key={tab.id}
-                    onClick={() => {
-                      if (!isEditing) handleSwitchCanvas(tab.id);
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      handleStartRenameCanvas(tab);
-                    }}
-                    title={
-                      activeLang === 'ru'
-                        ? 'Двойной клик для переименования'
-                        : 'Double-click to rename'
-                    }
-                    className={`group flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
-                      isActive
-                        ? 'bg-white/[0.12] text-white shadow-sm'
-                        : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
-                    }`}
-                  >
-                    {isEditing ? (
-                      <input
-                        autoFocus
-                        value={editingCanvasName}
-                        onChange={(e) => setEditingCanvasName(e.target.value)}
-                        onClick={(e) => e.stopPropagation()}
-                        onBlur={handleCommitRenameCanvas}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            handleCommitRenameCanvas();
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            setEditingCanvasTabId(null);
-                            setEditingCanvasName('');
-                          }
-                        }}
-                        className="w-24 rounded bg-[#18181F] px-1 py-0.5 text-[11px] text-white outline-none ring-1 ring-white/25"
-                      />
-                    ) : (
-                      <span className="max-w-[120px] truncate whitespace-nowrap">{tab.name}</span>
-                    )}
-                    {!isEditing && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleStartRenameCanvas(tab);
-                        }}
-                        title={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
-                        aria-label={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
-                        className="hidden h-4 w-4 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white group-hover:inline-flex"
-                      >
-                        <Pencil className="h-2.5 w-2.5" />
-                      </button>
-                    )}
-                    {!isEditing && canvases.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setCanvasPendingDeleteId(tab.id);
-                        }}
-                        title={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
-                        aria-label={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
-                        className="inline-flex h-4 w-4 items-center justify-center rounded text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+            <div className="min-w-0 flex-1 flex items-center">
+              <div
+                onWheel={(e) => {
+                  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                    e.currentTarget.scrollLeft += e.deltaY;
+                  }
+                }}
+                className="pointer-events-auto inline-flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#121216]/85 p-1 shadow-xl backdrop-blur-xl"
+              >
+                {canvases.map((tab) => {
+                  const isActive = tab.id === activeCanvasId;
+                  const isEditing = editingCanvasTabId === tab.id;
+                  return (
+                    <div
+                      key={tab.id}
+                      onClick={() => {
+                        if (!isEditing) handleSwitchCanvas(tab.id);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        handleStartRenameCanvas(tab);
+                      }}
+                      title={
+                        activeLang === 'ru'
+                          ? 'Двойной клик для переименования'
+                          : 'Double-click to rename'
+                      }
+                      className={`group flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                        isActive
+                          ? 'bg-white/[0.12] text-white shadow-sm'
+                          : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                      }`}
+                    >
+                      {isEditing ? (
+                        <input
+                          autoFocus
+                          value={editingCanvasName}
+                          onChange={(e) => setEditingCanvasName(e.target.value)}
+                          onClick={(e) => e.stopPropagation()}
+                          onBlur={handleCommitRenameCanvas}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleCommitRenameCanvas();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setEditingCanvasTabId(null);
+                              setEditingCanvasName('');
+                            }
+                          }}
+                          className="w-24 rounded bg-[#18181F] px-1 py-0.5 text-[11px] text-white outline-none ring-1 ring-white/25"
+                        />
+                      ) : (
+                        <span className="max-w-[120px] truncate whitespace-nowrap">{tab.name}</span>
+                      )}
+                      {!isEditing && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleStartRenameCanvas(tab);
+                          }}
+                          title={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
+                          aria-label={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
+                          className="hidden h-4 w-4 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white group-hover:inline-flex"
+                        >
+                          <Pencil className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                      {!isEditing && canvases.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setCanvasPendingDeleteId(tab.id);
+                          }}
+                          title={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
+                          aria-label={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
+                          className="inline-flex h-4 w-4 items-center justify-center rounded text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={handleCreateCanvas}
+                  title={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
+                  aria-label={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`flex shrink-0 items-center gap-1.5 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                !isLibraryOpen
+                  ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto delay-75'
+                  : 'opacity-0 scale-90 translate-x-3 pointer-events-none'
+              }`}
+            >
               <button
                 type="button"
-                onClick={handleCreateCanvas}
-                title={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
-                aria-label={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
-                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+                onClick={() => setQuickStartOpen(true)}
+                aria-hidden={isLibraryOpen}
+                tabIndex={isLibraryOpen ? -1 : 0}
+                title={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
+                aria-label={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.1] bg-[#121216]/85 text-zinc-300 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <HelpCircle className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleOpenLibrary}
+                aria-hidden={isLibraryOpen}
+                tabIndex={isLibraryOpen ? -1 : 0}
+                title={t.canvas.libraryOpenTooltip}
+                aria-label={t.canvas.libraryOpenTooltip}
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#121216]/85 px-2.5 text-xs font-medium text-zinc-200 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
+              >
+                <Layers className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
+                <span className="whitespace-nowrap">{t.canvas.libraryButton}</span>
               </button>
             </div>
           </div>
@@ -5812,7 +6196,8 @@ export default function App() {
           }
           onRuntimeError={handleCardRuntimeError}
           onDismissError={handleDismissCardError}
-          onRenameCard={handleRenameCard}
+          onRenameCard={(cardId, customName) => void handleRenameCard(cardId, customName)}
+          onChangeFormat={handleChangeCardFormat}
           onUpdateFilterConfig={handleUpdateFilterConfig}
           onUpdateSequenceConfig={handleUpdateSequenceConfig}
           onUpdateStyleConfig={handleUpdateStyleConfig}
@@ -5881,18 +6266,21 @@ export default function App() {
       {/* Left Panel Overlay (positioned above canvas without affecting canvas layout) */}
       <div
         aria-hidden={isChatCollapsed}
-        className={`absolute left-0 top-0 bottom-0 z-30 w-[min(92vw,380px)] lg:w-[var(--split-width)] border-r border-white/[0.08] shadow-[16px_0_48px_rgba(0,0,0,0.65)] will-change-transform ${
+        className={`absolute left-0 top-0 bottom-0 z-30 border-r border-white/[0.08] shadow-[16px_0_48px_rgba(0,0,0,0.65)] will-change-transform ${
           isChatCollapsed ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
-        style={
-          {
-            '--split-width': `${splitPercent}%`,
-            transform: isChatCollapsed ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 0, 0)',
-            transition: isResizingSplit
-              ? undefined
-              : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
-          } as React.CSSProperties
-        }
+        style={{
+          width:
+            windowWidth >= 1200
+              ? `${splitPercent}%`
+              : windowWidth < 640
+                ? 'min(92vw, 360px)'
+                : 'clamp(270px, 24vw, 360px)',
+          transform: isChatCollapsed ? 'translate3d(-100%, 0, 0)' : 'translate3d(0, 0, 0)',
+          transition: isResizingSplit
+            ? undefined
+            : 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
+        }}
       >
         <div className="h-full w-full overflow-hidden">
           <ChatPanel
@@ -5948,7 +6336,7 @@ export default function App() {
             aria-orientation="vertical"
             aria-label={t.toasts.resizePanelsAria}
             onPointerDown={() => setIsResizingSplit(true)}
-            className="group absolute top-0 bottom-0 -right-1.5 z-40 hidden lg:flex w-3 cursor-col-resize items-center justify-center select-none"
+            className="group absolute top-0 bottom-0 -right-1.5 z-40 hidden min-[1200px]:flex w-3 cursor-col-resize items-center justify-center select-none"
           >
             <div
               className={`h-full w-px transition-colors duration-150 ${
@@ -6105,7 +6493,7 @@ export default function App() {
       <QuickStartModal
         isOpen={quickStartOpen}
         onClose={() => setQuickStartOpen(false)}
-        onLoadExampleGraph={handleLoadExampleGraph}
+        onLoadExampleGraph={(preset) => handleLoadExampleGraph(preset)}
       />
 
       {/* Delete Canvas Tab Confirmation Modal */}
@@ -6116,7 +6504,7 @@ export default function App() {
         {canvasPendingDeleteId && (() => {
           const targetTab = canvases.find((tab) => tab.id === canvasPendingDeleteId);
           return (
-            <div className="mx-auto w-full max-w-md rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl overflow-hidden">
+            <div className="mx-auto w-full max-w-[92vw] sm:max-w-md max-h-[88vh] overflow-y-auto rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl">
               <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-100">
                   <Trash2 className="h-4 w-4 text-zinc-400" />

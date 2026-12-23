@@ -79,6 +79,12 @@ function sanitizeSceneHtmlForIframe(rawCode: string): string {
       .replace(/&amp;/g, '&');
   }
 
+  // Normalize stale localhost/127.0.0.1 ports from backups so local media loads on any active port
+  code = code.replace(
+    /https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(\/api\/(?:media|images|renders|audio|files)(?:[/?#][^\s"'`<>]*)?)/gi,
+    '$1'
+  );
+
   return code.trim();
 }
 

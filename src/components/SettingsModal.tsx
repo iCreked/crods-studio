@@ -385,9 +385,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <AnimatedModal isOpen={isOpen} onClose={onClose}>
       <form
         onSubmit={handleSave}
-        className="mx-auto w-full max-w-[740px] rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl overflow-hidden"
+        className="mx-auto flex max-h-[88vh] w-full max-w-[92vw] md:max-w-[740px] flex-col overflow-y-auto rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl"
       >
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <h2 className="text-[13px] font-medium tracking-[-0.01em] text-zinc-100">
               {t.settings.title}
@@ -406,7 +406,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="max-h-[76vh] overflow-y-auto px-5 py-4 space-y-5">
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-5">
           {/* Interface Language Switcher */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.015] px-3.5 py-2.5">
             <div className="min-w-0">
@@ -880,7 +880,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-[#0A0C10] px-5 py-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.07] bg-[#0A0C10] px-5 py-3">
           <button
             type="button"
             onClick={onClose}

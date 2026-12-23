@@ -484,9 +484,9 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
 
   return (
     <AnimatedModal isOpen={isOpen} onClose={onClose}>
-      <div className="mx-auto w-full max-w-[760px] rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl overflow-hidden">
+      <div className="mx-auto flex max-h-[88vh] w-full max-w-[92vw] md:max-w-[760px] flex-col overflow-y-auto rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
           <div className="flex items-center gap-2 min-w-0">
             <FolderOpen className="h-4 w-4 shrink-0 text-zinc-400" />
             <h2 className="text-[13px] font-medium tracking-[-0.01em] text-zinc-100">
@@ -504,7 +504,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
         </div>
 
         {/* Folder Picker & Current Path */}
-        <div className="border-b border-white/[0.07] px-5 py-3.5 space-y-2.5">
+        <div className="shrink-0 border-b border-white/[0.07] px-5 py-3.5 space-y-2.5">
           <input
             ref={dirInputRef}
             type="file"
@@ -577,7 +577,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
         </div>
 
         {/* Filter Bar & Token Summary */}
-        <div className="border-b border-white/[0.07] bg-[#0A0C10]/60 px-5 py-2.5 space-y-2">
+        <div className="shrink-0 border-b border-white/[0.07] bg-[#0A0C10]/60 px-5 py-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex items-center gap-2 font-mono tabular-nums">
               <span className="text-zinc-200">
@@ -681,8 +681,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
           </button>
         </div>
 
-        {/* Rules List (up to 60vh) */}
-        <div className="max-h-[60vh] overflow-y-auto divide-y divide-white/[0.05]">
+        {/* Rules List */}
+        <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-white/[0.05]">
           {rules.length === 0 ? (
             <div className="px-6 py-12 text-center space-y-1.5">
               <p className="text-[13px] font-medium text-zinc-200">{t.workspace.emptyTitle}</p>
@@ -775,7 +775,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-[#0A0C10] px-5 py-3">
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t border-white/[0.07] bg-[#0A0C10] px-5 py-3">
           <button
             type="button"
             onClick={onClose}

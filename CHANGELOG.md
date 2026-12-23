@@ -4,6 +4,24 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-23
+
+One-click FFmpeg auto-installation, visual wire distinction, compact preset tutorials, resilient asset recovery, 60 FPS waveforms, and direct file/format controls.
+
+### Added
+
+- **1-Click `FFmpeg` & `FFprobe` Auto-Install:** Added `POST /api/install-ffmpeg` and an integrated install button in **Quick Start (`?`)** that downloads and extracts `ffmpeg-release-essentials.zip` directly into `<APP_ROOT>/bin/`, prioritizing bundled binaries ahead of system `PATH`.
+- **Two Compact 100%-Wired Tutorial Examples:** Replaced the single Quick Start example with **`⚡ Example 1: Quick Shorts (5 Nodes)`** and **`✂️ Example 2: Trim & Audio (4 Nodes)`**, spawning fully wired, zero-dangling graphs framed neatly on free canvas space.
+- **Inline Aspect Ratio Switcher:** Added a quick header pill (`9:16` / `16:9` / `1:1`) on `Empty Scene`, AI `video` cards, and `Generator` (`video` mode) that updates the card layout immediately and keeps the active chat format selector in sync.
+- **Real On-Disk File Renaming (`POST /api/rename-file`):** Double-clicking or clicking the pencil icon on `audio`, `file`, and disk-backed `video` cards now renames the underlying file on disk (preserving extension, guarding conflicts, handling Windows case-only renames) and updates all connected scene references and wire labels live.
+
+### Changed & Fixed
+
+- **Visual Wire Distinction:** Rendered `Sequence` assembly wires (`Scene / Generator -> Sequence` and `Sequence -> output`) in solid bright white (`#F8FAFC`), while upstream inheritance `exec` wires (`Scene -> Filter -> Scene`, `Scene 1 -> Scene 2`) render in dashed cyan (`#38BDF8`) unless manually recolored.
+- **Auto-Recovery & Live Image Swap:** Added basename/stem media fallback across studio and workspace folders (`/api/media`, `/api/images/*`, linked image resolution), normalized loopback URLs to relative `/api/...` inside scene iframes, added `<img onError>` fallback to `/api/media?path=...`, and swapped `<img src>` tags live inside generated scenes when rewiring purple `image` pins.
+- **60 FPS Waveform Rendering:** Standardized audio waveforms to 64 cached bars (`WAVEFORM_BAR_COUNT = 64`) with legacy array resampling and memoized `WaveformBars` / `AudioCardPlayer` components.
+- **Fixed Pin Sticking During Panning:** Restricted `exec` and typed pin pointer handlers strictly to primary button (`e.button === 0`) and ensured `draftWire` clears cleanly on pan start, `mouseup`, `pointercancel`, and window `blur`.
+
 ## [1.1.6] - 2026-12-23
 
 Canvas ergonomics, multi-canvas workflows, pinned `Library` items, redo history, and strict end-to-end node parameter enforcement.

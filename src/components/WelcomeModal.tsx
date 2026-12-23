@@ -24,7 +24,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-labelledby="crods-welcome-title"
-        className="mx-auto w-full max-w-[460px] rounded-[14px] border border-white/[0.09] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.86)] backdrop-blur-xl overflow-hidden"
+        className="mx-auto w-full max-w-[92vw] sm:max-w-[460px] max-h-[88vh] overflow-y-auto rounded-[14px] border border-white/[0.09] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.86)] backdrop-blur-xl"
       >
         <div className="px-6 pt-6 pb-5">
           <div className="mb-4 flex h-10 w-10 items-center justify-center rounded-lg border border-white/[0.1] bg-white/[0.04]">

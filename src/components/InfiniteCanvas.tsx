@@ -39,6 +39,7 @@ import type {
   PinType,
   PortSide,
   PremiereXmlConfig,
+  SceneFormat,
   ScriptSplitterConfig,
   SequenceConfig,
   StyleVariablesConfig,
@@ -84,6 +85,7 @@ interface InfiniteCanvasProps {
   onRuntimeError: (cardId: string, message: string) => void;
   onDismissError?: (cardId: string) => void;
   onRenameCard?: (cardId: string, customName: string) => void;
+  onChangeFormat?: (cardId: string, format: SceneFormat) => void;
   onUpdateFilterConfig?: (cardId: string, config: InheritanceFilterConfig) => void;
   onUpdateSequenceConfig?: (cardId: string, config: SequenceConfig) => void;
   onUpdateStyleConfig?: (cardId: string, config: StyleVariablesConfig) => void;
@@ -246,6 +248,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onRuntimeError,
   onDismissError,
   onRenameCard,
+  onChangeFormat,
   onUpdateFilterConfig,
   onUpdateSequenceConfig,
   onUpdateStyleConfig,
@@ -822,9 +825,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     };
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('mouseup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
   }, [draftWire]);
 
@@ -965,6 +974,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   }, [marquee]);
 
   const startPan = (e: React.PointerEvent<HTMLDivElement>) => {
+    setDraftWire(null);
     if (animRafRef.current) {
       cancelAnimationFrame(animRafRef.current);
       animRafRef.current = null;
@@ -1467,10 +1477,33 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         const p1 = getCardPinPosition(fromCard, conn.fromSide, pinType, conn.fromPinId, connections);
         const p2 = getCardPinPosition(toCard, conn.toSide, pinType, conn.toPinId, connections);
         const bezier = getBezierPath(p1, conn.fromSide, p2, conn.toSide);
-        const defaultStroke = pinType === 'audio' ? '#F97316' : '#F4F4F5';
+        const isSequenceExec =
+          pinType === 'exec' &&
+          (fromCard.cardType === 'sequence' || toCard.cardType === 'sequence');
+        const isInheritanceExec = pinType === 'exec' && !isSequenceExec;
+        const isDefaultWhite = !conn.color || conn.color === 'white';
+        const defaultStroke =
+          pinType === 'audio'
+            ? '#F97316'
+            : isInheritanceExec
+              ? '#38BDF8'
+              : '#F8FAFC';
         const stroke =
-          CONNECTION_COLORS.find((c) => c.id === conn.color)?.stroke ?? defaultStroke;
-        return { conn, pinType, bezier, stroke };
+          isInheritanceExec && isDefaultWhite
+            ? '#38BDF8'
+            : isSequenceExec && isDefaultWhite
+              ? '#F8FAFC'
+              : CONNECTION_COLORS.find((c) => c.id === conn.color)?.stroke ?? defaultStroke;
+        const markerColorId =
+          isInheritanceExec && isDefaultWhite ? 'blue' : conn.color || 'white';
+        return {
+          conn,
+          pinType,
+          bezier,
+          stroke,
+          markerColorId,
+          isDashed: isInheritanceExec,
+        };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [cardMap, connections]);
@@ -1638,7 +1671,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
             ))}
           </defs>
 
-          {renderedConnections.map(({ conn, pinType, bezier, stroke }) => {
+          {renderedConnections.map(({ conn, pinType, bezier, stroke, markerColorId, isDashed }) => {
             const isSelected = selectedConnIds.has(conn.id);
             return (
               <g key={conn.id} className="pointer-events-auto cursor-pointer">
@@ -1656,6 +1689,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                   stroke={stroke}
                   strokeWidth={isSelected ? 9 : pinType === 'audio' ? 5 : 4}
                   strokeOpacity={isSelected ? 0.36 : pinType === 'audio' ? 0.16 : 0.1}
+                  strokeDasharray={isDashed ? '6 4' : undefined}
                   className="pointer-events-none"
                 />
                 <path
@@ -1664,7 +1698,8 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                   stroke={stroke}
                   strokeWidth={isSelected ? 3.7 : 2.2}
                   strokeOpacity={isSelected ? 1 : 0.88}
-                  markerEnd={`url(#arrow-${conn.color})`}
+                  strokeDasharray={isDashed ? '6 4' : undefined}
+                  markerEnd={`url(#arrow-${markerColorId})`}
                   onPointerDown={(e) => handleSelectWire(conn.id, e)}
                 />
                 {conn.label && (
@@ -1850,6 +1885,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 onRuntimeError={onRuntimeError}
                 onDismissError={onDismissError}
                 onRenameCard={onRenameCard}
+                onChangeFormat={onChangeFormat}
                 filterUpstreamAssets={
                   card.cardType === 'filter' ? filterUpstreamByCardId.get(card.id) : undefined
                 }
@@ -2049,20 +2085,22 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
           />
         )}
 
-      <div
-        style={{
-          left: `${leftSafeInsetPx + 16}px`,
-          maxWidth: `${Math.max(140, viewportSize.width - leftSafeInsetPx - rightSafeInsetPx - 400)}px`,
-        }}
-        className="pointer-events-none absolute bottom-3.5 hidden sm:block truncate text-[11px] font-mono text-zinc-500 transition-[left] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-      >
-        {t.canvas.bottomHint}
-      </div>
+      {viewportSize.width - leftSafeInsetPx - rightSafeInsetPx >= 520 && (
+        <div
+          style={{
+            left: `${leftSafeInsetPx + 16}px`,
+            maxWidth: `${Math.max(140, viewportSize.width - leftSafeInsetPx - rightSafeInsetPx - 400)}px`,
+          }}
+          className="pointer-events-none absolute bottom-3.5 hidden xl:flex items-center truncate text-[11px] font-mono text-zinc-500 transition-[left] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+        >
+          {t.canvas.bottomHint}
+        </div>
+      )}
 
       {/* Zoom & Center All HUD */}
       <div
         style={{ right: `${rightSafeInsetPx + 16}px` }}
-        className="absolute bottom-3.5 z-20 flex items-center gap-1 rounded-xl border border-white/[0.1] bg-[#121216]/90 p-1 shadow-xl backdrop-blur-xl transition-[right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] select-none"
+        className="absolute bottom-3.5 z-20 flex max-w-[calc(100%-32px)] items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#121216]/90 p-1 shadow-xl backdrop-blur-xl transition-[right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] select-none"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <button

@@ -1,4 +1,6 @@
-export function buildFallbackWaveform(seed: string, barCount = 44): number[] {
+export const WAVEFORM_BAR_COUNT = 64;
+
+export function buildFallbackWaveform(seed: string, barCount = WAVEFORM_BAR_COUNT): number[] {
   let hash = 2166136261;
   for (let i = 0; i < seed.length; i++) {
     hash ^= seed.charCodeAt(i);
@@ -15,9 +17,34 @@ export function buildFallbackWaveform(seed: string, barCount = 44): number[] {
   return bars;
 }
 
+export function normalizeWaveformBars(
+  waveform: number[] | undefined,
+  seed: string,
+  targetCount = WAVEFORM_BAR_COUNT
+): number[] {
+  if (!Array.isArray(waveform) || waveform.length === 0) {
+    return buildFallbackWaveform(seed, targetCount);
+  }
+  if (waveform.length === targetCount) {
+    return waveform;
+  }
+  const out: number[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const startIdx = Math.floor((i / targetCount) * waveform.length);
+    const endIdx = Math.max(startIdx + 1, Math.floor(((i + 1) / targetCount) * waveform.length));
+    let peak = 0.12;
+    for (let j = startIdx; j < Math.min(waveform.length, endIdx); j++) {
+      const v = Number(waveform[j]);
+      if (Number.isFinite(v) && v > peak) peak = v;
+    }
+    out.push(Number(Math.max(0.12, Math.min(1, peak)).toFixed(2)));
+  }
+  return out;
+}
+
 export async function analyzeAudioBufferSource(
   source: ArrayBuffer,
-  barCount = 44
+  barCount = WAVEFORM_BAR_COUNT
 ): Promise<{ durationSec: number; waveform: number[] } | null> {
   if (typeof window === 'undefined') return null;
   const AudioCtx =

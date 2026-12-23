@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Check,
@@ -53,6 +54,7 @@ import type {
   PinType,
   PortSide,
   PremiereXmlConfig,
+  SceneFormat,
   ScriptSplitterConfig,
   SequenceConfig,
   StyleVariablesConfig,
@@ -126,6 +128,7 @@ interface CanvasCardProps {
   onRuntimeError: (cardId: string, message: string) => void;
   onDismissError?: (cardId: string) => void;
   onRenameCard?: (cardId: string, customName: string) => void;
+  onChangeFormat?: (cardId: string, format: SceneFormat) => void;
   /** Upstream inherited assets arriving into an Inheritance Filter node (before its own toggles). */
   filterUpstreamAssets?: FilterUpstreamAssets;
   /** Stable "Аудио #1", "Аудио #2" labels so filter checklists display exact audio track names. */
@@ -383,6 +386,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   onRuntimeError,
   onDismissError,
   onRenameCard,
+  onChangeFormat,
   filterUpstreamAssets,
   audioLabelMap,
   onUpdateFilterConfig,
@@ -430,12 +434,21 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   const [seekVersion, setSeekVersion] = useState(0);
   const [isRenaming, setIsRenaming] = useState(false);
   const [draftName, setDraftName] = useState('');
+  const [isFormatMenuOpen, setIsFormatMenuOpen] = useState(false);
+  const [formatMenuPos, setFormatMenuPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    flipUp: boolean;
+  } | null>(null);
   const [expandedFilterCategories, setExpandedFilterCategories] = useState<{
     images: boolean;
     audios: boolean;
     files: boolean;
   }>({ images: false, audios: false, files: false });
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const formatTriggerRef = useRef<HTMLButtonElement>(null);
+  const formatMenuRef = useRef<HTMLDivElement>(null);
   const filterScrollRef = useRef<HTMLDivElement>(null);
   const lastToggleSignalRef = useRef(playToggleSignal);
 
@@ -448,10 +461,82 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
     }
   }, [isRenaming]);
 
+  const isMediaVideo = card.cardType === 'video' && card.videoSourceType === 'media-video';
+  const showHeaderFormatDropdown = Boolean(
+    onChangeFormat &&
+      ((card.cardType === 'video' && !isMediaVideo) ||
+        (card.cardType === 'generator' &&
+          card.generatorConfig?.mode !== 'image' &&
+          card.generatorConfig?.mode !== 'markdown'))
+  );
+
+  const updateFormatMenuPosition = useCallback(() => {
+    const el = formatTriggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = Math.max(rect.width, 84);
+    const estimatedH = 3 * 28 + 10;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const flipUp = spaceBelow < estimatedH && rect.top > estimatedH;
+    const maxLeft = Math.max(8, window.innerWidth - width - 8);
+    setFormatMenuPos({
+      top: flipUp ? rect.top - 4 : rect.bottom + 4,
+      left: Math.min(Math.max(8, rect.right - width), maxLeft),
+      width,
+      flipUp,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isFormatMenuOpen) return;
+    updateFormatMenuPosition();
+  }, [isFormatMenuOpen, updateFormatMenuPosition]);
+
+  useEffect(() => {
+    if (!isFormatMenuOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (formatTriggerRef.current?.contains(target) || formatMenuRef.current?.contains(target)) {
+        return;
+      }
+      setIsFormatMenuOpen(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsFormatMenuOpen(false);
+      }
+    };
+    const handleViewportChange = () => {
+      setIsFormatMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('wheel', handleViewportChange, { passive: true });
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('wheel', handleViewportChange);
+    };
+  }, [isFormatMenuOpen]);
+
+  const canRenameCard = Boolean(
+    onRenameCard &&
+      (card.cardType === 'audio' ||
+        card.cardType === 'file' ||
+        (card.cardType === 'video' && (isMediaVideo || card.diskPath || card.workspaceRelPath)))
+  );
+
   const startRename = (e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
-    if (card.cardType !== 'audio' || !onRenameCard) return;
-    setDraftName(card.customName ?? '');
+    if (!canRenameCard) return;
+    const baseName =
+      card.cardType === 'audio' && !card.diskPath && !card.workspaceRelPath
+        ? card.customName ?? ''
+        : (card.fileName || card.customName || card.title || '').replace(/\.[^.]+$/, '');
+    setDraftName(baseName);
     setIsRenaming(true);
   };
 
@@ -485,7 +570,6 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
     [card.cardType, card.format]
   );
   const iframeScale = previewBox.width / nativeDims.width;
-  const isMediaVideo = card.cardType === 'video' && card.videoSourceType === 'media-video';
 
   // Normalize all wired audio tracks (supports legacy single-url prop too).
   const effectiveAudioTracks = useMemo<SyncedAudioTrackItem[]>(() => {
@@ -764,6 +848,15 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           alt={card.fileName || card.title}
           draggable={false}
           onDragStart={(e) => e.preventDefault()}
+          onError={(e) => {
+            const imgEl = e.currentTarget;
+            if (imgEl.dataset.fallbackAttempted) return;
+            imgEl.dataset.fallbackAttempted = '1';
+            const fallbackHint = card.diskPath || card.workspaceRelPath || card.fileName || '';
+            if (fallbackHint) {
+              imgEl.src = `/api/media?path=${encodeURIComponent(fallbackHint)}`;
+            }
+          }}
           className="h-12 w-12 shrink-0 rounded-lg border border-white/[0.1] object-cover"
         />
       );
@@ -913,24 +1006,159 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
               return (
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <Icon className={`h-3.5 w-3.5 shrink-0 ${accent}`} />
-                  <span className="truncate text-[12px] font-medium text-zinc-100">
+                  <span
+                    title={card.title}
+                    className="min-w-0 flex-1 truncate text-[12px] font-medium text-zinc-100"
+                  >
                     {card.title}
                   </span>
                 </div>
               );
             })()
           ) : (
-            <div className="flex min-w-0 flex-1 items-baseline gap-2">
-              <span className="truncate text-[12px] font-medium text-zinc-100">{card.title}</span>
-              <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-500">
-                v{card.version} · {card.cardType === 'file' ? `.${card.fileExt ?? 'file'}` : card.format}
-                {card.costRub > 0 ? ` · ${formatRub(card.costRub)}` : ''}
-              </span>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              {canRenameCard && isRenaming ? (
+                <input
+                  ref={renameInputRef}
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => e.stopPropagation()}
+                  onBlur={commitRename}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelRename();
+                    }
+                  }}
+                  placeholder={t.cards.renameFilePlaceholder}
+                  aria-label={t.cards.renameFileBtn}
+                  className="h-5 w-full min-w-0 rounded border border-blue-400/70 bg-[#0D0D12] px-1.5 text-[11px] font-medium text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-1 focus:ring-blue-400/60 select-text"
+                />
+              ) : (
+                <>
+                  <span
+                    onDoubleClick={canRenameCard ? startRename : undefined}
+                    title={
+                      canRenameCard
+                        ? `${card.fileName || card.title} — ${t.cards.renameFileTitle}`
+                        : (card.customName || card.title)
+                    }
+                    className={`min-w-0 flex-1 truncate text-[12px] font-medium text-zinc-100 ${canRenameCard ? 'cursor-text' : ''}`}
+                  >
+                    {card.cardType === 'file' ? (card.fileName || card.title) : (card.customName || card.title)}
+                  </span>
+                  {canRenameCard && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={startRename}
+                      title={t.cards.renameFileBtn}
+                      aria-label={t.cards.renameFileBtn}
+                      className="hidden h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-200 group-hover:inline-flex"
+                    >
+                      <Pencil className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1.5">
+          {(card.cardType === 'video' || card.cardType === 'file') && !isRenaming && (
+            <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-zinc-500">
+              v{card.version}
+              {card.cardType === 'file'
+                ? ` · .${card.fileExt ?? 'file'}`
+                : showHeaderFormatDropdown
+                  ? ''
+                  : ` · ${card.format}`}
+              {card.costRub > 0 ? ` · ${formatRub(card.costRub)}` : ''}
+            </span>
+          )}
+          {showHeaderFormatDropdown && onChangeFormat && (
+            <>
+              <button
+                ref={formatTriggerRef}
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded={isFormatMenuOpen}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsFormatMenuOpen((prev) => !prev);
+                }}
+                title={t.cards.changeFormatTitle}
+                className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-medium tabular-nums transition-colors ${
+                  isFormatMenuOpen
+                    ? 'border-blue-400/60 bg-blue-500/15 text-blue-200'
+                    : 'border-white/[0.1] bg-white/[0.05] text-zinc-300 hover:border-blue-400/50 hover:bg-blue-500/15 hover:text-blue-200'
+                }`}
+              >
+                <span>{card.format}</span>
+                <ChevronDown
+                  className={`h-2.5 w-2.5 text-zinc-400 transition-transform duration-150 ${
+                    isFormatMenuOpen ? 'rotate-180 text-blue-200' : ''
+                  }`}
+                />
+              </button>
+
+              {isFormatMenuOpen &&
+                formatMenuPos &&
+                createPortal(
+                  <div
+                    ref={formatMenuRef}
+                    role="listbox"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onWheel={(e) => e.stopPropagation()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    style={{
+                      position: 'fixed',
+                      top: `${formatMenuPos.top}px`,
+                      left: `${formatMenuPos.left}px`,
+                      width: `${formatMenuPos.width}px`,
+                      transform: formatMenuPos.flipUp ? 'translateY(-100%)' : 'translateY(0)',
+                    }}
+                    className="custom-select-pop z-[9999] overflow-hidden rounded-lg border border-white/10 bg-[#141417]/98 py-1 shadow-[0_16px_40px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+                  >
+                    {(['9:16', '16:9', '1:1'] as SceneFormat[]).map((fmt) => {
+                      const isSelected = fmt === card.format;
+                      return (
+                        <button
+                          key={fmt}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (fmt !== card.format) {
+                              onChangeFormat(card.id, fmt);
+                            }
+                            setIsFormatMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left font-mono text-[11px] tabular-nums transition-colors ${
+                            isSelected
+                              ? 'bg-white/[0.1] font-medium text-white'
+                              : 'text-zinc-300 hover:bg-white/[0.06] hover:text-white'
+                          }`}
+                        >
+                          <span>{fmt}</span>
+                          {isSelected && <Check className="h-3 w-3 shrink-0 text-blue-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>,
+                  document.body
+                )}
+            </>
+          )}
           {card.cardType === 'audio' && (
             <span className="font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
               .{card.fileExt ?? 'mp3'}
@@ -997,7 +1225,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
               <span>{progressPct}%</span>
             </span>
           )}
-          <div className="hidden items-center gap-0.5 group-hover:flex">
+          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
             {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
               <button
                 type="button"
@@ -1764,10 +1992,12 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           title={`${sideLabel} · ${label} (${t.canvas.pinWhiteLabel})`}
           aria-label={`${sideLabel} ${label}`}
           onPointerDown={(e) => {
+            if (e.button !== 0) return;
             e.stopPropagation();
             onStartConnection(card.id, side, 'exec', e.clientX, e.clientY, pinId);
           }}
           onPointerUp={(e) => {
+            if (e.button !== 0) return;
             e.stopPropagation();
             onCompleteConnection(card.id, side, 'exec', pinId);
           }}
@@ -1810,10 +2040,12 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
         title={`${sideLabel} · ${label}`}
         aria-label={`${sideLabel} ${label}`}
         onPointerDown={(e) => {
+          if (e.button !== 0) return;
           e.stopPropagation();
           onStartConnection(card.id, side, kind, e.clientX, e.clientY, pinId);
         }}
         onPointerUp={(e) => {
+          if (e.button !== 0) return;
           e.stopPropagation();
           onCompleteConnection(card.id, side, kind, pinId);
         }}

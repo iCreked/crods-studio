@@ -218,6 +218,10 @@ export interface StudioTranslations {
     renameAudioPlaceholder: string;
     renameAudioTitle: string;
     renameAudioBtn: string;
+    renameFilePlaceholder: string;
+    renameFileTitle: string;
+    renameFileBtn: string;
+    changeFormatTitle: string;
     audioTrackFallback: string;
     audioFileFallback: string;
     ttsSynthesizing: string;
@@ -492,6 +496,9 @@ export interface StudioTranslations {
     ttsVoiceSummary: (voice: string) => string;
     resizePanelsAria: string;
     readFileError: string;
+    fileRenamed: (name: string) => string;
+    fileRenameError: (msg: string) => string;
+    formatChanged: (fmt: string) => string;
   };
 }
 
@@ -752,6 +759,10 @@ const EN: StudioTranslations = {
     renameAudioPlaceholder: 'Name (e.g. Intro)...',
     renameAudioTitle: 'Double-click to rename',
     renameAudioBtn: 'Rename audio',
+    renameFilePlaceholder: 'File name...',
+    renameFileTitle: 'Double-click to rename file on disk',
+    renameFileBtn: 'Rename file',
+    changeFormatTitle: 'Click to cycle aspect ratio (9:16 → 16:9 → 1:1)',
     audioTrackFallback: 'Audio track',
     audioFileFallback: 'Audio file',
     ttsSynthesizing: 'Synthesizing speech...',
@@ -1030,6 +1041,9 @@ const EN: StudioTranslations = {
     ttsVoiceSummary: (voice) => `Voiceover (${voice})`,
     resizePanelsAria: 'Resize panels',
     readFileError: 'Failed to read file',
+    fileRenamed: (name) => `Renamed on disk: ${name}`,
+    fileRenameError: (msg) => `Failed to rename file: ${msg}`,
+    formatChanged: (fmt) => `Aspect ratio: ${fmt}`,
   },
 };
 
@@ -1291,6 +1305,10 @@ const RU: StudioTranslations = {
     renameAudioPlaceholder: 'Название (напр. Приветствие)...',
     renameAudioTitle: 'Двойной клик для переименования',
     renameAudioBtn: 'Переименовать аудио',
+    renameFilePlaceholder: 'Имя файла...',
+    renameFileTitle: 'Двойной клик для переименования файла на диске',
+    renameFileBtn: 'Переименовать файл',
+    changeFormatTitle: 'Нажмите для смены формата (9:16 → 16:9 → 1:1)',
     audioTrackFallback: 'Аудиодорожка',
     audioFileFallback: 'Аудиофайл',
     ttsSynthesizing: 'Синтез речи...',
@@ -1570,6 +1588,9 @@ const RU: StudioTranslations = {
     ttsVoiceSummary: (voice) => `Озвучка (${voice})`,
     resizePanelsAria: 'Изменить ширину панелей',
     readFileError: 'Не удалось прочитать файл',
+    fileRenamed: (name) => `Файл переименован на диске: ${name}`,
+    fileRenameError: (msg) => `Не удалось переименовать файл: ${msg}`,
+    formatChanged: (fmt) => `Формат ноды: ${fmt}`,
   },
 };
 

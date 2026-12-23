@@ -182,8 +182,8 @@ export const FullscreenSceneModal: React.FC<FullscreenSceneModalProps> = ({
   );
 
   const fitScale = useMemo(() => {
-    const availW = Math.max(240, stageSize.width - 32);
-    const availH = Math.max(280, stageSize.height - 16);
+    const availW = Math.max(220, stageSize.width - 32);
+    const availH = Math.max(200, stageSize.height - 16);
     return Math.min(1.5, availW / nativeDims.width, availH / nativeDims.height);
   }, [nativeDims.height, nativeDims.width, stageSize.height, stageSize.width]);
 
@@ -418,11 +418,11 @@ export const FullscreenSceneModal: React.FC<FullscreenSceneModalProps> = ({
     <AnimatedModal
       isOpen={Boolean(card)}
       onClose={handleCloseModal}
-      containerClassName="flex flex-col p-0"
+      containerClassName="flex items-center justify-center p-2 sm:p-4"
     >
       {card && (
-        <div className="flex h-screen w-screen flex-col bg-[#08090C]/98">
-          <header className="shrink-0 flex items-center justify-between gap-4 border-b border-white/[0.08] bg-[#0D0F14] px-5 py-2.5">
+        <div className="mx-auto flex h-[88vh] max-h-[88vh] w-full max-w-[92vw] flex-col overflow-y-auto rounded-2xl border border-white/[0.1] bg-[#08090C]/98 shadow-[0_32px_90px_rgba(0,0,0,0.88)]">
+          <header className="shrink-0 flex flex-wrap items-center justify-between gap-2 sm:gap-4 border-b border-white/[0.08] bg-[#0D0F14] px-4 sm:px-5 py-2.5">
             <div className="flex items-center gap-3 min-w-0">
               <h2 className="truncate text-[13px] font-medium text-zinc-100">{card.title}</h2>
               <span className="font-mono text-[11px] tabular-nums text-zinc-500 whitespace-nowrap">
@@ -766,7 +766,7 @@ export const FullscreenSceneModal: React.FC<FullscreenSceneModalProps> = ({
               </div>
 
               {/* Single compact controls row */}
-              <div className="mt-1 flex items-center justify-between gap-3">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 sm:gap-3">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <button
                     type="button"

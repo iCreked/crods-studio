@@ -60,10 +60,15 @@ interface InfiniteCanvasProps {
   leftSafeInsetPx?: number;
   /** Width in px currently occluded on the right by the floating Node Library drawer. */
   rightSafeInsetPx?: number;
+  activeCanvasId?: string;
   selectedForEditId: string | null;
   fullscreenCardId?: string | null;
   attachedAudioIds?: string[];
   onCameraChange: (camera: CanvasCamera) => void;
+  onCopySelection?: (cardIds: string[], stickerIds: string[]) => void;
+  onPasteClipboard?: () => { cardIds: string[]; stickerIds: string[] } | void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onMoveCard: (cardId: string, x: number, y: number) => void;
   onMoveBatch?: (
     cardPositions: Record<string, { x: number; y: number }>,
@@ -220,10 +225,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   camera,
   leftSafeInsetPx = 0,
   rightSafeInsetPx = 0,
+  activeCanvasId,
   selectedForEditId,
   fullscreenCardId = null,
   attachedAudioIds = [],
   onCameraChange,
+  onCopySelection,
+  onPasteClipboard,
+  onUndo,
+  onRedo,
   onMoveCard,
   onMoveBatch,
   onOpenFullscreen,
@@ -622,6 +632,63 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       if (fullscreenOpenRef.current) return;
       if (isEditableFocused(e.target)) return;
 
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey) {
+        if (e.code === 'KeyA' || e.key.toLowerCase() === 'a') {
+          e.preventDefault();
+          const allCards = new Set(cardsRef.current.map((c) => c.id));
+          const allStickers = new Set(stickersRef.current.map((s) => s.id));
+          setSelectedCardIds(allCards);
+          setSelectedStickerIds(allStickers);
+          setSelectedConnIds(new Set());
+          setActiveConnMenuId(null);
+          return;
+        }
+        if (e.code === 'KeyC' || e.key.toLowerCase() === 'c') {
+          const selCards = Array.from(selectedCardIdsRef.current);
+          const selStickers = Array.from(selectedStickerIdsRef.current);
+          if (selCards.length > 0 || selStickers.length > 0) {
+            e.preventDefault();
+            onCopySelection?.(selCards, selStickers);
+          }
+          return;
+        }
+        if (e.code === 'KeyV' || e.key.toLowerCase() === 'v') {
+          if (onPasteClipboard) {
+            e.preventDefault();
+            const pasted = onPasteClipboard();
+            if (pasted && (pasted.cardIds.length > 0 || pasted.stickerIds.length > 0)) {
+              setSelectedCardIds(new Set(pasted.cardIds));
+              setSelectedStickerIds(new Set(pasted.stickerIds));
+              setSelectedConnIds(new Set());
+              setActiveConnMenuId(null);
+            }
+          }
+          return;
+        }
+        if ((e.code === 'KeyZ' || e.key.toLowerCase() === 'z') && e.shiftKey) {
+          if (onRedo) {
+            e.preventDefault();
+            onRedo();
+          }
+          return;
+        }
+        if ((e.code === 'KeyY' || e.key.toLowerCase() === 'y') && !e.shiftKey) {
+          if (onRedo) {
+            e.preventDefault();
+            onRedo();
+          }
+          return;
+        }
+        if ((e.code === 'KeyZ' || e.key.toLowerCase() === 'z') && !e.shiftKey) {
+          if (onUndo) {
+            e.preventDefault();
+            onUndo();
+          }
+          return;
+        }
+      }
+
       if (e.key === 'Delete' || e.key === 'Backspace') {
         const selConns = selectedConnIdsRef.current;
         if (selConns.size > 0) {
@@ -685,12 +752,23 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('keyup', handleKeyUp);
     };
   }, [
+    onCopySelection,
     onDeleteConnection,
     onDeleteConnections,
+    onPasteClipboard,
     onRequestBulkBreakConnections,
     onRequestBulkDelete,
     onRequestDeleteCard,
+    onRedo,
+    onUndo,
   ]);
+
+  useEffect(() => {
+    setSelectedCardIds(new Set());
+    setSelectedStickerIds(new Set());
+    setSelectedConnIds(new Set());
+    setActiveConnMenuId(null);
+  }, [activeCanvasId]);
 
   useEffect(() => {
     if (!isPanning) return;
@@ -1981,42 +2059,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         {t.canvas.bottomHint}
       </div>
 
-      {/* Annotations, Zoom & Center All HUD */}
+      {/* Zoom & Center All HUD */}
       <div
         style={{ right: `${rightSafeInsetPx + 16}px` }}
         className="absolute bottom-3.5 z-20 flex items-center gap-1 rounded-xl border border-white/[0.1] bg-[#121216]/90 p-1 shadow-xl backdrop-blur-xl transition-[right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] select-none"
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <button
-          type="button"
-          onClick={() => {
-            const c = getViewportCenterWorld();
-            onAddTextSticker(c.x - 80, c.y - 20);
-          }}
-          title={t.canvas.textBtnTooltip}
-          aria-label={t.canvas.textBtnTooltip}
-          className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white"
-        >
-          <Type className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">{t.canvas.textBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            const c = getViewportCenterWorld();
-            onAddGroupFrame(c.x - 240, c.y - 180);
-          }}
-          title={t.canvas.groupBtnTooltip}
-          aria-label={t.canvas.groupBtnTooltip}
-          className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-white"
-        >
-          <Frame className="h-3.5 w-3.5" />
-          <span className="hidden md:inline">{t.canvas.groupBtn}</span>
-        </button>
-
-        <div className="mx-0.5 h-4 w-px bg-white/[0.08]" />
-
         <button
           type="button"
           onClick={() => zoomToTarget(camera.zoom - 0.15)}

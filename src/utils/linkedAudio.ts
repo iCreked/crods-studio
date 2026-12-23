@@ -25,7 +25,11 @@ import type {
   SubtitlesStyleConfig,
   VideoTrimConfig,
 } from '../types/studio';
-import { DEFAULT_STYLE_CONFIG } from './scriptSplitter';
+import {
+  DEFAULT_IMAGE_PREP_CONFIG,
+  DEFAULT_STYLE_CONFIG,
+  DEFAULT_SUBTITLES_CONFIG,
+} from './scriptSplitter';
 
 export const DEFAULT_INHERITANCE_FILTER_CONFIG: InheritanceFilterConfig = {
   allowImages: true,
@@ -717,15 +721,16 @@ function resolveExecBranchStream(
         seen.image.add(prepIn.id);
         merged.images.push(prepIn);
       }
-      if (prepIn && peer.imagePrepConfig) {
-        merged.imagePreps[prepIn.id] = peer.imagePrepConfig;
+      if (prepIn) {
+        merged.imagePreps[prepIn.id] = peer.imagePrepConfig ?? DEFAULT_IMAGE_PREP_CONFIG;
       }
     } else if (pinType === 'data' && peer.cardType === 'style') {
       // Directly wired Style Variables ALWAYS override inherited ancestor style
       merged.styleConfig = peer.styleConfig ?? DEFAULT_STYLE_CONFIG;
       merged.styleNodeId = peer.id;
-    } else if (pinType === 'data' && peer.cardType === 'subtitles' && peer.subtitlesConfig) {
-      merged.subtitlesConfig = peer.subtitlesConfig;
+    } else if (pinType === 'data' && peer.cardType === 'subtitles') {
+      // Directly wired Subtitles Style ALWAYS overrides inherited ancestor subtitles
+      merged.subtitlesConfig = peer.subtitlesConfig ?? DEFAULT_SUBTITLES_CONFIG;
       merged.subtitlesNodeId = peer.id;
     } else if (pinType === 'data' && peer.cardType === 'splitter') {
       const sourcePinId = isTo ? conn.fromPinId : conn.toPinId;
@@ -997,15 +1002,40 @@ export function getDuckingInputs(
     if (conn.toCardId !== duckingCardId) continue;
     if (resolveConnectionPinType(conn, cardMap) !== 'audio') continue;
     const src = cardMap.get(conn.fromCardId);
-    if (!src || src.cardType !== 'audio') continue;
+    if (!src) continue;
+
+    let resolvedCard: CanvasCard | undefined;
+    if (src.cardType === 'audio') {
+      resolvedCard = src;
+    } else if (src.cardType === 'splitter') {
+      const chunkId = (conn.fromPinId || '').replace(/^audio-/, '');
+      const chunks = src.splitterConfig?.chunks ?? [];
+      const matched = chunkId ? chunks.find((ch) => ch.id === chunkId) : chunks[0];
+      if (matched && (matched.audioUrl || matched.diskPath || matched.workspaceRelPath)) {
+        resolvedCard = {
+          ...src,
+          id: `${src.id}:audio:${matched.id}`,
+          cardType: 'audio',
+          title: `${matched.label} (Audio)`,
+          fileName: matched.audioFileName || `${matched.label}.mp3`,
+          audioUrl: matched.audioUrl,
+          workspaceRelPath: matched.workspaceRelPath,
+          diskPath: matched.diskPath,
+          durationSec: matched.audioDurationSec ?? Math.max(1, matched.endSec - matched.startSec),
+          audioText: matched.text,
+        };
+      }
+    }
+    if (!resolvedCard) continue;
+
     if (conn.toPinId === 'voice-in') {
-      voiceCard = src;
+      voiceCard = resolvedCard;
     } else if (conn.toPinId === 'music-in') {
-      musicCard = src;
+      musicCard = resolvedCard;
     } else if (!voiceCard) {
-      voiceCard = src;
+      voiceCard = resolvedCard;
     } else if (!musicCard) {
-      musicCard = src;
+      musicCard = resolvedCard;
     }
   }
   return { voiceCard, musicCard };

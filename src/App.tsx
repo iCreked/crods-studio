@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HelpCircle, Layers, PanelLeftOpen } from 'lucide-react';
+import { HelpCircle, Layers, PanelLeftOpen, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { AnimatedModal } from './components/AnimatedModal';
 import { ChatPanel } from './components/ChatPanel';
 import { getCardPreviewBox } from './components/CanvasCard';
 import { ConfirmDeleteChatModal } from './components/ConfirmDeleteChatModal';
@@ -69,6 +70,7 @@ import type {
   CanvasCard,
   CanvasConnection,
   CanvasGroupFrame,
+  CanvasTab,
   CanvasTextSticker,
   ChatMessage,
   ChatSession,
@@ -98,6 +100,32 @@ const STORAGE_KEY = 'crods-ai-live:v4';
 const CHAT_PANEL_WIDTH_KEY = 'crods-ai-live:chatPanelWidth';
 const WELCOME_DISMISSED_KEY = 'crods-studio:welcomeDismissed';
 const CURRENT_SCHEMA_VERSION = 4;
+const MAX_UNDO_STEPS = 30;
+
+interface CanvasSnapshot {
+  cards: CanvasCard[];
+  connections: CanvasConnection[];
+  textStickers: CanvasTextSticker[];
+  groupFrames: CanvasGroupFrame[];
+}
+
+function cloneCanvasSnapshot(snapshot: CanvasSnapshot): CanvasSnapshot {
+  return JSON.parse(JSON.stringify(snapshot)) as CanvasSnapshot;
+}
+
+function findEnclosingGroupId(
+  worldX: number,
+  worldY: number,
+  frames: CanvasGroupFrame[]
+): string | undefined {
+  for (let i = frames.length - 1; i >= 0; i--) {
+    const f = frames[i];
+    if (worldX >= f.x && worldX <= f.x + f.width && worldY >= f.y && worldY <= f.y + f.height) {
+      return f.id;
+    }
+  }
+  return undefined;
+}
 
 function clampChatPanelWidth(value: unknown, fallback = 33): number {
   const num = Number(value);
@@ -334,6 +362,21 @@ export default function App() {
   const [connections, setConnections] = useState<CanvasConnection[]>(INITIAL_STARTER_CONNECTIONS);
   const [textStickers, setTextStickers] = useState<CanvasTextSticker[]>([]);
   const [groupFrames, setGroupFrames] = useState<CanvasGroupFrame[]>([]);
+  const [canvases, setCanvases] = useState<CanvasTab[]>(() => [
+    {
+      id: 'canvas-1',
+      name: 'Canvas 1',
+      camera: { x: 40, y: 30, zoom: 0.85 },
+      cards: INITIAL_STARTER_CARDS,
+      connections: INITIAL_STARTER_CONNECTIONS,
+      textStickers: [],
+      groupFrames: [],
+    },
+  ]);
+  const [activeCanvasId, setActiveCanvasId] = useState<string>('canvas-1');
+  const [editingCanvasTabId, setEditingCanvasTabId] = useState<string | null>(null);
+  const [editingCanvasName, setEditingCanvasName] = useState<string>('');
+  const [canvasPendingDeleteId, setCanvasPendingDeleteId] = useState<string | null>(null);
   const [attachedAudioIds, setAttachedAudioIds] = useState<string[]>([]);
 
   const initialEmptyChat = useMemo(() => createEmptyChatSession(), []);
@@ -388,6 +431,15 @@ export default function App() {
   const allowServerSaveRef = useRef<boolean>(false);
   const skipNextSaveRef = useRef<boolean>(false);
   const appliedConfigFallbackRef = useRef<boolean>(false);
+  const undoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
+  const redoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
+  const lastDragUndoAtRef = useRef<number>(0);
+  const clipboardRef = useRef<{
+    cards: CanvasCard[];
+    stickers: CanvasTextSticker[];
+    connections: CanvasConnection[];
+    pasteCount: number;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -500,18 +552,68 @@ export default function App() {
     );
     setSettings(nextSettings);
 
-    const resetResult = resetStuckRenderingCards(
-      Array.isArray(proj.cards) ? proj.cards : INITIAL_STARTER_CARDS
-    );
-    const migrated = migrateLegacyAudioBindingsToWires(
-      resetResult.cards,
-      Array.isArray(proj.connections) ? proj.connections : INITIAL_STARTER_CONNECTIONS
-    );
-    setCards(migrated.cards);
-    setConnections(migrated.connections);
-    setTextStickers(Array.isArray(proj.textStickers) ? proj.textStickers : []);
-    setGroupFrames(Array.isArray(proj.groupFrames) ? proj.groupFrames : []);
-    if (proj.camera) setCamera(proj.camera);
+    const defaultTabName = hydratedLang === 'ru' ? 'Холст 1' : 'Canvas 1';
+    if (Array.isArray(proj.canvases) && proj.canvases.length > 0) {
+      const normalizedTabs: CanvasTab[] = proj.canvases.map((tab, idx) => {
+        const tabReset = resetStuckRenderingCards(Array.isArray(tab.cards) ? tab.cards : []);
+        const tabMigrated = migrateLegacyAudioBindingsToWires(
+          tabReset.cards,
+          Array.isArray(tab.connections) ? tab.connections : []
+        );
+        return {
+          id: typeof tab.id === 'string' && tab.id ? tab.id : `canvas-${idx + 1}`,
+          name:
+            typeof tab.name === 'string' && tab.name.trim()
+              ? tab.name.trim()
+              : hydratedLang === 'ru'
+              ? `Холст ${idx + 1}`
+              : `Canvas ${idx + 1}`,
+          camera: tab.camera ?? { x: 40, y: 30, zoom: 0.85 },
+          cards: tabMigrated.cards,
+          connections: tabMigrated.connections,
+          textStickers: Array.isArray(tab.textStickers) ? tab.textStickers : [],
+          groupFrames: Array.isArray(tab.groupFrames) ? tab.groupFrames : [],
+        };
+      });
+      const activeTab =
+        normalizedTabs.find((tab) => tab.id === proj.activeCanvasId) ?? normalizedTabs[0];
+      setCanvases(normalizedTabs);
+      setActiveCanvasId(activeTab.id);
+      setCards(activeTab.cards);
+      setConnections(activeTab.connections);
+      setTextStickers(activeTab.textStickers);
+      setGroupFrames(activeTab.groupFrames);
+      setCamera(activeTab.camera);
+    } else {
+      const resetResult = resetStuckRenderingCards(
+        Array.isArray(proj.cards) ? proj.cards : INITIAL_STARTER_CARDS
+      );
+      const migrated = migrateLegacyAudioBindingsToWires(
+        resetResult.cards,
+        Array.isArray(proj.connections) ? proj.connections : INITIAL_STARTER_CONNECTIONS
+      );
+      const nextStickers = Array.isArray(proj.textStickers) ? proj.textStickers : [];
+      const nextGroups = Array.isArray(proj.groupFrames) ? proj.groupFrames : [];
+      const nextCam = proj.camera ?? { x: 40, y: 30, zoom: 0.85 };
+      const initialTab: CanvasTab = {
+        id: 'canvas-1',
+        name: defaultTabName,
+        camera: nextCam,
+        cards: migrated.cards,
+        connections: migrated.connections,
+        textStickers: nextStickers,
+        groupFrames: nextGroups,
+      };
+      setCanvases([initialTab]);
+      setActiveCanvasId(initialTab.id);
+      setCards(initialTab.cards);
+      setConnections(initialTab.connections);
+      setTextStickers(initialTab.textStickers);
+      setGroupFrames(initialTab.groupFrames);
+      setCamera(initialTab.camera);
+    }
+    undoStacksRef.current = {};
+    redoStacksRef.current = {};
 
     if (typeof proj.chatPanelWidth === 'number') {
       setSplitPercent(clampChatPanelWidth(proj.chatPanelWidth, 33));
@@ -637,6 +739,24 @@ export default function App() {
     }
 
     const normalizedSettings = ensureProvidersInSettings(settings);
+    const liveTabSnapshot: CanvasTab = {
+      id: activeCanvasId,
+      name:
+        canvases.find((c) => c.id === activeCanvasId)?.name ??
+        (normalizedSettings.language === 'ru' ? 'Холст 1' : 'Canvas 1'),
+      camera,
+      cards,
+      connections,
+      textStickers,
+      groupFrames,
+    };
+    const syncedCanvases =
+      canvases.length > 0
+        ? canvases.some((c) => c.id === activeCanvasId)
+          ? canvases.map((c) => (c.id === activeCanvasId ? liveTabSnapshot : c))
+          : [...canvases, liveTabSnapshot]
+        : [liveTabSnapshot];
+
     const stateToSave: PersistedStudioState = {
       schemaVersion: CURRENT_SCHEMA_VERSION,
       selectedModelId,
@@ -649,6 +769,8 @@ export default function App() {
       connections,
       textStickers,
       groupFrames,
+      canvases: syncedCanvases,
+      activeCanvasId,
       chatSessions,
       activeChatId,
       workspaceRules,
@@ -677,8 +799,10 @@ export default function App() {
 
     return () => clearTimeout(timer);
   }, [
+    activeCanvasId,
     activeChatId,
     camera,
+    canvases,
     cards,
     chatSessions,
     connections,
@@ -2712,6 +2836,14 @@ export default function App() {
                     level: r.level,
                   }))
                 : undefined,
+            videoTrim: inh.videoTrim
+              ? {
+                  startSec: inh.videoTrim.startSec,
+                  endSec: inh.videoTrim.endSec,
+                  speed: inh.videoTrim.speed,
+                  mute: inh.videoTrim.mute,
+                }
+              : undefined,
           };
         });
 
@@ -4020,9 +4152,27 @@ export default function App() {
           },
         ];
 
+    const undoSnap = cloneCanvasSnapshot({
+      cards,
+      connections,
+      textStickers,
+      groupFrames,
+    });
+    const prevUndo = undoStacksRef.current[activeCanvasId] ?? [];
+    undoStacksRef.current[activeCanvasId] = [
+      ...prevUndo.slice(-(MAX_UNDO_STEPS - 1)),
+      undoSnap,
+    ];
+    redoStacksRef.current[activeCanvasId] = [];
     setGroupFrames((prev) => [...prev, exampleGroup]);
-    setTextStickers((prev) => [...prev, ...exampleStickers]);
-    setCards((prev) => [...prev, ...exampleCards]);
+    setTextStickers((prev) => [
+      ...prev,
+      ...exampleStickers.map((s) => ({ ...s, groupId })),
+    ]);
+    setCards((prev) => [
+      ...prev,
+      ...exampleCards.map((c) => ({ ...c, groupId })),
+    ]);
     setConnections((prev) => [...prev, ...exampleConnections]);
     setQuickStartOpen(false);
 
@@ -4073,15 +4223,19 @@ export default function App() {
         : 'Example pipeline added — click "⚡ Generate Chain" on the Sequence node.'
     );
   }, [
+    activeCanvasId,
     activeLang,
     camera.x,
     camera.y,
     camera.zoom,
     cards,
     chatOverlayWidthPx,
+    connections,
+    groupFrames,
     libraryOverlayWidthPx,
     selectedFormat,
     showToast,
+    textStickers,
     windowWidth,
   ]);
 
@@ -4111,9 +4265,360 @@ export default function App() {
     [showToast]
   );
 
-  const handleMoveCard = useCallback((cardId: string, x: number, y: number) => {
-    setCards((prev) => prev.map((c) => (c.id === cardId ? { ...c, x, y } : c)));
+  const pushUndoSnapshot = useCallback(
+    (forCanvasId?: string) => {
+      const targetId = forCanvasId ?? activeCanvasId;
+      const snap = cloneCanvasSnapshot({
+        cards,
+        connections,
+        textStickers,
+        groupFrames,
+      });
+      const prev = undoStacksRef.current[targetId] ?? [];
+      undoStacksRef.current[targetId] = [...prev.slice(-(MAX_UNDO_STEPS - 1)), snap];
+      redoStacksRef.current[targetId] = [];
+    },
+    [activeCanvasId, cards, connections, groupFrames, textStickers]
+  );
+
+  const pushDragUndoSnapshot = useCallback(() => {
+    const now = Date.now();
+    if (now - lastDragUndoAtRef.current > 280) {
+      pushUndoSnapshot();
+    }
+    lastDragUndoAtRef.current = now;
+  }, [pushUndoSnapshot]);
+
+  const handleUndo = useCallback(() => {
+    const stack = undoStacksRef.current[activeCanvasId];
+    if (!stack || stack.length === 0) return;
+    const currentSnap = cloneCanvasSnapshot({
+      cards,
+      connections,
+      textStickers,
+      groupFrames,
+    });
+    const prevSnapshot = stack[stack.length - 1];
+    undoStacksRef.current[activeCanvasId] = stack.slice(0, -1);
+    const prevRedo = redoStacksRef.current[activeCanvasId] ?? [];
+    redoStacksRef.current[activeCanvasId] = [...prevRedo.slice(-(MAX_UNDO_STEPS - 1)), currentSnap];
+    lastDragUndoAtRef.current = 0;
+
+    setCards(prevSnapshot.cards);
+    setConnections(prevSnapshot.connections);
+    setTextStickers(prevSnapshot.textStickers);
+    setGroupFrames(prevSnapshot.groupFrames);
+
+    const cardIds = new Set(prevSnapshot.cards.map((c) => c.id));
+    if (selectedForEditId && !cardIds.has(selectedForEditId)) setSelectedForEditId(null);
+    if (fullscreenCardId && !cardIds.has(fullscreenCardId)) setFullscreenCardId(null);
+    showToast(activeLang === 'ru' ? 'Действие отменено' : 'Undone');
+  }, [
+    activeCanvasId,
+    activeLang,
+    cards,
+    connections,
+    fullscreenCardId,
+    groupFrames,
+    selectedForEditId,
+    showToast,
+    textStickers,
+  ]);
+
+  const handleRedo = useCallback(() => {
+    const stack = redoStacksRef.current[activeCanvasId];
+    if (!stack || stack.length === 0) return;
+    const currentSnap = cloneCanvasSnapshot({
+      cards,
+      connections,
+      textStickers,
+      groupFrames,
+    });
+    const nextSnapshot = stack[stack.length - 1];
+    redoStacksRef.current[activeCanvasId] = stack.slice(0, -1);
+    const prevUndo = undoStacksRef.current[activeCanvasId] ?? [];
+    undoStacksRef.current[activeCanvasId] = [...prevUndo.slice(-(MAX_UNDO_STEPS - 1)), currentSnap];
+    lastDragUndoAtRef.current = 0;
+
+    setCards(nextSnapshot.cards);
+    setConnections(nextSnapshot.connections);
+    setTextStickers(nextSnapshot.textStickers);
+    setGroupFrames(nextSnapshot.groupFrames);
+
+    const cardIds = new Set(nextSnapshot.cards.map((c) => c.id));
+    if (selectedForEditId && !cardIds.has(selectedForEditId)) setSelectedForEditId(null);
+    if (fullscreenCardId && !cardIds.has(fullscreenCardId)) setFullscreenCardId(null);
+    showToast(activeLang === 'ru' ? 'Действие возвращено' : 'Redone');
+  }, [
+    activeCanvasId,
+    activeLang,
+    cards,
+    connections,
+    fullscreenCardId,
+    groupFrames,
+    selectedForEditId,
+    showToast,
+    textStickers,
+  ]);
+
+  const handleCopySelection = useCallback(
+    (cardIds: string[], stickerIds: string[]) => {
+      const cardSet = new Set(cardIds);
+      const stickerSet = new Set(stickerIds);
+      const copiedCards = cards.filter((c) => cardSet.has(c.id));
+      const copiedStickers = textStickers.filter((s) => stickerSet.has(s.id));
+      if (copiedCards.length === 0 && copiedStickers.length === 0) return;
+      const copiedConns = connections.filter(
+        (conn) => cardSet.has(conn.fromCardId) && cardSet.has(conn.toCardId)
+      );
+      clipboardRef.current = {
+        cards: JSON.parse(JSON.stringify(copiedCards)) as CanvasCard[],
+        stickers: JSON.parse(JSON.stringify(copiedStickers)) as CanvasTextSticker[],
+        connections: JSON.parse(JSON.stringify(copiedConns)) as CanvasConnection[],
+        pasteCount: 0,
+      };
+      const total = copiedCards.length + copiedStickers.length;
+      showToast(
+        activeLang === 'ru' ? `Скопировано: ${total}` : `Copied ${total} item(s)`
+      );
+    },
+    [activeLang, cards, connections, showToast, textStickers]
+  );
+
+  const handlePasteClipboard = useCallback(() => {
+    const clip = clipboardRef.current;
+    if (!clip || (clip.cards.length === 0 && clip.stickers.length === 0)) return;
+    clip.pasteCount += 1;
+    const offset = 40 * clip.pasteCount;
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const cardIdMap = new Map<string, string>();
+
+    const pastedCards: CanvasCard[] = clip.cards.map((c, idx) => {
+      const nextId = `${c.cardType}-copy-${stamp}-${idx}`;
+      cardIdMap.set(c.id, nextId);
+      return {
+        ...JSON.parse(JSON.stringify(c)),
+        id: nextId,
+        x: Math.round(c.x + offset),
+        y: Math.round(c.y + offset),
+        parentId: undefined,
+        groupId: undefined,
+        createdAt: formatTime(),
+      } as CanvasCard;
+    });
+
+    const pastedStickers: CanvasTextSticker[] = clip.stickers.map((s, idx) => ({
+      ...JSON.parse(JSON.stringify(s)),
+      id: `txt-copy-${stamp}-${idx}`,
+      x: Math.round(s.x + offset),
+      y: Math.round(s.y + offset),
+      groupId: undefined,
+    }));
+
+    const pastedConns: CanvasConnection[] = clip.connections
+      .map((conn, idx) => {
+        const nextFrom = cardIdMap.get(conn.fromCardId);
+        const nextTo = cardIdMap.get(conn.toCardId);
+        if (!nextFrom || !nextTo) return null;
+        return {
+          ...conn,
+          id: `conn-copy-${stamp}-${idx}`,
+          fromCardId: nextFrom,
+          toCardId: nextTo,
+        };
+      })
+      .filter((x): x is CanvasConnection => x !== null);
+
+    pushUndoSnapshot();
+    if (pastedCards.length > 0) setCards((prev) => [...prev, ...pastedCards]);
+    if (pastedStickers.length > 0) setTextStickers((prev) => [...prev, ...pastedStickers]);
+    if (pastedConns.length > 0) setConnections((prev) => [...prev, ...pastedConns]);
+
+    const total = pastedCards.length + pastedStickers.length;
+    showToast(activeLang === 'ru' ? `Вставлено: ${total}` : `Pasted ${total} item(s)`);
+    return {
+      cardIds: pastedCards.map((c) => c.id),
+      stickerIds: pastedStickers.map((s) => s.id),
+    };
+  }, [activeLang, pushUndoSnapshot, showToast]);
+
+  const flushActiveCanvasIntoTabs = useCallback(
+    (tabs: CanvasTab[]): CanvasTab[] => {
+      const exists = tabs.some((tab) => tab.id === activeCanvasId);
+      const live: CanvasTab = {
+        id: activeCanvasId,
+        name:
+          tabs.find((tab) => tab.id === activeCanvasId)?.name ??
+          (activeLang === 'ru' ? 'Холст 1' : 'Canvas 1'),
+        camera,
+        cards,
+        connections,
+        textStickers,
+        groupFrames,
+      };
+      return exists ? tabs.map((tab) => (tab.id === activeCanvasId ? live : tab)) : [...tabs, live];
+    },
+    [activeCanvasId, activeLang, camera, cards, connections, groupFrames, textStickers]
+  );
+
+  const handleSwitchCanvas = useCallback(
+    (targetId: string) => {
+      if (targetId === activeCanvasId) return;
+      const flushed = flushActiveCanvasIntoTabs(canvases);
+      const target = flushed.find((tab) => tab.id === targetId);
+      if (!target) return;
+
+      if (cameraAnimRef.current !== null) {
+        window.cancelAnimationFrame(cameraAnimRef.current);
+        cameraAnimRef.current = null;
+      }
+      lastDragUndoAtRef.current = 0;
+      setCanvases(flushed);
+      setActiveCanvasId(target.id);
+      setCamera(target.camera);
+      setCards(target.cards);
+      setConnections(target.connections);
+      setTextStickers(target.textStickers);
+      setGroupFrames(target.groupFrames);
+      setSelectedForEditId(null);
+      setFullscreenCardId(null);
+      setAttachedAudioIds([]);
+      setEditingCanvasTabId(null);
+    },
+    [activeCanvasId, canvases, flushActiveCanvasIntoTabs]
+  );
+
+  const handleCreateCanvas = useCallback(() => {
+    const flushed = flushActiveCanvasIntoTabs(canvases);
+    const nextIndex = flushed.length + 1;
+    const prefix = activeLang === 'ru' ? 'Холст' : 'Canvas';
+    let nextNum = nextIndex;
+    const existingNames = new Set(flushed.map((tab) => tab.name.trim().toLowerCase()));
+    while (existingNames.has(`${prefix} ${nextNum}`.toLowerCase())) {
+      nextNum += 1;
+    }
+    const newTab: CanvasTab = {
+      id: `canvas-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${prefix} ${nextNum}`,
+      camera: { x: 40, y: 30, zoom: 0.85 },
+      cards: [],
+      connections: [],
+      textStickers: [],
+      groupFrames: [],
+    };
+    if (cameraAnimRef.current !== null) {
+      window.cancelAnimationFrame(cameraAnimRef.current);
+      cameraAnimRef.current = null;
+    }
+    lastDragUndoAtRef.current = 0;
+    setCanvases([...flushed, newTab]);
+    setActiveCanvasId(newTab.id);
+    setCamera(newTab.camera);
+    setCards([]);
+    setConnections([]);
+    setTextStickers([]);
+    setGroupFrames([]);
+    setSelectedForEditId(null);
+    setFullscreenCardId(null);
+    setAttachedAudioIds([]);
+    setEditingCanvasTabId(null);
+  }, [activeLang, canvases, flushActiveCanvasIntoTabs]);
+
+  const handleStartRenameCanvas = useCallback((tab: CanvasTab) => {
+    setEditingCanvasTabId(tab.id);
+    setEditingCanvasName(tab.name);
   }, []);
+
+  const handleCommitRenameCanvas = useCallback(() => {
+    if (!editingCanvasTabId) return;
+    const trimmed = editingCanvasName.trim();
+    if (trimmed) {
+      setCanvases((prev) =>
+        prev.map((tab) => (tab.id === editingCanvasTabId ? { ...tab, name: trimmed } : tab))
+      );
+    }
+    setEditingCanvasTabId(null);
+    setEditingCanvasName('');
+  }, [editingCanvasName, editingCanvasTabId]);
+
+  const handleConfirmDeleteCanvas = useCallback(
+    (tabId: string) => {
+      if (canvases.length <= 1) {
+        setCanvasPendingDeleteId(null);
+        return;
+      }
+      const flushed = flushActiveCanvasIntoTabs(canvases);
+      const idx = flushed.findIndex((tab) => tab.id === tabId);
+      if (idx === -1) {
+        setCanvasPendingDeleteId(null);
+        return;
+      }
+      const remaining = flushed.filter((tab) => tab.id !== tabId);
+      delete undoStacksRef.current[tabId];
+      delete redoStacksRef.current[tabId];
+      setCanvases(remaining);
+      setCanvasPendingDeleteId(null);
+      setEditingCanvasTabId(null);
+
+      if (tabId === activeCanvasId) {
+        const nextTab = remaining[Math.max(0, Math.min(idx, remaining.length - 1))];
+        if (cameraAnimRef.current !== null) {
+          window.cancelAnimationFrame(cameraAnimRef.current);
+          cameraAnimRef.current = null;
+        }
+        lastDragUndoAtRef.current = 0;
+        setActiveCanvasId(nextTab.id);
+        setCamera(nextTab.camera);
+        setCards(nextTab.cards);
+        setConnections(nextTab.connections);
+        setTextStickers(nextTab.textStickers);
+        setGroupFrames(nextTab.groupFrames);
+        setSelectedForEditId(null);
+        setFullscreenCardId(null);
+        setAttachedAudioIds([]);
+      }
+      showToast(activeLang === 'ru' ? 'Холст удалён' : 'Canvas deleted');
+    },
+    [activeCanvasId, activeLang, canvases, flushActiveCanvasIntoTabs, showToast]
+  );
+
+  useEffect(() => {
+    if (!canvasPendingDeleteId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setCanvasPendingDeleteId(null);
+      } else if (e.key === 'Enter') {
+        const target = e.target as HTMLElement | null;
+        if (target?.tagName === 'TEXTAREA' || target?.tagName === 'INPUT') return;
+        e.preventDefault();
+        handleConfirmDeleteCanvas(canvasPendingDeleteId);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [canvasPendingDeleteId, handleConfirmDeleteCanvas]);
+
+  const handleMoveCard = useCallback(
+    (cardId: string, x: number, y: number) => {
+      pushDragUndoSnapshot();
+      setCards((prev) =>
+        prev.map((c) => {
+          if (c.id !== cardId) return c;
+          const box = getCardPreviewBox(c.format, c.cardType);
+          const cx = x + box.width / 2;
+          const cy = y + (box.height + 90) / 2;
+          return {
+            ...c,
+            x,
+            y,
+            groupId: findEnclosingGroupId(cx, cy, groupFrames),
+          };
+        })
+      );
+    },
+    [groupFrames, pushDragUndoSnapshot]
+  );
 
   const handleMoveBatch = useCallback(
     (
@@ -4121,25 +4626,42 @@ export default function App() {
       stickerPositions: Record<string, { x: number; y: number }>
     ) => {
       const cardKeys = Object.keys(cardPositions);
+      const stickerKeys = Object.keys(stickerPositions);
+      if (cardKeys.length === 0 && stickerKeys.length === 0) return;
+      pushDragUndoSnapshot();
       if (cardKeys.length > 0) {
         setCards((prev) =>
           prev.map((c) => {
             const pos = cardPositions[c.id];
-            return pos ? { ...c, x: pos.x, y: pos.y } : c;
+            if (!pos) return c;
+            const box = getCardPreviewBox(c.format, c.cardType);
+            const cx = pos.x + box.width / 2;
+            const cy = pos.y + (box.height + 90) / 2;
+            return {
+              ...c,
+              x: pos.x,
+              y: pos.y,
+              groupId: findEnclosingGroupId(cx, cy, groupFrames),
+            };
           })
         );
       }
-      const stickerKeys = Object.keys(stickerPositions);
       if (stickerKeys.length > 0) {
         setTextStickers((prev) =>
           prev.map((s) => {
             const pos = stickerPositions[s.id];
-            return pos ? { ...s, x: pos.x, y: pos.y } : s;
+            if (!pos) return s;
+            return {
+              ...s,
+              x: pos.x,
+              y: pos.y,
+              groupId: findEnclosingGroupId(pos.x, pos.y, groupFrames),
+            };
           })
         );
       }
     },
-    []
+    [groupFrames, pushDragUndoSnapshot]
   );
 
   const deleteFilesFromDisk = useCallback(
@@ -4170,6 +4692,7 @@ export default function App() {
 
   const handleConfirmDeleteCard = useCallback(
     (cardId: string, deleteFromDisk = false) => {
+      pushUndoSnapshot();
       const target = cards.find((c) => c.id === cardId);
       renderControllersRef.current[cardId]?.abort();
       delete renderControllersRef.current[cardId];
@@ -4188,11 +4711,12 @@ export default function App() {
         });
       }
     },
-    [cards, deleteFilesFromDisk, fullscreenCardId, selectedForEditId, showToast]
+    [cards, deleteFilesFromDisk, fullscreenCardId, pushUndoSnapshot, selectedForEditId, showToast]
   );
 
   const handleConfirmBulkDelete = useCallback(
     (cardIds: string[], stickerIds: string[], deleteFromDisk: boolean) => {
+      pushUndoSnapshot();
       const cardIdSet = new Set(cardIds);
       const stickerIdSet = new Set(stickerIds);
       const targetCards = cards.filter((c) => cardIdSet.has(c.id));
@@ -4226,7 +4750,7 @@ export default function App() {
         showToast(tRef.current.toasts.bulkDeleted(total, 0));
       }
     },
-    [cards, deleteFilesFromDisk, fullscreenCardId, selectedForEditId, showToast]
+    [cards, deleteFilesFromDisk, fullscreenCardId, pushUndoSnapshot, selectedForEditId, showToast]
   );
 
   const handleToggleSelectForEdit = useCallback(
@@ -4268,6 +4792,7 @@ export default function App() {
   const handleDeleteConnections = useCallback(
     (connIds: string[]) => {
       if (connIds.length === 0) return;
+      pushUndoSnapshot();
       const idSet = new Set(connIds);
       setConnections((prev) => prev.filter((c) => !idSet.has(c.id)));
       showToast(
@@ -4276,7 +4801,7 @@ export default function App() {
           : tRef.current.toasts.wireDeleted
       );
     },
-    [showToast]
+    [pushUndoSnapshot, showToast]
   );
 
   const handleConfirmBreakConnections = useCallback(
@@ -4293,66 +4818,70 @@ export default function App() {
       const pinType = resolveConnectionPinType({ ...conn, id: '' }, cardMap);
       const defaultColor = getPinDefaultColor(pinType);
 
-      setConnections((prev) => {
-        // Guard against cycles on white Exec flow wires
-        if (pinType === 'exec' && wouldCreateExecCycle(conn.fromCardId, conn.toCardId, prev, cardMap)) {
-          return prev;
+      if (
+        pinType === 'exec' &&
+        wouldCreateExecCycle(conn.fromCardId, conn.toCardId, connections, cardMap)
+      ) {
+        return;
+      }
+
+      const duplicate = connections.some((existing) => {
+        const existingType = resolveConnectionPinType(existing, cardMap);
+        if (existingType !== pinType) return false;
+        if (
+          existing.fromCardId === conn.fromCardId &&
+          existing.toCardId === conn.toCardId &&
+          (existing.fromPinId ?? '') === (conn.fromPinId ?? '') &&
+          (existing.toPinId ?? '') === (conn.toPinId ?? '')
+        ) {
+          return true;
         }
-
-        // Allow multiple audio, image, and data inputs per video card.
-        // Deduplicate only the exact same (from, to, pinType) edge.
-        const duplicate = prev.some((existing) => {
-          const existingType = resolveConnectionPinType(existing, cardMap);
-          if (existingType !== pinType) return false;
-          if (
-            existing.fromCardId === conn.fromCardId &&
-            existing.toCardId === conn.toCardId &&
-            (existing.fromPinId ?? '') === (conn.fromPinId ?? '') &&
-            (existing.toPinId ?? '') === (conn.toPinId ?? '')
-          ) {
-            return true;
-          }
-          if (
-            pinType !== 'exec' &&
-            existing.fromCardId === conn.toCardId &&
-            existing.toCardId === conn.fromCardId &&
-            (existing.fromPinId ?? '') === (conn.toPinId ?? '') &&
-            (existing.toPinId ?? '') === (conn.fromPinId ?? '')
-          ) {
-            return true;
-          }
-          return false;
-        });
-        if (duplicate) return prev;
-
-        return [
-          ...prev,
-          {
-            ...conn,
-            id: `conn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            pinType,
-            color: defaultColor,
-          },
-        ];
+        if (
+          pinType !== 'exec' &&
+          existing.fromCardId === conn.toCardId &&
+          existing.toCardId === conn.fromCardId &&
+          (existing.fromPinId ?? '') === (conn.toPinId ?? '') &&
+          (existing.toPinId ?? '') === (conn.fromPinId ?? '')
+        ) {
+          return true;
+        }
+        return false;
       });
+      if (duplicate) return;
+
+      pushUndoSnapshot();
+      setConnections((prev) => [
+        ...prev,
+        {
+          ...conn,
+          id: `conn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          pinType,
+          color: defaultColor,
+        },
+      ]);
     },
-    [cards]
+    [cards, connections, pushUndoSnapshot]
   );
 
   // Detective Board annotations: Text Stickers & Group Frames
-  const handleAddTextSticker = useCallback((worldX: number, worldY: number) => {
-    const sticker: CanvasTextSticker = {
-      id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      x: Math.round(worldX),
-      y: Math.round(worldY),
-      text: tRef.current.canvas.newHeadingDefault,
-      font: 'sans',
-      size: 'lg',
-      style: 'plain',
-      color: 'slate',
-    };
-    setTextStickers((prev) => [...prev, sticker]);
-  }, []);
+  const handleAddTextSticker = useCallback(
+    (worldX: number, worldY: number) => {
+      pushUndoSnapshot();
+      const sticker: CanvasTextSticker = {
+        id: `txt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        x: Math.round(worldX),
+        y: Math.round(worldY),
+        groupId: findEnclosingGroupId(worldX, worldY, groupFrames),
+        text: tRef.current.canvas.newHeadingDefault,
+        font: 'sans',
+        size: 'lg',
+        style: 'plain',
+        color: 'slate',
+      };
+      setTextStickers((prev) => [...prev, sticker]);
+    },
+    [groupFrames, pushUndoSnapshot]
+  );
 
   const handleUpdateTextSticker = useCallback(
     (stickerId: string, patch: Partial<CanvasTextSticker>) => {
@@ -4363,25 +4892,34 @@ export default function App() {
     []
   );
 
-  const handleDeleteTextSticker = useCallback((stickerId: string) => {
-    setTextStickers((prev) => prev.filter((s) => s.id !== stickerId));
-  }, []);
+  const handleDeleteTextSticker = useCallback(
+    (stickerId: string) => {
+      pushUndoSnapshot();
+      setTextStickers((prev) => prev.filter((s) => s.id !== stickerId));
+    },
+    [pushUndoSnapshot]
+  );
 
-  const handleAddGroupFrame = useCallback((worldX: number, worldY: number) => {
-    const frame: CanvasGroupFrame = {
-      id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      x: Math.round(worldX),
-      y: Math.round(worldY),
-      width: 520,
-      height: 380,
-      title: tRef.current.canvas.newGroupDefault,
-      color: 'blue',
-    };
-    setGroupFrames((prev) => [...prev, frame]);
-  }, []);
+  const handleAddGroupFrame = useCallback(
+    (worldX: number, worldY: number) => {
+      pushUndoSnapshot();
+      const frame: CanvasGroupFrame = {
+        id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        x: Math.round(worldX),
+        y: Math.round(worldY),
+        width: 520,
+        height: 380,
+        title: tRef.current.canvas.newGroupDefault,
+        color: 'blue',
+      };
+      setGroupFrames((prev) => [...prev, frame]);
+    },
+    [pushUndoSnapshot]
+  );
 
   const handleAddEmptyVideoNode = useCallback(
     (worldX: number, worldY: number) => {
+      pushUndoSnapshot();
       const currT = tRef.current;
       const box = getCardPreviewBox(selectedFormat, 'video');
       const totalH = 42 + box.height + 72;
@@ -4392,6 +4930,7 @@ export default function App() {
         videoSourceType: 'scene',
         x: Math.round(worldX - box.width / 2),
         y: Math.round(worldY - totalH / 2),
+        groupId: findEnclosingGroupId(worldX, worldY, groupFrames),
         title: currT.cards.emptyScene,
         summary: currT.cards.awaitingGeneration,
         version: 1,
@@ -4408,11 +4947,12 @@ export default function App() {
       setSelectedForEditId(newCardId);
       showToast(currT.toasts.emptySceneAdded);
     },
-    [selectedFormat, showToast]
+    [groupFrames, pushUndoSnapshot, selectedFormat, showToast]
   );
 
   const handleAddFilterNode = useCallback(
     (worldX: number, worldY: number) => {
+      pushUndoSnapshot();
       const currT = tRef.current;
       const box = getCardPreviewBox(selectedFormat, 'filter');
       const totalH = 42 + box.height;
@@ -4422,6 +4962,7 @@ export default function App() {
         cardType: 'filter',
         x: Math.round(worldX - box.width / 2),
         y: Math.round(worldY - totalH / 2),
+        groupId: findEnclosingGroupId(worldX, worldY, groupFrames),
         title: currT.cards.filterTitle,
         summary: currT.cards.filterBadge,
         version: 1,
@@ -4440,7 +4981,7 @@ export default function App() {
       setCards((prev) => [...prev, filterCard]);
       showToast(currT.toasts.filterAdded);
     },
-    [selectedFormat, showToast]
+    [groupFrames, pushUndoSnapshot, selectedFormat, showToast]
   );
 
   const handleUpdateFilterConfig = useCallback(
@@ -4693,11 +5234,13 @@ export default function App() {
         'image-prep': currT.nodeLibrary.presets.imagePrepTitle,
         'premiere-xml': currT.nodeLibrary.presets.premiereXmlTitle,
       };
+      pushUndoSnapshot();
       const newCard: CanvasCard = {
         id: newCardId,
         cardType: kind,
         x: Math.round(worldX - box.width / 2),
         y: Math.round(worldY - totalH / 2),
+        groupId: findEnclosingGroupId(worldX, worldY, groupFrames),
         title: titleMap[kind],
         summary: '',
         version: 1,
@@ -4724,7 +5267,7 @@ export default function App() {
       };
       setCards((prev) => [...prev, newCard]);
     },
-    [selectedFormat]
+    [groupFrames, pushUndoSnapshot, selectedFormat]
   );
 
   const handleInsertNodePreset = useCallback(
@@ -4746,6 +5289,10 @@ export default function App() {
         handleAddEmptyVideoNode(wx, wy);
       } else if (preset === 'filter') {
         handleAddFilterNode(wx, wy);
+      } else if (preset === 'text-note') {
+        handleAddTextSticker(wx - 120, wy - 20);
+      } else if (preset === 'group-frame') {
+        handleAddGroupFrame(wx - 260, wy - 190);
       } else {
         handleAddUtilityNode(preset, wx, wy);
       }
@@ -4757,6 +5304,8 @@ export default function App() {
       chatOverlayWidthPx,
       handleAddEmptyVideoNode,
       handleAddFilterNode,
+      handleAddGroupFrame,
+      handleAddTextSticker,
       handleAddUtilityNode,
       libraryOverlayWidthPx,
       windowWidth,
@@ -4785,51 +5334,42 @@ export default function App() {
 
   const handleMoveGroupFrame = useCallback(
     (frameId: string, dx: number, dy: number) => {
-      const frame = groupFrames.find((f) => f.id === frameId);
-      if (!frame) return;
-
-      const x1 = frame.x;
-      const y1 = frame.y;
-      const x2 = frame.x + frame.width;
-      const y2 = frame.y + frame.height;
-
-      const movedCardIds = new Set<string>();
-      for (const c of cards) {
-        const box = getCardPreviewBox(c.format, c.cardType);
-        const cx = c.x + box.width / 2;
-        const cy = c.y + (box.height + 90) / 2;
-        if (cx >= x1 && cx <= x2 && cy >= y1 && cy <= y2) {
-          movedCardIds.add(c.id);
-        }
-      }
-
-      const movedStickerIds = new Set<string>();
-      for (const s of textStickers) {
-        if (s.x >= x1 && s.x <= x2 && s.y >= y1 && s.y <= y2) {
-          movedStickerIds.add(s.id);
-        }
-      }
-
+      pushDragUndoSnapshot();
+      // Move ONLY nodes explicitly owned by this group frame (never sweep unrelated cards).
       setGroupFrames((prev) =>
         prev.map((f) => (f.id === frameId ? { ...f, x: f.x + dx, y: f.y + dy } : f))
       );
-      if (movedCardIds.size > 0) {
-        setCards((prev) =>
-          prev.map((c) => (movedCardIds.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c))
-        );
-      }
-      if (movedStickerIds.size > 0) {
-        setTextStickers((prev) =>
-          prev.map((s) => (movedStickerIds.has(s.id) ? { ...s, x: s.x + dx, y: s.y + dy } : s))
-        );
-      }
+      setCards((prev) =>
+        prev.some((c) => c.groupId === frameId)
+          ? prev.map((c) => (c.groupId === frameId ? { ...c, x: c.x + dx, y: c.y + dy } : c))
+          : prev
+      );
+      setTextStickers((prev) =>
+        prev.some((s) => s.groupId === frameId)
+          ? prev.map((s) => (s.groupId === frameId ? { ...s, x: s.x + dx, y: s.y + dy } : s))
+          : prev
+      );
     },
-    [cards, groupFrames, textStickers]
+    [pushDragUndoSnapshot]
   );
 
-  const handleDeleteGroupFrame = useCallback((frameId: string) => {
-    setGroupFrames((prev) => prev.filter((f) => f.id !== frameId));
-  }, []);
+  const handleDeleteGroupFrame = useCallback(
+    (frameId: string) => {
+      pushUndoSnapshot();
+      setGroupFrames((prev) => prev.filter((f) => f.id !== frameId));
+      setCards((prev) =>
+        prev.some((c) => c.groupId === frameId)
+          ? prev.map((c) => (c.groupId === frameId ? { ...c, groupId: undefined } : c))
+          : prev
+      );
+      setTextStickers((prev) =>
+        prev.some((s) => s.groupId === frameId)
+          ? prev.map((s) => (s.groupId === frameId ? { ...s, groupId: undefined } : s))
+          : prev
+      );
+    },
+    [pushUndoSnapshot]
+  );
 
   const handleFocusCard = useCallback(
     (cardId: string) => {
@@ -5147,6 +5687,104 @@ export default function App() {
             </button>
           </div>
 
+          {/* Multi-Canvas Tabs Bar */}
+          <div
+            style={{
+              left: `${chatOverlayWidthPx + (isChatCollapsed ? 52 : 12)}px`,
+              right: `${libraryOverlayWidthPx + (isLibraryOpen ? 12 : 158)}px`,
+            }}
+            className="pointer-events-none absolute top-3.5 z-30 flex items-center transition-[left,right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+          >
+            <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-white/[0.1] bg-[#121216]/85 p-1 shadow-xl backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              {canvases.map((tab) => {
+                const isActive = tab.id === activeCanvasId;
+                const isEditing = editingCanvasTabId === tab.id;
+                return (
+                  <div
+                    key={tab.id}
+                    onClick={() => {
+                      if (!isEditing) handleSwitchCanvas(tab.id);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      handleStartRenameCanvas(tab);
+                    }}
+                    title={
+                      activeLang === 'ru'
+                        ? 'Двойной клик для переименования'
+                        : 'Double-click to rename'
+                    }
+                    className={`group flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+                      isActive
+                        ? 'bg-white/[0.12] text-white shadow-sm'
+                        : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                    }`}
+                  >
+                    {isEditing ? (
+                      <input
+                        autoFocus
+                        value={editingCanvasName}
+                        onChange={(e) => setEditingCanvasName(e.target.value)}
+                        onClick={(e) => e.stopPropagation()}
+                        onBlur={handleCommitRenameCanvas}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleCommitRenameCanvas();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingCanvasTabId(null);
+                            setEditingCanvasName('');
+                          }
+                        }}
+                        className="w-24 rounded bg-[#18181F] px-1 py-0.5 text-[11px] text-white outline-none ring-1 ring-white/25"
+                      />
+                    ) : (
+                      <span className="max-w-[120px] truncate whitespace-nowrap">{tab.name}</span>
+                    )}
+                    {!isEditing && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleStartRenameCanvas(tab);
+                        }}
+                        title={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
+                        aria-label={activeLang === 'ru' ? 'Переименовать холст' : 'Rename canvas'}
+                        className="hidden h-4 w-4 items-center justify-center rounded text-zinc-400 transition-colors hover:bg-white/10 hover:text-white group-hover:inline-flex"
+                      >
+                        <Pencil className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                    {!isEditing && canvases.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCanvasPendingDeleteId(tab.id);
+                        }}
+                        title={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
+                        aria-label={activeLang === 'ru' ? 'Закрыть холст' : 'Delete canvas'}
+                        className="inline-flex h-4 w-4 items-center justify-center rounded text-zinc-500 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                onClick={handleCreateCanvas}
+                title={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
+                aria-label={activeLang === 'ru' ? 'Новый холст' : 'New canvas'}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
         <InfiniteCanvas
           cards={cards}
           connections={connections}
@@ -5155,10 +5793,15 @@ export default function App() {
           camera={camera}
           leftSafeInsetPx={chatOverlayWidthPx}
           rightSafeInsetPx={libraryOverlayWidthPx}
+          activeCanvasId={activeCanvasId}
           selectedForEditId={selectedForEditId}
           fullscreenCardId={fullscreenCardId}
           attachedAudioIds={attachedAudioIds}
           onCameraChange={setCamera}
+          onCopySelection={handleCopySelection}
+          onPasteClipboard={handlePasteClipboard}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
           onMoveCard={handleMoveCard}
           onMoveBatch={handleMoveBatch}
           onOpenFullscreen={(cardId) => setFullscreenCardId(cardId)}
@@ -5464,6 +6107,60 @@ export default function App() {
         onClose={() => setQuickStartOpen(false)}
         onLoadExampleGraph={handleLoadExampleGraph}
       />
+
+      {/* Delete Canvas Tab Confirmation Modal */}
+      <AnimatedModal
+        isOpen={Boolean(canvasPendingDeleteId)}
+        onClose={() => setCanvasPendingDeleteId(null)}
+      >
+        {canvasPendingDeleteId && (() => {
+          const targetTab = canvases.find((tab) => tab.id === canvasPendingDeleteId);
+          return (
+            <div className="mx-auto w-full max-w-md rounded-[14px] border border-white/[0.08] bg-[#0D0F14]/98 text-[#F4F4F5] shadow-[0_32px_80px_rgba(0,0,0,0.82)] backdrop-blur-xl overflow-hidden">
+              <div className="flex items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-100">
+                  <Trash2 className="h-4 w-4 text-zinc-400" />
+                  <span>{activeLang === 'ru' ? 'Удалить холст?' : 'Delete canvas?'}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCanvasPendingDeleteId(null)}
+                  aria-label={t.common.close}
+                  className="rounded-md p-1 text-zinc-500 transition-colors hover:bg-white/[0.06] hover:text-zinc-100"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="px-5 py-4 space-y-2">
+                <p className="text-[13px] font-medium text-zinc-100 truncate">
+                  «{targetTab?.name ?? ''}»
+                </p>
+                <p className="text-xs leading-relaxed text-zinc-400">
+                  {activeLang === 'ru'
+                    ? 'Все ноды, провода и заметки на этом холсте будут удалены без возможности восстановления.'
+                    : 'All nodes, wires, and notes on this canvas will be permanently removed.'}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2 border-t border-white/[0.07] bg-[#0A0C10] px-5 py-3">
+                <button
+                  type="button"
+                  onClick={() => setCanvasPendingDeleteId(null)}
+                  className="rounded-lg border border-white/[0.09] bg-white/[0.03] px-3.5 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                >
+                  {t.common.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmDeleteCanvas(canvasPendingDeleteId)}
+                  className="rounded-lg bg-rose-500/90 px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-rose-500"
+                >
+                  {activeLang === 'ru' ? 'Удалить' : 'Delete'}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+      </AnimatedModal>
       </div>
     </I18nProvider>
   );

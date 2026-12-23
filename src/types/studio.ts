@@ -247,6 +247,8 @@ export interface CanvasCard {
   modelLabel: string;
   createdAt: string;
   parentId?: string;
+  /** Explicit group frame membership (dragging a group only moves members with this ID). */
+  groupId?: string;
   errorMessage?: string;
   progressPercent?: number;
   progressStage?: string;
@@ -323,6 +325,8 @@ export interface CanvasTextSticker {
   size: StickerSize;
   style: StickerStyle;
   color: GroupColor;
+  /** Explicit group frame membership. */
+  groupId?: string;
 }
 
 export interface CanvasGroupFrame {
@@ -415,6 +419,16 @@ export interface ChatSession {
   sessionCostRub: number;
 }
 
+export interface CanvasTab {
+  id: string;
+  name: string;
+  camera: CanvasCamera;
+  cards: CanvasCard[];
+  connections: CanvasConnection[];
+  textStickers: CanvasTextSticker[];
+  groupFrames: CanvasGroupFrame[];
+}
+
 export interface PersistedStudioState {
   schemaVersion: number;
   language?: StudioLanguage;
@@ -427,6 +441,8 @@ export interface PersistedStudioState {
   connections: CanvasConnection[];
   textStickers?: CanvasTextSticker[];
   groupFrames?: CanvasGroupFrame[];
+  canvases?: CanvasTab[];
+  activeCanvasId?: string;
   chatSessions: ChatSession[];
   activeChatId: string;
   // Legacy fields kept optional for smooth migration

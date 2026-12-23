@@ -519,7 +519,7 @@ const EN: StudioTranslations = {
   },
   canvas: {
     libraryButton: 'Library',
-    libraryOpenTooltip: 'Open Node Library',
+    libraryOpenTooltip: 'Open Library',
     expandChatTooltip: 'Expand chat panel',
     emptyTitle: 'Canvas is empty',
     emptyDescBeforeAudio: 'Drag video, audio (',
@@ -584,7 +584,7 @@ const EN: StudioTranslations = {
     stickerDeleteAria: 'Delete text',
   },
   nodeLibrary: {
-    title: 'Node Library',
+    title: 'Library',
     closeAria: 'Close library',
     searchPlaceholder: 'Search nodes...',
     clearSearchAria: 'Clear search',
@@ -1057,7 +1057,7 @@ const RU: StudioTranslations = {
   },
   canvas: {
     libraryButton: 'Библиотека',
-    libraryOpenTooltip: 'Открыть библиотеку нод',
+    libraryOpenTooltip: 'Открыть библиотеку',
     expandChatTooltip: 'Развернуть панель чата',
     emptyTitle: 'Холст пуст',
     emptyDescBeforeAudio: 'Перетащите сюда видео, аудио (',
@@ -1123,7 +1123,7 @@ const RU: StudioTranslations = {
     stickerDeleteAria: 'Удалить текст',
   },
   nodeLibrary: {
-    title: 'Библиотека нод',
+    title: 'Библиотека',
     closeAria: 'Закрыть библиотеку',
     searchPlaceholder: 'Поиск нод...',
     clearSearchAria: 'Очистить поиск',

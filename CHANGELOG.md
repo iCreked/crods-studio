@@ -4,6 +4,28 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.6] - 2026-12-23
+
+Canvas ergonomics, multi-canvas workflows, pinned `Library` items, redo history, and strict end-to-end node parameter enforcement.
+
+### Added
+
+- **Multi-Canvas Tabs:** Independent canvas tabs in the top bar with creation (`+`), inline rename (double-click or pencil icon), confirmed deletion when more than one tab exists, and isolated per-canvas persistence (`camera`, nodes, wires, stickers, and group frames) in `data/studio_state.json`.
+- **Keyboard Shortcuts (Undo / Redo / Clipboard / Selection):** Added `Ctrl+Z` (Undo, up to 30 steps per canvas), `Ctrl+Shift+Z` / `Ctrl+Y` (Redo), `Ctrl+C` / `Ctrl+V` (copy/paste selected nodes, stickers, and internal wires offset by `+40px`), `Ctrl+A` (select all on active canvas), and `Enter` to confirm deletion in confirmation modals (ignored while typing inside inputs).
+- **`Text Note` & `Group Frame` in `Library` with Ghost Drag & Drop:** Moved annotation and frame creation out of the bottom floating canvas HUD into the **`Library`** drawer under a new **`Layout & Notes`** category and pinned both cards at the very top of **`All`** (default sort) for immediate access.
+
+### Changed & Fixed
+
+- **Concise `Library` Branding:** Renamed the right-side drawer header and toggle tooltip from `Node Library` / `Библиотека нод` to `Library` / `Библиотека`.
+- **Explicit `Group` Membership:** Dragging a `Group Frame` now moves only nodes and stickers explicitly owned by that group (`groupId`), preventing unrelated cards from being swept up accidentally.
+- **Guaranteed Node Context & Render Propagation:** Audited and fixed parameter propagation across direct and inherited (`Inheritance Filter`) connections:
+  - **`Subtitles Style`:** Fixed `mode` and `fontSize` payload field mapping in `server.ts`, added fallback defaults in `getInheritedAssets`, injected mandatory system-level caption instructions even when subtitles are omitted from the user prompt, and forwarded linked voiceover transcripts automatically when subtitles are active.
+  - **`Style Variables`:** Enforced exact HEX palette, font family, and animation tempo directly inside the system instruction for both direct and inherited scenes.
+  - **`Image Prep`:** Fixed `frameRadius` mapping in `server.ts` alongside `bwContrast`, `filmGrain`, and `vignette`, and added default config fallback when wired through `image-prep`.
+  - **`Video Trim / Speed`:** Forwarded per-scene `videoTrim` settings during `Sequence` renders in addition to single-scene MP4 exports.
+  - **`Audio Ducking` & `Script Splitter`:** Enabled direct routing of sliced `Script Splitter` audio chunks into `Audio Ducking` inputs alongside existing segment text and duration propagation.
+- **UI Polish:** Kept `Sequence` action buttons cleanly contained within card borders and hid native browser spin-buttons on numeric inputs.
+
 ## [1.1.5] - 2026-12-23
 
 Feature release adding sequential chain generation, full pre-production node tooling, pause-aligned audio slicing, system diagnostics, and 60 FPS canvas optimizations.

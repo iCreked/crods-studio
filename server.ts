@@ -168,13 +168,18 @@ interface ImagePrepInput {
   bwContrast?: boolean;
   filmGrain?: boolean;
   vignette?: boolean;
+  frameRadius?: boolean;
+  // Legacy alias
   roundedFrame?: boolean;
 }
 
 interface SubtitlesStyleInput {
-  style?: 'karaoke' | 'classic' | 'headline' | 'none';
+  mode?: 'karaoke' | 'classic' | 'headline' | 'none';
   position?: 'bottom' | 'center' | 'top';
   accentColor?: string;
+  fontSize?: 'S' | 'M' | 'L';
+  // Legacy aliases
+  style?: 'karaoke' | 'classic' | 'headline' | 'none';
   size?: 'S' | 'M' | 'L';
 }
 
@@ -1135,7 +1140,7 @@ function repairLooseJson(input: string): string {
   return out.replace(/,\s*([}\]])/g, '$1');
 }
 
-function buildSystemInstruction(format: SceneFormat): string {
+function buildSystemInstruction(format: SceneFormat, body?: GenerateRequestBody): string {
   const formatDesc =
     format === '9:16'
       ? '1080x1920px vertical Instagram Reels canvas (9:16 portrait).'
@@ -1143,12 +1148,87 @@ function buildSystemInstruction(format: SceneFormat): string {
         ? '1080x1080px square canvas (1:1).'
         : '1440x810px widescreen desktop canvas (16:9 landscape).';
 
+  const sanitizeHex = (v: string | undefined, fb: string) =>
+    typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim().toUpperCase() : fb;
+
+  const mandatoryBlocks: string[] = [];
+
+  if (body?.styleVariables) {
+    const sv = body.styleVariables;
+    const bg = sanitizeHex(sv.backgroundColor, '#EAEAE6');
+    const accent = sanitizeHex(sv.accentColor, '#1D39C4');
+    const text = sanitizeHex(sv.textColor, '#0B0B0D');
+    const fontLabel =
+      sv.fontFamily === 'mono'
+        ? 'JetBrains Mono (monospace)'
+        : sv.fontFamily === 'serif'
+          ? 'Editorial Serif (Georgia, Playfair Display, serif)'
+          : 'Inter / Grotesk (Inter, system-ui, sans-serif)';
+    const tempoLabel =
+      sv.tempo === 'calm'
+        ? 'Calm (smooth eases, 0.7s-1.1s transitions)'
+        : sv.tempo === 'fast'
+          ? 'Fast Kinetic (snappy cuts, 0.18s-0.35s reveals)'
+          : 'Dynamic (balanced editorial pacing, 0.35s-0.6s eases)';
+    mandatoryBlocks.push(
+      `MANDATORY STYLE VARIABLES (apply EVEN IF not mentioned in the user prompt):\n` +
+        `- Background: ${bg} | Accent: ${accent} | Primary Text: ${text}\n` +
+        `- Font Family: ${fontLabel}\n` +
+        `- Animation Tempo: ${tempoLabel}\n` +
+        `You MUST use these exact HEX colors, font family, and pacing throughout the HTML scene.`
+    );
+  }
+
+  if (body?.subtitlesStyle) {
+    const sub = body.subtitlesStyle;
+    const mode = sub.mode || sub.style || 'karaoke';
+    const pos = sub.position || 'bottom';
+    const accent = sanitizeHex(sub.accentColor, '#3B82F6');
+    const size = sub.fontSize || sub.size || 'M';
+    if (mode === 'none') {
+      mandatoryBlocks.push(
+        `MANDATORY SUBTITLES RULE (Subtitles Style = No Subtitles): Do NOT generate any subtitles or running captions inside the HTML scene.`
+      );
+    } else {
+      const modeLabel =
+        mode === 'karaoke'
+          ? 'Active Word Karaoke (highlight the currently spoken word with the accent color in sync with timeline/voiceover)'
+          : mode === 'headline'
+            ? 'Big Title (large bold editorial headline phrases)'
+            : 'Phrases (classic crisp short-phrase captions)';
+      const posLabel =
+        pos === 'top'
+          ? 'Top (10%-14% safe padding from top edge)'
+          : pos === 'center'
+            ? 'Center (vertically centered focal captions)'
+            : 'Bottom (14%-18% safe padding from bottom edge above TikTok/Reels UI)';
+      const sizeLabel =
+        size === 'S'
+          ? 'Small (S — compact crisp caption scale)'
+          : size === 'L'
+            ? 'Large (L — bold high-impact caption scale)'
+            : 'Medium (M — balanced readable caption scale)';
+      mandatoryBlocks.push(
+        `MANDATORY SUBTITLES REQUIREMENT (apply EVEN IF the user did NOT mention subtitles in their prompt):\n` +
+          `Because a Subtitles Style node is connected, you MUST generate on-screen subtitles inside the HTML scene matching:\n` +
+          `- Style Mode: ${modeLabel}\n` +
+          `- Position: ${posLabel}\n` +
+          `- Accent HEX Color: ${accent}\n` +
+          `- Font Size: ${sizeLabel}\n` +
+          `Use the connected Script Splitter chunk or voiceover transcript if provided; otherwise synthesize concise Russian captions matching the scene topic and timeline.`
+      );
+    }
+  }
+
+  const mandatorySection =
+    mandatoryBlocks.length > 0 ? `\n\n${mandatoryBlocks.join('\n\n')}` : '';
+
   return `You are an elite creative production AI inside CRODS STUDIO.
 Decide whether the user's request produces:
 A) A motion / web video scene ("cardType": "scene") — standalone HTML/CSS/GSAP/React document.
 B) A project / timeline / cut / subtitle / config file ("cardType": "file") — such as Premiere Pro FCP7 XML (.xml), JSON (.json), Subtitles (.srt), or Markdown (.md). Choose "file" whenever the user asks for Premiere Pro XML, rough cut, timeline XML, SRT subtitles, JSON, or text document.
 
-Target Canvas Format (when cardType === "scene"): ${formatDesc}
+Target Canvas Format (when cardType === "scene"): ${formatDesc}${mandatorySection}
 
 RETURN STRICTLY VALID JSON with one of these two shapes:
 Shape A (Motion Scene):
@@ -1163,7 +1243,7 @@ Shape A (Motion Scene):
     { "id": "exact audio node id from context", "startSec": 0, "volume": 1.0 }
   ]
 }
-- Set "durationSec" accurately: match the exact duration requested by the user (e.g. if the user asks for 12 секунд / 12-секундный ролик -> "durationSec": 12), OR match the connected voiceover duration, OR 15 if unspecified. Inside the HTML <script>, ALWAYS declare window.__sceneDuration = <durationSec>; so the player and MP4 renderer stay 100% in sync.
+- Set "durationSec" accurately: match the exact duration requested by the user (e.g. if the user asks for 12 секунд / 12-секундный ролик -> "durationSec": 12), OR match the connected Script Splitter target duration, OR match the connected voiceover duration, OR 15 if unspecified. Inside the HTML <script>, ALWAYS declare window.__sceneDuration = <durationSec>; so the player and MP4 renderer stay 100% in sync.
 - CRITICAL VISUAL RULE: At t=0s, the canvas MUST ALREADY show visible background, layout, or focal elements (NEVER render a solid black #000000 screen or hide the entire root container at opacity: 0 waiting for JS/CDN). Prefer gsap.fromTo(...) or visible initial CSS states, and include a fallback so content stays visible if CDN scripts lag.
 - For GSAP scenes, include https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js and set html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }.
 - Never invent or guess external stock image URLs (unsplash.com, picsum.photos).
@@ -1805,7 +1885,7 @@ function buildTextContext(body: GenerateRequestBody): string {
           if (img.imagePrep.vignette) {
             prepDirectives.push('radial vignette overlay (rgba(0,0,0,0.45) at edges)');
           }
-          if (img.imagePrep.roundedFrame) {
+          if (img.imagePrep.frameRadius || img.imagePrep.roundedFrame) {
             prepDirectives.push('border-radius: 18px; border: 1px solid rgba(255,255,255,0.16); overflow: hidden');
           }
         }
@@ -1820,7 +1900,11 @@ function buildTextContext(body: GenerateRequestBody): string {
       );
     }
 
+    const hasActiveSubtitles = Boolean(
+      body.subtitlesStyle && (body.subtitlesStyle.mode || body.subtitlesStyle.style) !== 'none'
+    );
     const wantsTextDetails =
+      hasActiveSubtitles ||
       /\b(текст|субтитр|транскрипт|сценари|содержим|фраз|слов|xml|srt|json|md|таймкод|озвучк|clipitem|разбер|читай|из файла)\b/i.test(
         body.prompt || ''
       );
@@ -1880,21 +1964,21 @@ function buildTextContext(body: GenerateRequestBody): string {
     const sub = body.subtitlesStyle;
     const sanitizeHex = (v: string | undefined, fb: string) =>
       typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim().toUpperCase() : fb;
-    const mode = sub.style || 'karaoke';
+    const mode = sub.mode || sub.style || 'karaoke';
     const pos = sub.position || 'bottom';
     const accent = sanitizeHex(sub.accentColor, '#3B82F6');
-    const size = sub.size || 'M';
+    const size = sub.fontSize || sub.size || 'M';
     if (mode === 'none') {
       parts.push(
-        `[СТИЛЬ СУБТИТРОВ]: Выключены (none) — НЕ добавляй субтитры или бегущие титры в сцену.`
+        `[СТИЛЬ СУБТИТРОВ (ЖЁСТКОЕ ТРЕБОВАНИЕ)]: Режим = No Subtitles (none) — НЕ добавляй субтитры или бегущие титры в HTML-сцену.`
       );
     } else {
       const modeDesc =
         mode === 'karaoke'
-          ? 'Active Word Karaoke (подсветка текущего слова акцентным цветом синхронно с речью)'
+          ? 'Active Word Karaoke (подсветка текущего слова акцентным цветом синхронно с речью/таймлайном)'
           : mode === 'headline'
-            ? 'Large Editorial Headline (крупный выразительный заголовок фразами)'
-            : 'Classic Phrases (классические субтитры короткими фразами)';
+            ? 'Big Title (крупный выразительный заголовок фразами)'
+            : 'Phrases (классические субтитры короткими фразами)';
       const posDesc =
         pos === 'top'
           ? 'Top (сверху, отступ 10–14%)'
@@ -1903,11 +1987,12 @@ function buildTextContext(body: GenerateRequestBody): string {
             : 'Bottom (снизу над UI TikTok/Reels, safe-area отступ 14–18% от нижнего края)';
       const sizeDesc = size === 'S' ? 'Small (S)' : size === 'L' ? 'Large (L)' : 'Medium (M)';
       parts.push(
-        `[СТИЛЬ СУБТИТРОВ (ОБЯЗАТЕЛЬНО СОБЛЮДАЙ)]:\n` +
+        `[СТИЛЬ СУБТИТРОВ (ЖЁСТКОЕ ТРЕБОВАНИЕ — ДАЖЕ ЕСЛИ В ЗАПРОСЕ НЕ УПОМЯНУТЫ СУБТИТРЫ)]:\n` +
           `- Режим: ${modeDesc}\n` +
           `- Позиция: ${posDesc}\n` +
-          `- Акцентный цвет: ${accent}\n` +
-          `- Размер шрифта: ${sizeDesc}`
+          `- Акцентный цвет (HEX): ${accent}\n` +
+          `- Размер шрифта: ${sizeDesc}\n` +
+          `ОБЯЗАТЕЛЬНО сгенерируй субтитры в HTML-сцене строго по этим параметрам.`
       );
     }
   }
@@ -2486,7 +2571,7 @@ async function generateTextWithStream(
     ? buildPremiereXmlSystemInstruction()
     : isMarkdownMode
       ? buildMarkdownSystemInstruction()
-      : buildSystemInstruction(body.format);
+      : buildSystemInstruction(body.format, body);
   const textContext = buildTextContext(body);
 
   const imageAttachments = (body.attachments ?? []).filter(
@@ -7173,6 +7258,7 @@ async function startServer() {
           volume?: number;
         }>;
         duckingRules?: AudioDuckingRuleInput[];
+        videoTrim?: VideoTrimInput;
       }>;
       globalAudioTracks?: Array<{
         id?: string;
@@ -7406,6 +7492,7 @@ async function startServer() {
           audioDurationSec: sceneTracks[0]?.durationSec ?? undefined,
           audioTracks: sceneTracks,
           duckingRules,
+          videoTrim: scene.videoTrim,
           sfxVolume:
             typeof scene.sfxVolume === 'number' && Number.isFinite(scene.sfxVolume)
               ? Math.max(0, Math.min(2, scene.sfxVolume))

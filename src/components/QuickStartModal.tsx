@@ -164,7 +164,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                {isRu ? 'Быстрый старт · CRODS STUDIO v1.1.5' : 'Quick Start · CRODS STUDIO v1.1.5'}
+                {isRu ? 'Быстрый старт · CRODS STUDIO v1.1.6' : 'Quick Start · CRODS STUDIO v1.1.6'}
               </h2>
               <p className="text-[11px] text-zinc-500">
                 {isRu

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   FileCode2,
   Film,
+  Frame,
   GripVertical,
   Image as ImageIcon,
   Layers,
@@ -19,6 +20,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Type,
   Video,
   X,
 } from 'lucide-react';
@@ -37,8 +39,16 @@ export type NodeLibraryPresetKind =
   | 'image-prep'
   | 'splitter'
   | 'ducking'
-  | 'premiere-xml';
-export type NodeLibraryCategory = 'favorites' | 'all' | 'scenes' | 'inheritance' | 'data-audio';
+  | 'premiere-xml'
+  | 'text-note'
+  | 'group-frame';
+export type NodeLibraryCategory =
+  | 'favorites'
+  | 'all'
+  | 'scenes'
+  | 'inheritance'
+  | 'data-audio'
+  | 'layout';
 export type NodeLibrarySortMode = 'default' | 'alpha' | 'favorites';
 
 export const NODE_PRESET_DRAG_MIME = 'application/x-crods-node-preset';
@@ -573,6 +583,47 @@ const NodeVisualBody: React.FC<{
     );
   }
 
+  if (kind === 'text-note') {
+    const width = fullSize ? 280 : 256;
+    return (
+      <div
+        className="relative rounded-xl border border-amber-400/30 bg-[#17161B]/95 p-3.5 shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${width}px` }}
+      >
+        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-amber-200">
+          <Type className="h-3.5 w-3.5 shrink-0" />
+          <span className="truncate">{t.canvas.textBtn}</span>
+        </div>
+        <div className="space-y-1.5">
+          <div className="h-2.5 w-4/5 rounded bg-zinc-200/80" />
+          <div className="h-2 w-full rounded bg-zinc-400/40" />
+          <div className="h-2 w-3/5 rounded bg-zinc-400/30" />
+        </div>
+      </div>
+    );
+  }
+
+  if (kind === 'group-frame') {
+    const width = fullSize ? 460 : 280;
+    const height = fullSize ? 300 : 176;
+    return (
+      <div
+        className="relative rounded-2xl border border-blue-400/35 bg-blue-500/[0.06] shadow-[0_18px_46px_rgba(0,0,0,0.45)]"
+        style={{ width: `${width}px`, height: `${height}px` }}
+      >
+        <div className="absolute -top-3.5 left-3 inline-flex h-7 items-center gap-1.5 rounded-lg border border-blue-400/40 bg-[#101C36]/95 px-2.5 text-[11px] font-semibold text-blue-200">
+          <Frame className="h-3 w-3 shrink-0" />
+          <span>{t.canvas.groupBtn}</span>
+        </div>
+        <div className="flex h-full w-full items-center justify-center rounded-2xl border border-dashed border-blue-400/15">
+          <span className="font-mono text-[10px] text-blue-300/60">
+            {fullSize ? '460 × 300' : 'Frame Zone'}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   // Filter Node Preview
   const box = getCardPreviewBox(format, 'filter');
   const rows = [
@@ -650,7 +701,8 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   onInsertPreset,
   onDropPresetAtClient,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isRu = lang === 'ru';
   const asideRef = useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<NodeLibraryCategory>('all');
@@ -684,6 +736,26 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
 
   const presetItems = useMemo<NodeLibraryPresetItem[]>(
     () => [
+      {
+        kind: 'text-note',
+        category: 'layout',
+        title: isRu ? 'Текстовая заметка' : 'Text Note',
+        keywords:
+          'text note sticker comment label heading annotation заметка текст стикер подпись заголовок',
+        description: isRu
+          ? 'Свободная текстовая карточка для пояснений, заголовков и заметок на холсте.'
+          : 'Resizable text card for headings, annotations, and workflow notes on the canvas.',
+      },
+      {
+        kind: 'group-frame',
+        category: 'layout',
+        title: isRu ? 'Рамка-группа' : 'Group Frame',
+        keywords:
+          'group frame zone section container box рамка группа зона контейнер область',
+        description: isRu
+          ? 'Цветная рамка-зона для организации этапов проекта. Не захватывает чужие ноды при перетаскивании.'
+          : 'Color-coded zone frame for organizing project stages without grabbing unrelated nodes.',
+      },
       {
         kind: 'empty-video',
         category: 'scenes',
@@ -773,7 +845,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         description: t.nodeLibrary.presets.premiereXmlDesc,
       },
     ],
-    [t]
+    [isRu, t]
   );
 
   const categoryTabs = useMemo<Array<{ id: NodeLibraryCategory; label: string }>>(
@@ -783,8 +855,9 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
       { id: 'scenes', label: t.nodeLibrary.tabScenes },
       { id: 'inheritance', label: t.nodeLibrary.tabInheritance },
       { id: 'data-audio', label: t.nodeLibrary.tabDataAudio },
+      { id: 'layout', label: isRu ? 'Заметки и рамки' : 'Layout & Notes' },
     ],
-    [t]
+    [isRu, t]
   );
 
   const filteredItems = useMemo(() => {
@@ -1068,35 +1141,56 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2.5">
-              {filteredItems.map((item) => {
+              {filteredItems.map((item, idx) => {
+                const showSectionDividers =
+                  activeCategory === 'all' && sortMode === 'default' && !searchQuery.trim();
+                const showLayoutHeader =
+                  showSectionDividers && idx === 0 && item.category === 'layout';
+                const showNodesDivider =
+                  showSectionDividers &&
+                  idx > 0 &&
+                  item.category !== 'layout' &&
+                  filteredItems[idx - 1]?.category === 'layout';
                 const isFav = favoriteSet.has(item.kind);
                 const isEmptyVideo = item.kind === 'empty-video';
-                const boxKind =
-                  item.kind === 'empty-video' ? 'video' : item.kind;
+                const isLayoutPreset = item.kind === 'text-note' || item.kind === 'group-frame';
                 const previewNaturalW = isEmptyVideo
                   ? 280
-                  : getCardPreviewBox(selectedFormat, boxKind).width;
+                  : item.kind === 'text-note'
+                    ? 256
+                    : item.kind === 'group-frame'
+                      ? 280
+                      : getCardPreviewBox(
+                          selectedFormat,
+                          item.kind as Exclude<NodeLibraryPresetKind, 'empty-video' | 'text-note' | 'group-frame'>
+                        ).width;
                 const previewNaturalH = isEmptyVideo
                   ? 42 + (selectedFormat === '9:16' ? 230 : selectedFormat === '1:1' ? 210 : 168) + 58
-                  : item.kind === 'generator'
-                    ? 42 + 150
-                    : item.kind === 'sequence'
-                      ? 42 + 188
-                      : item.kind === 'style'
-                        ? 42 + 150
-                        : item.kind === 'subtitles'
-                          ? 42 + 168
-                          : item.kind === 'trim'
-                            ? 42 + 148
-                            : item.kind === 'image-prep'
-                              ? 42 + 156
-                              : item.kind === 'premiere-xml'
-                                ? 42 + 148
-                                : item.kind === 'splitter'
-                                  ? 42 + 180
-                                  : item.kind === 'ducking'
-                                    ? 42 + 168
-                                    : 42 + 148;
+                  : item.kind === 'text-note'
+                    ? 104
+                    : item.kind === 'group-frame'
+                      ? 176
+                      : isLayoutPreset
+                        ? 140
+                        : item.kind === 'generator'
+                          ? 42 + 150
+                          : item.kind === 'sequence'
+                            ? 42 + 188
+                            : item.kind === 'style'
+                              ? 42 + 150
+                              : item.kind === 'subtitles'
+                                ? 42 + 168
+                                : item.kind === 'trim'
+                                  ? 42 + 148
+                                  : item.kind === 'image-prep'
+                                    ? 42 + 156
+                                    : item.kind === 'premiere-xml'
+                                      ? 42 + 148
+                                      : item.kind === 'splitter'
+                                        ? 42 + 180
+                                        : item.kind === 'ducking'
+                                          ? 42 + 168
+                                          : 42 + 148;
                 // Compute compact scale so both width (including protruding pins) and height fit cleanly in 2-col cell.
                 const colInnerW = Math.max(108, Math.floor((widthPx - 24 - 10) / 2) - 24);
                 const maxStageH = 112;
@@ -1109,101 +1203,115 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
                 const scaledWidth = Math.round(previewNaturalW * previewScale);
 
                 return (
-                  <div
-                    key={item.kind}
-                    role="button"
-                    tabIndex={isOpen ? 0 : -1}
-                    onPointerDown={(e) => {
-                      if (e.button !== 0) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setHoverTooltip(null);
-                      setDragState({
-                        preset: item.kind,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        clientX: e.clientX,
-                        clientY: e.clientY,
-                        isDragging: false,
-                      });
-                    }}
-                    onMouseEnter={(e) => {
-                      if (dragState?.isDragging) return;
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const drawerLeft = asideRef.current?.getBoundingClientRect().left ?? rect.left;
-                      setHoverTooltip({
-                        item,
-                        top: Math.max(16, Math.min(window.innerHeight - 130, rect.top + 8)),
-                        left: Math.max(12, drawerLeft - 248),
-                      });
-                    }}
-                    onMouseLeave={() => {
-                      setHoverTooltip((prev) => (prev?.item.kind === item.kind ? null : prev));
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onInsertPreset(item.kind);
-                      }
-                    }}
-                    className="group flex flex-col cursor-grab active:cursor-grabbing rounded-xl border border-white/[0.08] bg-[#121218] p-2 transition-colors duration-150 hover:border-white/[0.18] hover:bg-[#16161F]"
-                  >
-                    <div className="mb-1.5 flex items-center justify-between gap-1 px-0.5">
-                      <span className="truncate text-[11px] font-medium text-zinc-100">
-                        {item.title}
-                      </span>
-                      <div className="flex shrink-0 items-center gap-0.5">
-                        <button
-                          type="button"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleFavoritePreset(item.kind);
-                          }}
-                          title={
-                            isFav
-                              ? t.nodeLibrary.removeFavoriteAria
-                              : t.nodeLibrary.addFavoriteAria
-                          }
-                          aria-label={
-                            isFav
-                              ? t.nodeLibrary.removeFavoriteAria
-                              : t.nodeLibrary.addFavoriteAria
-                          }
-                          className={`inline-flex h-4 w-4 items-center justify-center rounded transition-colors ${
-                            isFav
-                              ? 'text-amber-400 hover:text-amber-300'
-                              : 'text-zinc-600 hover:text-zinc-300'
-                          }`}
-                        >
-                          <Star
-                            className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`}
-                          />
-                        </button>
-                        <GripVertical className="h-3 w-3 shrink-0 text-zinc-600 transition-colors group-hover:text-zinc-400" />
+                  <React.Fragment key={item.kind}>
+                    {showLayoutHeader && (
+                      <div className="col-span-2 px-0.5 pt-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                        {isRu ? 'Разметка и заметки' : 'Layout & Notes'}
                       </div>
-                    </div>
-
-                    {/* Scaled Live Miniature Replica of the Real Node (pins unclipped) */}
+                    )}
+                    {showNodesDivider && (
+                      <div className="col-span-2 flex items-center gap-2 pt-1.5 pb-0.5">
+                        <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
+                          {isRu ? 'Ноды' : 'Nodes'}
+                        </span>
+                        <div className="h-px flex-1 bg-white/[0.08]" />
+                      </div>
+                    )}
                     <div
-                      className="flex items-center justify-center rounded-lg border border-white/[0.05] bg-[#08080B] px-1.5 py-1.5"
-                      style={{ height: `${maxStageH}px` }}
+                      role="button"
+                      tabIndex={isOpen ? 0 : -1}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setHoverTooltip(null);
+                        setDragState({
+                          preset: item.kind,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          clientX: e.clientX,
+                          clientY: e.clientY,
+                          isDragging: false,
+                        });
+                      }}
+                      onMouseEnter={(e) => {
+                        if (dragState?.isDragging) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const drawerLeft = asideRef.current?.getBoundingClientRect().left ?? rect.left;
+                        setHoverTooltip({
+                          item,
+                          top: Math.max(16, Math.min(window.innerHeight - 130, rect.top + 8)),
+                          left: Math.max(12, drawerLeft - 248),
+                        });
+                      }}
+                      onMouseLeave={() => {
+                        setHoverTooltip((prev) => (prev?.item.kind === item.kind ? null : prev));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onInsertPreset(item.kind);
+                        }
+                      }}
+                      className="group flex flex-col cursor-grab active:cursor-grabbing rounded-xl border border-white/[0.08] bg-[#121218] p-2 transition-colors duration-150 hover:border-white/[0.18] hover:bg-[#16161F]"
                     >
+                      <div className="mb-1.5 flex items-center justify-between gap-1 px-0.5">
+                        <span className="truncate text-[11px] font-medium text-zinc-100">
+                          {item.title}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleFavoritePreset(item.kind);
+                            }}
+                            title={
+                              isFav
+                                ? t.nodeLibrary.removeFavoriteAria
+                                : t.nodeLibrary.addFavoriteAria
+                            }
+                            aria-label={
+                              isFav
+                                ? t.nodeLibrary.removeFavoriteAria
+                                : t.nodeLibrary.addFavoriteAria
+                            }
+                            className={`inline-flex h-4 w-4 items-center justify-center rounded transition-colors ${
+                              isFav
+                                ? 'text-amber-400 hover:text-amber-300'
+                                : 'text-zinc-600 hover:text-zinc-300'
+                            }`}
+                          >
+                            <Star
+                              className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`}
+                            />
+                          </button>
+                          <GripVertical className="h-3 w-3 shrink-0 text-zinc-600 transition-colors group-hover:text-zinc-400" />
+                        </div>
+                      </div>
+
+                      {/* Scaled Live Miniature Replica of the Real Node (pins unclipped) */}
                       <div
-                        className="pointer-events-none relative shrink-0"
-                        style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
+                        className="flex items-center justify-center rounded-lg border border-white/[0.05] bg-[#08080B] px-1.5 py-1.5"
+                        style={{ height: `${maxStageH}px` }}
                       >
                         <div
-                          style={{
-                            transform: `scale(${previewScale})`,
-                            transformOrigin: 'top left',
-                          }}
+                          className="pointer-events-none relative shrink-0"
+                          style={{ width: `${scaledWidth}px`, height: `${scaledHeight}px` }}
                         >
-                          <NodeVisualBody kind={item.kind} format={selectedFormat} />
+                          <div
+                            style={{
+                              transform: `scale(${previewScale})`,
+                              transformOrigin: 'top left',
+                            }}
+                          >
+                            <NodeVisualBody kind={item.kind} format={selectedFormat} />
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
+                  </React.Fragment>
                 );
               })}
             </div>

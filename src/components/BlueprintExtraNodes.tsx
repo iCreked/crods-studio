@@ -381,7 +381,7 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
             </button>
           </div>
         ) : (
-          <div className="flex items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="flex w-full min-w-0 items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
             <button
               type="button"
               disabled={emptyScenesCount === 0}
@@ -391,21 +391,21 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
                   ? `Generate ${emptyScenesCount} empty scene(s) sequentially`
                   : 'Connect empty scene nodes to Then slots first'
               }
-              className="flex h-8 flex-1 items-center justify-center gap-1 rounded-lg border border-amber-400/35 bg-amber-500/15 px-2 text-[10.5px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:border-white/[0.08] disabled:bg-white/[0.04] disabled:text-zinc-500"
+              className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 overflow-hidden rounded-lg border border-amber-400/35 bg-amber-500/15 px-1.5 text-[10px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:border-white/[0.08] disabled:bg-white/[0.04] disabled:text-zinc-500"
             >
-              <Sparkles className="h-3 w-3 shrink-0" />
-              <span className="truncate">
-                ⚡ Generate Chain{emptyScenesCount > 0 ? ` (${emptyScenesCount})` : ''}
+              <span className="truncate whitespace-nowrap">
+                ⚡ Generate{emptyScenesCount > 0 ? ` (${emptyScenesCount})` : ''}
               </span>
             </button>
             <button
               type="button"
               disabled={connectedScenes.length === 0}
               onClick={() => onRenderSequence?.(card)}
-              className="flex h-8 flex-1 items-center justify-center gap-1 rounded-lg bg-zinc-100 px-2 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
+              title={t.nodeLibrary.extraNodes.sequenceRenderBtn}
+              className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 overflow-hidden rounded-lg bg-zinc-100 px-1.5 text-[10.5px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
             >
               <Film className="h-3 w-3 shrink-0" />
-              <span className="truncate">{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
+              <span className="truncate whitespace-nowrap">{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
             </button>
           </div>
         )}

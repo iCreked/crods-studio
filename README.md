@@ -51,31 +51,36 @@ Connect up to **5 OpenAI-compatible API providers** simultaneously (e.g., Router
 
 Before exporting a scene to `.mp4`, the pre-render mixer allows per-track start offset (`startSec`) and gain adjustment for every linked/inherited audio node. Embedded scene SFX synthesized via the Web Audio API are rendered deterministically with `OfflineAudioContext` and mixed alongside external audio files through FFmpeg (`adelay` + `amix`), with instant render cancellation via `/api/render-video/cancel`.
 
-### Node Library (10 Nodes)
+### Library (Nodes, Notes & Frames)
 
-Open the collapsible **Node Library** drawer to browse, search, pin, and drag nodes onto the canvas. Use the **`Favorites ★`** tab to keep frequently used nodes pinned, filter by category pills, and sort via the compact dropdown beside the search bar (`Default`, `A–Z`, `Favorites first`).
+Open the collapsible **`Library`** drawer to browse, search, favorite, and drag elements onto the canvas with **Ghost Drag & Drop**. Under **`All`** (default sort), **`Text Note`** and **`Group Frame`** are pinned at the very top for instant access without scrolling. Use the **`Favorites ★`** tab, category pill filters (including **`Layout & Notes`**), and the compact sort dropdown beside search (`Default`, `A–Z`, `Favorites first`).
 
-| Category | Node | Function |
+| Category | Item | Function |
 | :--- | :--- | :--- |
+| **Layout & Notes** | **Text Note** | Resizable canvas heading/note sticker pinned at the top of `Library` for workflow documentation |
+| **Layout & Notes** | **Group Frame** | Color-coded stage container pinned at the top of `Library`; dragging moves only explicitly owned member nodes (`groupId`) |
 | **Scenes** | **Empty Scene** | Placeholder video node (`9:16`, `16:9`, `1:1`) ready to receive wired assets and generate animated HTML/GSAP scenes |
 | **Scenes** | **Generator** | Universal content generator accepting the same inputs as `Empty Scene` to produce `Video`, `Image`, or `Markdown` outputs |
 | **Scenes** | **Sequence** | Chains wired scenes (`Then 0..N`) + global audio, runs sequential batch generation (**`⚡ Generate Chain`** / **`Stop`**), renders final `.mp4`, and auto-spawns the output video node connected via a white `exec` wire |
+| **Scenes** | **Video Trim / Speed** | Configures start/end trim range, playback speed (`0.75x–1.5x`), and mute flag applied in both single-scene and `Sequence` FFmpeg exports |
 | **Inheritance** | **Inheritance Filter** | Selective pass-through gate between white `exec` wires to include/exclude inherited `images`, `audio`, `files`, or individual upstream assets |
-| **Data & Audio** | **Style Variables** | Global visual tokens (background, accent, text colors, font family, and tempo) propagated directly or transitively across scenes |
-| **Data & Audio** | **Subtitles Style** | Global caption styling rules (mode, position, font size, accent color) injected into downstream scenes and exports |
+| **Data & Audio** | **Style Variables** | Global visual tokens (HEX background, accent, text colors, font family, and tempo) strictly enforced in the LLM system instruction directly or through `Inheritance Filter` |
+| **Data & Audio** | **Subtitles Style** | Global caption rules (`Active Word Karaoke` / `Phrases` / `Big Title` / `No Subtitles`, position, HEX accent, size) enforced in generated HTML scenes even when unmentioned in the prompt |
 | **Data & Audio** | **Script Splitter** | Strips Markdown (`#`, tables, code blocks, emphasis), splits scripts into timed chunks (`6s`/`8s`/`10s`/`12s`), and slices wired audio tracks locally at detected pauses into individual yellow text + orange audio outputs |
-| **Data & Audio** | **Audio Ducking** | Dual-input audio processor (`Voice` / `Music`) that automatically attenuates background music under speech with live Web Audio preview |
-| **Data & Audio** | **Image Prep** | Pre-processes wired image assets with CSS/filter presets before passing them into generation |
-| **Data & Audio** | **Premiere XML Cut** | Generates local Adobe Premiere Pro XML rough-cut timelines from silence-detected media tracks and optional scripts |
+| **Data & Audio** | **Audio Ducking** | Dual-input audio processor (`Voice` / `Music`, including sliced `Script Splitter` audio chunks) that automatically attenuates background music under speech via FFmpeg sidechain compression |
+| **Data & Audio** | **Image Prep** | Pre-processes wired image assets with mandatory CSS directives (`B&W contrast`, `Film grain`, `Vignette`, `Rounded frame`) passed into scene generation |
+| **Data & Audio** | **Premiere XML Cut** | Generates local Adobe Premiere Pro FCP7 `.xml` rough-cut timelines from silence-detected media tracks and optional scripts |
 
 ### Quick Start & Diagnostics (`?`)
 
 Click the **`?`** button in the top-right toolbar to open the **Quick Start & System Check** modal. It verifies local availability of `FFmpeg`, `FFprobe`, and `Chrome / Edge`, displays a one-click copyable install command when FFmpeg is missing, documents the 4-color pin legend and left-to-right graph flow, and provides a one-click **Load Example Pipeline** button that spawns a complete 3-column production blueprint on free canvas space (with bilingual `EN` / `RU` sticky notes inside a group frame) and smoothly frames it in the viewport.
 
-### Infinite Canvas & Localization
+### Multi-Canvas Tabs, Shortcuts & Localization
 
+- **Multi-Canvas Tabs:** Manage multiple independent canvases from the top tab bar (`+` to create, double-click or pencil icon to rename, `×` to delete with confirmation when more than one tab exists). Each canvas persists its own camera (`pan`/`zoom`), nodes, wires, stickers, and group frames in `data/studio_state.json`.
+- **Keyboard Shortcuts:** `Ctrl+Z` (Undo, up to 30 steps per canvas), `Ctrl+Shift+Z` / `Ctrl+Y` (Redo), `Ctrl+C` / `Ctrl+V` (copy/paste selected nodes, stickers, and internal wires offset by `+40px`), `Ctrl+A` (select all on active canvas), `Delete`/`Backspace` to remove selections, and `Enter` to confirm deletion modals. Shortcuts are automatically ignored when typing inside form fields.
 - **Navigation:** `LMB` marquee selection on empty canvas (mutually exclusive for nodes or wires), `RMB` / `MMB` / `Space + LMB` pan, crisp vector zoom (`100%–300%`) with click-to-unlock inner scrolling for selected node lists and expanded audio transcripts.
-- **Organization:** Collapsible Node Library drawer, text stickers with resize handles, color-coded group frames, multi-chat sessions sharing the same canvas, and drag-and-drop import for media and project files.
+- **Organization:** Collapsible **`Library`** drawer with pinned `Text Note` and `Group Frame` cards, explicit group ownership (`groupId`) preventing accidental capture of unrelated cards, multi-chat sessions, and drag-and-drop import for media and project files.
 - **Localization:** Built-in `English` (default) and `Russian` UI language switcher in Settings, persisted with workspace state.
 
 ---

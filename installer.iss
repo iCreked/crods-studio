@@ -2,7 +2,7 @@
 ; Built by GitHub Actions (.github/workflows/build-windows.yml) after "npm run build:bundle".
 
 #define MyAppName "CRODS STUDIO"
-#define MyAppVersion "1.1.6"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "CRODS STUDIO"
 #define MyAppURL "https://github.com/iCreked/crods-studio"
 
@@ -15,7 +15,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 PrivilegesRequired=admin

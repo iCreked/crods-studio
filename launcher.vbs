@@ -71,7 +71,7 @@ procEnv("CRODS_ENV_FILE") = envFile
 procEnv("CRODS_DIST_DIR") = appDir & "\dist"
 
 Dim serverCmd
-serverCmd = "cmd.exe /c set NODE_ENV=production&& set PORT=3005&& """ & nodeExe & """ """ & serverEntry & """"
+serverCmd = "cmd.exe /c ""set NODE_ENV=production&& set PORT=3005&& """ & nodeExe & """ """ & serverEntry & """"""
 shell.Run serverCmd, 0, False
 
 ' Wait for HTTP 200 OK from /api/system-check (up to 20 seconds)

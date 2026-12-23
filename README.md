@@ -100,7 +100,7 @@ winget install Gyan.FFmpeg
 ### Steps
 
 1. **Get a unified API key:** Register on **[RouterAI](https://routerai.ru/p/66FSDES3)** and issue an API key covering both LLM models and TTS voiceover.
-2. **Clone the repository** (or download the archive from **Releases**):
+2. **Download the release ZIP archive** from **[GitHub Releases](https://github.com/iCreked/crods-studio/releases)** and extract it (or clone the repository):
 
 ```bat
 git clone https://github.com/iCreked/crods-studio.git
@@ -109,7 +109,7 @@ cd crods-studio
 
 3. **Configure credentials and launch:**
    - Copy `.env.example` to `.env` and set your key (`ROUTERAI_API_KEY` / `TTS_API_KEY`), **or** leave `.env` unset and enter the key directly in **Settings** on first launch.
-   - Start the studio with **`start_crods_ai_live.vbs`** (silent launch with auto-setup delegation) or **`start.bat`** (console window with diagnostic logs).
+   - Start the studio with **`start_crods_ai_live.vbs`** (silent launch with automatic dependency install & build delegation) or **`start.bat`** (console window with diagnostic logs).
 
 ```bat
 copy .env.example .env

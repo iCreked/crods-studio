@@ -11,20 +11,28 @@ import { ProxyAgent, fetch as undiciFetch, type RequestInit as UndiciRequestInit
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Load external .env (next to the portable .exe) before falling back to local .env
+const APP_ROOT = process.env.CRODS_APP_DIR
+  ? path.resolve(process.env.CRODS_APP_DIR)
+  : fs.existsSync(path.resolve(process.cwd(), 'dist', 'index.html')) ||
+      fs.existsSync(path.resolve(process.cwd(), 'package.json'))
+    ? path.resolve(process.cwd())
+    : path.basename(__dirname) === 'dist-server'
+      ? path.resolve(__dirname, '..')
+      : __dirname;
+
+// Load external .env (next to the launcher / app dir) before falling back to cwd/.env
 const externalEnvPath = process.env.CRODS_ENV_FILE
   ? path.resolve(process.env.CRODS_ENV_FILE)
-  : process.env.CRODS_APP_DIR
-    ? path.join(path.resolve(process.env.CRODS_APP_DIR), '.env')
-    : '';
+  : path.join(APP_ROOT, '.env');
 if (externalEnvPath && fs.existsSync(externalEnvPath)) {
   dotenv.config({ path: externalEnvPath, override: false });
 }
+dotenv.config({ path: path.resolve(process.cwd(), '.env'), override: false });
 dotenv.config({ override: false });
 
 const DATA_DIR = process.env.CRODS_DATA_DIR
   ? path.resolve(process.env.CRODS_DATA_DIR)
-  : path.resolve(__dirname, 'data');
+  : path.resolve(APP_ROOT, 'data');
 const RENDERS_DIR = path.join(DATA_DIR, 'renders');
 const AUDIO_DIR = path.join(DATA_DIR, 'audio');
 const AUDIO_SPLITS_DIR = path.join(AUDIO_DIR, 'splits');
@@ -7788,7 +7796,7 @@ async function startServer() {
     }
   });
 
-  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.versions.electron);
+  const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -7797,11 +7805,36 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = process.env.CRODS_DIST_DIR
-      ? path.resolve(process.env.CRODS_DIST_DIR)
-      : fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'))
-        ? path.resolve(__dirname, 'dist')
-        : path.resolve(__dirname, '..', 'dist');
+    const distCandidates = [
+      process.env.CRODS_DIST_DIR ? path.resolve(process.env.CRODS_DIST_DIR) : '',
+      path.resolve(process.cwd(), 'dist'),
+      path.resolve(APP_ROOT, 'dist'),
+      path.resolve(__dirname, 'dist'),
+      path.resolve(__dirname, '..', 'dist'),
+    ].filter(Boolean);
+    const distPath =
+      distCandidates.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ||
+      distCandidates[0];
+
+    const resolveIconFile = () => {
+      const iconCandidates = [
+        path.join(distPath, 'app_icon.ico'),
+        path.join(APP_ROOT, 'app_icon.ico'),
+        path.join(process.cwd(), 'app_icon.ico'),
+        path.join(distPath, 'icon.ico'),
+        path.join(APP_ROOT, 'icon.ico'),
+        path.join(process.cwd(), 'icon.ico'),
+      ];
+      return iconCandidates.find((p) => fs.existsSync(p)) || null;
+    };
+
+    app.get(['/app_icon.ico', '/favicon.ico'], (_req, res, next) => {
+      const iconFile = resolveIconFile();
+      if (!iconFile) return next();
+      res.type('image/x-icon');
+      res.sendFile(iconFile);
+    });
+
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -7833,6 +7866,22 @@ async function startServer() {
   server.requestTimeout = 0;
   server.headersTimeout = 0;
   server.keepAliveTimeout = 10 * 60 * 1000;
+
+  const gracefulShutdown = () => {
+    for (const [key, entry] of Array.from(activeRenders.entries())) {
+      try { entry.abort(); } catch {}
+      try { entry.killNow(); } catch {}
+      activeRenders.delete(key);
+    }
+    try {
+      server.close(() => process.exit(0));
+    } catch {
+      process.exit(0);
+    }
+    setTimeout(() => process.exit(0), 1200).unref();
+  };
+  process.once('SIGTERM', gracefulShutdown);
+  process.once('SIGINT', gracefulShutdown);
 }
 
 startServer().catch((err) => {

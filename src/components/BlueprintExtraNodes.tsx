@@ -1572,6 +1572,38 @@ export const VideoTrimNodeBody: React.FC<VideoTrimBodyProps> = ({
   const patch = (next: Partial<VideoTrimConfig>) =>
     onUpdateTrimConfig?.(card.id, { ...cfg, ...next });
 
+  const [startDraft, setStartDraft] = useState<string>(() => String(cfg.startSec));
+  const [endDraft, setEndDraft] = useState<string>(() => String(cfg.endSec));
+
+  useEffect(() => {
+    setStartDraft(String(cfg.startSec));
+  }, [cfg.startSec]);
+
+  useEffect(() => {
+    setEndDraft(String(cfg.endSec));
+  }, [cfg.endSec]);
+
+  const commitStart = () => {
+    const parsed = parseFloat(startDraft.replace(',', '.').trim());
+    const nextStart = Number.isFinite(parsed) ? Math.max(0, Math.round(parsed * 100) / 100) : cfg.startSec;
+    const nextEnd = Math.max(Math.round((nextStart + 0.2) * 100) / 100, cfg.endSec);
+    setStartDraft(String(nextStart));
+    setEndDraft(String(nextEnd));
+    if (nextStart !== cfg.startSec || nextEnd !== cfg.endSec) {
+      patch({ startSec: nextStart, endSec: nextEnd });
+    }
+  };
+
+  const commitEnd = () => {
+    const parsed = parseFloat(endDraft.replace(',', '.').trim());
+    const minEnd = Math.round((cfg.startSec + 0.2) * 100) / 100;
+    const nextEnd = Number.isFinite(parsed) ? Math.max(minEnd, Math.round(parsed * 100) / 100) : cfg.endSec;
+    setEndDraft(String(nextEnd));
+    if (nextEnd !== cfg.endSec) {
+      patch({ endSec: nextEnd });
+    }
+  };
+
   const dur = Math.max(0, (cfg.endSec - cfg.startSec) / (cfg.speed || 1));
 
   return (
@@ -1592,13 +1624,25 @@ export const VideoTrimNodeBody: React.FC<VideoTrimBodyProps> = ({
             {t.nodeLibrary.extraNodes.trimStartLabel}
           </span>
           <input
-            type="number"
-            min={0}
-            step={0.1}
-            value={cfg.startSec}
+            type="text"
+            inputMode="decimal"
+            value={startDraft}
             onChange={(e) => {
-              const v = Math.max(0, Number(e.target.value) || 0);
-              patch({ startSec: v, endSec: Math.max(v + 0.2, cfg.endSec) });
+              const raw = e.target.value;
+              if (/^[0-9]*[.,]?[0-9]*$/.test(raw)) {
+                setStartDraft(raw);
+              }
+            }}
+            onBlur={commitStart}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitStart();
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setStartDraft(String(cfg.startSec));
+                (e.currentTarget as HTMLInputElement).blur();
+              }
             }}
             className="h-7 w-full rounded-lg border border-white/10 bg-[#141417] px-2 font-mono text-[11px] text-white focus:border-blue-500/60 focus:outline-none select-text"
           />
@@ -1608,13 +1652,25 @@ export const VideoTrimNodeBody: React.FC<VideoTrimBodyProps> = ({
             {t.nodeLibrary.extraNodes.trimEndLabel}
           </span>
           <input
-            type="number"
-            min={0.2}
-            step={0.1}
-            value={cfg.endSec}
+            type="text"
+            inputMode="decimal"
+            value={endDraft}
             onChange={(e) => {
-              const v = Math.max(cfg.startSec + 0.2, Number(e.target.value) || cfg.startSec + 1);
-              patch({ endSec: v });
+              const raw = e.target.value;
+              if (/^[0-9]*[.,]?[0-9]*$/.test(raw)) {
+                setEndDraft(raw);
+              }
+            }}
+            onBlur={commitEnd}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitEnd();
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setEndDraft(String(cfg.endSec));
+                (e.currentTarget as HTMLInputElement).blur();
+              }
             }}
             className="h-7 w-full rounded-lg border border-white/10 bg-[#141417] px-2 font-mono text-[11px] text-white focus:border-blue-500/60 focus:outline-none select-text"
           />

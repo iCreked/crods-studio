@@ -775,8 +775,52 @@ function resolveExecBranchStream(
           });
         }
       }
-    } else if (pinType === 'data' && peer.cardType === 'prompt') {
-      // Forward upstream Style / Subtitles / Script files wired into Prompt's left Data pin.
+    } else if (pinType === 'data' && (peer.cardType === 'prompt' || peer.cardType === 'generator')) {
+      // Ordered downstream video scenes wired from this Generator/Prompt node's right yellow Data pin
+      const uniqueTargets: CanvasCard[] = [];
+      const seenTargets = new Set<string>();
+      for (const tConn of connections) {
+        if (tConn.fromCardId !== peer.id) continue;
+        if (resolveConnectionPinType(tConn, cardMap) !== 'data') continue;
+        const target = cardMap.get(tConn.toCardId);
+        if (target && target.cardType === 'video' && target.id !== peer.id && !seenTargets.has(target.id)) {
+          seenTargets.add(target.id);
+          uniqueTargets.push(target);
+        }
+      }
+      uniqueTargets.sort((a, b) => (a.y !== b.y ? a.y - b.y : a.x - b.x));
+      const myTargetIdx = uniqueTargets.findIndex((t) => t.id === node.id);
+
+      // Forward upstream exec/audio/image assets wired into Generator if peer is a Generator node
+      if (peer.cardType === 'generator' && !nextVisited.has(peer.id)) {
+        const genStream = resolveExecBranchStream(peer.id, cardMap, connections, nextVisited, true);
+        for (const a of genStream.audios) {
+          // Splitter chunk audio is distributed per scene index below, not broadcast to all scenes
+          if (a.id.includes(':audio:')) continue;
+          if (!seen.audio.has(a.id)) {
+            seen.audio.add(a.id);
+            merged.audios.push(a);
+          }
+        }
+        pushUniqueCards(merged.images, genStream.images, seen.image);
+        Object.assign(merged.imagePreps, genStream.imagePreps);
+        pushUniqueCards(merged.videoRefs, genStream.videoRefs, seen.video);
+        if (!merged.videoTrim && genStream.videoTrim) {
+          merged.videoTrim = genStream.videoTrim;
+        }
+        for (const rule of genStream.duckingRules) {
+          const key = `${rule.duckingNodeId}:${rule.voiceCardId}:${rule.musicCardId}`;
+          if (!seen.ducking.has(key)) {
+            seen.ducking.add(key);
+            merged.duckingRules.push(rule);
+          }
+        }
+      }
+
+      // Track Script Splitter connections into peer so multiple scenes receive ordered chunks cleanly
+      const splitterConnsById = new Map<string, CanvasConnection[]>();
+
+      // Forward upstream Style / Subtitles / Files / Script Splitter wired into Generator/Prompt's left Data pin
       for (const pConn of connections) {
         if (pConn.toCardId !== peer.id) continue;
         if (resolveConnectionPinType(pConn, cardMap) !== 'data') continue;
@@ -791,24 +835,86 @@ function resolveExecBranchStream(
         } else if (pSrc.cardType === 'file' && !isImageCard(pSrc) && !seen.file.has(pSrc.id)) {
           seen.file.add(pSrc.id);
           merged.files.push(pSrc);
+        } else if (
+          pSrc.cardType === 'premiere-xml' &&
+          Boolean(pSrc.premiereXmlConfig?.xmlContent) &&
+          !seen.file.has(pSrc.id)
+        ) {
+          seen.file.add(pSrc.id);
+          merged.files.push({
+            ...pSrc,
+            cardType: 'file',
+            fileExt: 'xml',
+            fileName: pSrc.premiereXmlConfig!.xmlFileName || 'rough_cut.xml',
+            fileContent: pSrc.premiereXmlConfig!.xmlContent,
+            workspaceRelPath: pSrc.premiereXmlConfig!.workspaceRelPath,
+            diskPath: pSrc.premiereXmlConfig!.diskPath,
+          });
         } else if (pSrc.cardType === 'splitter') {
-          const pPinId = pConn.fromPinId;
-          const pChunks = pSrc.splitterConfig?.chunks ?? [];
-          const pMatched = pPinId ? pChunks.find((ch) => ch.id === pPinId) : pChunks[0];
-          if (pMatched) {
-            const refId = `${pSrc.id}:${pMatched.id}`;
-            if (!seen.chunk.has(refId)) {
-              seen.chunk.add(refId);
-              merged.scriptChunks.push({
-                id: refId,
-                splitterId: pSrc.id,
-                chunkId: pMatched.id,
-                label: pMatched.label,
-                timecode: pMatched.timecode,
-                text: pMatched.text,
-                targetDurationSec: pSrc.splitterConfig?.targetDurationSec,
-              });
-            }
+          const list = splitterConnsById.get(pSrc.id) ?? [];
+          list.push(pConn);
+          splitterConnsById.set(pSrc.id, list);
+        }
+      }
+
+      for (const [splitterId, sConns] of splitterConnsById.entries()) {
+        const pSrc = cardMap.get(splitterId);
+        if (!pSrc || pSrc.cardType !== 'splitter') continue;
+        const pChunks = pSrc.splitterConfig?.chunks ?? [];
+        if (pChunks.length === 0) continue;
+
+        let pMatched = undefined;
+        if (sConns.length === 1 && uniqueTargets.length > 1 && myTargetIdx >= 0) {
+          // Single wire bus from Script Splitter -> Generator -> multiple scenes: assign chunk[myTargetIdx]
+          pMatched = myTargetIdx < pChunks.length ? pChunks[myTargetIdx] : undefined;
+        } else if (sConns.length > 1 && myTargetIdx >= 0) {
+          const orderedExplicit = sConns
+            .map((sc) => (sc.fromPinId ? pChunks.find((ch) => ch.id === sc.fromPinId) : pChunks[0]))
+            .filter((ch): ch is NonNullable<typeof ch> => Boolean(ch));
+          pMatched =
+            myTargetIdx < orderedExplicit.length
+              ? orderedExplicit[myTargetIdx]
+              : myTargetIdx < pChunks.length
+                ? pChunks[myTargetIdx]
+                : undefined;
+        } else {
+          const pPinId = sConns[0]?.fromPinId;
+          pMatched = pPinId ? pChunks.find((ch) => ch.id === pPinId) ?? pChunks[0] : pChunks[0];
+        }
+
+        if (pMatched) {
+          const refId = `${pSrc.id}:${pMatched.id}`;
+          if (!seen.chunk.has(refId)) {
+            seen.chunk.add(refId);
+            merged.scriptChunks.push({
+              id: refId,
+              splitterId: pSrc.id,
+              chunkId: pMatched.id,
+              label: pMatched.label,
+              timecode: pMatched.timecode,
+              text: pMatched.text,
+              targetDurationSec: pSrc.splitterConfig?.targetDurationSec,
+            });
+          }
+          const synthAudioId = `${pSrc.id}:audio:${pMatched.id}`;
+          if (
+            (pMatched.audioUrl || pMatched.diskPath || pMatched.workspaceRelPath) &&
+            !seen.audio.has(synthAudioId)
+          ) {
+            seen.audio.add(synthAudioId);
+            merged.audios.push({
+              ...pSrc,
+              id: synthAudioId,
+              cardType: 'audio',
+              title: `${pMatched.label} (Audio)`,
+              fileName: pMatched.audioFileName || `${pMatched.label}.mp3`,
+              audioUrl: pMatched.audioUrl,
+              workspaceRelPath: pMatched.workspaceRelPath,
+              diskPath: pMatched.diskPath,
+              durationSec:
+                pMatched.audioDurationSec ?? Math.max(1, pMatched.endSec - pMatched.startSec),
+              audioText: pMatched.text,
+            });
           }
         }
       }

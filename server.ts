@@ -255,6 +255,10 @@ interface LinkedVideoRefInput {
   version?: number;
   format?: SceneFormat;
   workspaceRelPath?: string;
+  mediaUrl?: string;
+  videoSourceType?: 'scene' | 'media-video';
+  fileName?: string;
+  durationSec?: number;
 }
 
 interface SceneAudioTrackPlacement {
@@ -1345,6 +1349,45 @@ function buildSystemInstruction(format: SceneFormat, body?: GenerateRequestBody)
     }
   }
 
+  const sourceVideoRefs = (body?.linkedVideoRefs ?? []).filter(
+    (v) =>
+      Boolean(v.mediaUrl) ||
+      v.videoSourceType === 'media-video' ||
+      Boolean(v.workspaceRelPath && /^(?:media|videos)\//i.test(v.workspaceRelPath))
+  );
+  if (sourceVideoRefs.length > 0) {
+    const primaryVideo = sourceVideoRefs[0];
+    const resolvedVideoUrl =
+      primaryVideo.mediaUrl ||
+      (primaryVideo.workspaceRelPath
+        ? `/${primaryVideo.workspaceRelPath.replace(/^\/+/, '')}`
+        : '');
+    const tr = body?.videoTrim;
+    const trimStart =
+      tr && Number.isFinite(Number(tr.startSec)) ? Math.max(0, Number(tr.startSec)) : 0;
+    const trimEnd =
+      tr && tr.endSec !== null && tr.endSec !== undefined && Number.isFinite(Number(tr.endSec)) && Number(tr.endSec) > trimStart
+        ? Number(tr.endSec)
+        : (typeof primaryVideo.durationSec === 'number' && primaryVideo.durationSec > trimStart ? primaryVideo.durationSec : null);
+    const trimSpeed =
+      tr && Number.isFinite(Number(tr.speed)) ? Math.max(0.5, Math.min(2, Number(tr.speed))) : 1;
+    const segDur =
+      trimEnd !== null ? Number(((trimEnd - trimStart) / trimSpeed).toFixed(2)) : null;
+
+    if (resolvedVideoUrl) {
+      mandatoryBlocks.push(
+        `MANDATORY SOURCE VIDEO LAYER (TALKING HEAD / BASE FOOTAGE):\n` +
+          `- Source Video URL: ${resolvedVideoUrl} (${primaryVideo.fileName || primaryVideo.title})\n` +
+          `- Trim Range: startTime = ${trimStart}s${trimEnd !== null ? `, endTime = ${trimEnd}s` : ''}, playback speed = ${trimSpeed}x${segDur !== null ? ` (target scene durationSec = ${segDur})` : ''}\n` +
+          `YOU MUST:\n` +
+          `1. Embed <video id="bgVideo" src="${resolvedVideoUrl}" autoplay muted playsinline preload="auto" data-start-sec="${trimStart}" data-speed="${trimSpeed}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform-origin:center center;"> as the full-screen background base layer (z-index: 1).\n` +
+          `2. Seek bgVideo to ${trimStart}s on metadata load (bgVideo.currentTime = ${trimStart}; bgVideo.playbackRate = ${trimSpeed};) AND implement window.__setTime = function(t) { ... } so GSAP timeline seeks to t AND bgVideo.currentTime = ${trimStart} + Math.max(0, t * ${trimSpeed})${trimEnd !== null ? ` (clamped to ${trimEnd})` : ''}.\n` +
+          `3. Keep the talking-head speaker clearly visible: apply only subtle camera motion (e.g. gentle scale 1.0 -> 1.05), place live subtitles, titles, charts, or B-roll cards cleanly in lower-third / upper-third / corner side-panels (or brief full cutaways that smoothly return to the speaker) without blocking the speaker's face.\n` +
+          `4. If B-roll images are provided in [КАРТИНКИ], animate them as floating glass cards / inset frames or clean brief B-roll reveals layered above the video.`
+      );
+    }
+  }
+
   const mandatorySection =
     mandatoryBlocks.length > 0 ? `\n\n${mandatoryBlocks.join('\n\n')}` : '';
 
@@ -2042,7 +2085,14 @@ function buildTextContext(body: GenerateRequestBody): string {
 
   if (body.linkedVideoRefs && body.linkedVideoRefs.length > 0) {
     body.linkedVideoRefs.forEach((v, i) => {
-      pinTokens.push(`Видео #${i + 1}: ${v.title} v${v.version ?? 1}`);
+      const urlHint =
+        v.mediaUrl ||
+        (v.workspaceRelPath && /^(?:media|videos)\//i.test(v.workspaceRelPath)
+          ? `/${v.workspaceRelPath.replace(/^\/+/, '')}`
+          : '');
+      pinTokens.push(
+        `Видео #${i + 1}: ${v.fileName || v.title}${v.videoSourceType === 'media-video' ? ' (исходник)' : ` v${v.version ?? 1}`}${urlHint ? ` [${urlHint}]` : ''}`
+      );
     });
   }
 
@@ -2050,6 +2100,43 @@ function buildTextContext(body: GenerateRequestBody): string {
     parts.push(
       `[ПОДКЛЮЧЁННЫЕ ПИНЫ]: ${pinTokens.join('; ')} — автоматически учитывай все подключённые по пинам ассеты при генерации и правке сцены (для аудио при необходимости возвращай audioTracks: [{id,startSec,volume}]).`
     );
+
+    const playableVideos = (body.linkedVideoRefs ?? []).filter(
+      (v) =>
+        Boolean(v.mediaUrl) ||
+        v.videoSourceType === 'media-video' ||
+        Boolean(v.workspaceRelPath && /^(?:media|videos)\//i.test(v.workspaceRelPath))
+    );
+    if (playableVideos.length > 0) {
+      const tr = body.videoTrim;
+      const startSec =
+        tr && Number.isFinite(Number(tr.startSec)) ? Math.max(0, Number(tr.startSec)) : 0;
+      const endSec =
+        tr && tr.endSec !== null && tr.endSec !== undefined && Number.isFinite(Number(tr.endSec)) && Number(tr.endSec) > startSec
+          ? Number(tr.endSec)
+          : null;
+      const speed =
+        tr && Number.isFinite(Number(tr.speed)) ? Math.max(0.5, Math.min(2, Number(tr.speed))) : 1;
+      const videoLines = playableVideos.map((v, i) => {
+        const srcUrl =
+          v.mediaUrl ||
+          (v.workspaceRelPath ? `/${v.workspaceRelPath.replace(/^\/+/, '')}` : '');
+        const durLabel =
+          typeof v.durationSec === 'number' && v.durationSec > 0
+            ? `, длительность исходника ~${v.durationSec.toFixed(1)}s`
+            : '';
+        return `- Видеоисходник #${i + 1} (${v.fileName || v.title}${durLabel}): URL = ${srcUrl}`;
+      });
+      parts.push(
+        `[ВИДЕОИСХОДНИК («ГОВОРЯЩАЯ ГОЛОВА» / B-ROLL — БЕЛЫЙ ПИН)]:\n` +
+          videoLines.join('\n') +
+          `\nПараметры воспроизведения отрезка: startTime = ${startSec}s${endSec !== null ? `, endTime = ${endSec}s (длительность отрезка ${((endSec - startSec) / speed).toFixed(2)}s)` : ''}, speed = ${speed}x.\n` +
+          `ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ВЁРСТКИ СЦЕНЫ:\n` +
+          `1) Помести видео полноэкранным фоновым слоем <video id="bgVideo" src="${playableVideos[0].mediaUrl || (playableVideos[0].workspaceRelPath ? `/${playableVideos[0].workspaceRelPath.replace(/^\/+/, '')}` : '')}" autoplay muted playsinline preload="auto" data-start-sec="${startSec}" data-speed="${speed}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;">.\n` +
+          `2) Инициализируй bgVideo.currentTime = ${startSec}; и синхронизируй в window.__setTime(t): bgVideo.currentTime = ${startSec} + Math.max(0, t * ${speed}); (так покадровый MP4-рендер захватит точные кадры спикера).\n` +
+          `3) Добавь живой субтитр-слой и аккуратную графику / плавающие B-roll карточки (если подключены картинки) по углам или в нижней/верхней безопасной зоне — НЕ перекрывай лицо спикера в центре кадра, допускается плавный кинематографичный зум камеры (scale 1.0 -> 1.05).`
+      );
+    }
 
     if (body.linkedImages && body.linkedImages.length > 0) {
       const imageLines = body.linkedImages.map((img, i) => {
@@ -2227,9 +2314,28 @@ function buildTextContext(body: GenerateRequestBody): string {
 
   const promptDurHint = extractDurationSecFromPromptServer(body.prompt);
   const splitterDurHint = extractTargetDurationFromScriptChunks(body.scriptChunks);
+  const trimDurHint = (() => {
+    const tr = body.videoTrim;
+    if (!tr) return null;
+    const s = Number.isFinite(Number(tr.startSec)) ? Math.max(0, Number(tr.startSec)) : 0;
+    const e =
+      tr.endSec !== null && tr.endSec !== undefined && Number.isFinite(Number(tr.endSec))
+        ? Number(tr.endSec)
+        : NaN;
+    const sp = Number.isFinite(Number(tr.speed)) ? Math.max(0.5, Math.min(2, Number(tr.speed))) : 1;
+    if (Number.isFinite(e) && e > s) {
+      return Math.round(((e - s) / sp) * 10) / 10;
+    }
+    return null;
+  })();
+
   if (promptDurHint !== null) {
     parts.push(
       `[ЦЕЛЕВАЯ ДЛИТЕЛЬНОСТЬ]: Пользователь запросил ${promptDurHint} сек — верни "durationSec": ${promptDurHint} и задай window.__sceneDuration = ${promptDurHint}; внутри HTML.`
+    );
+  } else if (trimDurHint !== null) {
+    parts.push(
+      `[ЦЕЛЕВАЯ ДЛИТЕЛЬНОСТЬ ИЗ VIDEO TRIM]: По диапазону обрезки и скорости рассчитана длительность ${trimDurHint} сек — СТРОГО верни "durationSec": ${trimDurHint}, задай window.__sceneDuration = ${trimDurHint}; и уложи всю графику в ${trimDurHint} сек.`
     );
   } else if (splitterDurHint !== null) {
     parts.push(
@@ -4171,34 +4277,79 @@ const RENDER_BRIDGE_SCRIPT = `
     try { return document.querySelectorAll('video, audio'); } catch (e) { return []; }
   }
 
-  /** Freezes every <audio>/<video> at tSec so their clock cannot drift while frames are captured. */
+  function pauseAllMedia() {
+    var media = collectMedia();
+    for (var i = 0; i < media.length; i++) {
+      try { media[i].pause(); } catch (e) {}
+    }
+  }
+
+  /** Freezes every <audio>/<video> at tSec (respecting data-start-sec / data-speed) so clocks stay deterministic. */
   function freezeMediaAt(tSec) {
     var media = collectMedia();
     for (var i = 0; i < media.length; i++) {
       try {
         var m = media[i];
         m.pause();
+        var startAttr = m.getAttribute('data-start-sec') || m.getAttribute('data-trim-start');
+        var speedAttr = m.getAttribute('data-speed') || m.getAttribute('data-trim-speed');
+        var baseStart = startAttr !== null ? Number(startAttr) : Number(window.__videoTrimStartSec || 0);
+        var mSpeed = speedAttr !== null ? Number(speedAttr) : Number(window.__videoTrimSpeed || 1);
+        if (!isFinite(baseStart) || baseStart < 0) baseStart = 0;
+        if (!isFinite(mSpeed) || mSpeed <= 0) mSpeed = 1;
+        var targetTime = baseStart + Math.max(0, tSec) * mSpeed;
         var d = m.duration;
-        m.currentTime = isFinite(d) && d > 0 ? Math.min(tSec, Math.max(0, d - 0.02)) : tSec;
+        m.currentTime = isFinite(d) && d > 0 ? Math.min(targetTime, Math.max(0, d - 0.02)) : targetTime;
       } catch (e) {}
     }
   }
 
+  window.__awaitVideoSeek = function () {
+    var vids = document.querySelectorAll('video');
+    var waits = [];
+    for (var i = 0; i < vids.length; i++) {
+      (function (v) {
+        if (v.seeking || v.readyState < 2) {
+          waits.push(new Promise(function (res) {
+            var done = false;
+            var finish = function () {
+              if (done) return;
+              done = true;
+              v.removeEventListener('seeked', finish);
+              v.removeEventListener('canplay', finish);
+              res(true);
+            };
+            v.addEventListener('seeked', finish, { once: true });
+            v.addEventListener('canplay', finish, { once: true });
+            setTimeout(finish, 1800);
+          }));
+        }
+      })(vids[i]);
+    }
+    var p = waits.length > 0 ? Promise.all(waits) : Promise.resolve();
+    return p.then(function () {
+      return new Promise(function (resolve) {
+        requestAnimationFrame(function () {
+          requestAnimationFrame(function () { resolve(true); });
+        });
+      });
+    });
+  };
+
   window.__seekScene = function (tSec) {
     window.__virtualRenderTimeSec = Math.max(0, Number(tSec) || 0);
-    // 0. Stop the voiceover/video clock first: a playing element would advance
-    //    on its own and make the captured frames non-deterministic.
-    freezeMediaAt(tSec);
+    // 0. Pause playing elements before seeking so clocks cannot drift.
+    pauseAllMedia();
 
-    // 1. Scene-provided hook wins (the generator may define it).
+    // 1. Scene-provided hook wins (preserve whatever video.currentTime it sets).
     if (typeof window.__setTime === 'function') {
-      try { window.__setTime(tSec); freezeMediaAt(tSec); return 'hook'; } catch (e) {}
+      try { window.__setTime(tSec); pauseAllMedia(); return 'hook'; } catch (e) {}
     }
 
     // 2. Scene-provided audio/timeline bridge (window.__sceneAudio.seek).
     var sceneAudio = window.__sceneAudio;
     if (sceneAudio && typeof sceneAudio.seek === 'function') {
-      try { sceneAudio.seek(tSec); freezeMediaAt(tSec); return 'sceneAudio'; } catch (e) {}
+      try { sceneAudio.seek(tSec); pauseAllMedia(); return 'sceneAudio'; } catch (e) {}
     }
 
     // 3. GSAP global timeline + any CSS/Web Animations running alongside it.
@@ -4290,6 +4441,10 @@ const RENDER_BRIDGE_SCRIPT = `
     var media = collectMedia();
     for (var j = 0; j < media.length; j++) {
       try {
+        // Raw talking-head <video> duration must not stretch a trimmed/declared scene duration
+        if (media[j].tagName === 'VIDEO' && (declaredDuration > 0 || window.__hasExplicitVideoTrim)) {
+          continue;
+        }
         var md = media[j].duration;
         if (isFinite(md) && md > max && md <= 120) max = md;
       } catch (e3) {}
@@ -4880,11 +5035,20 @@ async function renderHtmlSceneToMp4(
   fs.mkdirSync(profileDir, { recursive: true });
 
   // Inject the bridge as the very first script so it exists before scene code.
-  const bridgeTag = `<script>window.__renderTargetDurationSec = ${Math.max(1, Math.min(120, durationSec))};${RENDER_BRIDGE_SCRIPT}</script>`;
-  // Ensure headless file:// render resolves any /api/media?path=... URL against local server directly
+  const bridgeTrimStart =
+    opts.videoTrim && Number.isFinite(Number(opts.videoTrim.startSec))
+      ? Math.max(0, Number(opts.videoTrim.startSec))
+      : 0;
+  const bridgeTrimSpeed =
+    opts.videoTrim && Number.isFinite(Number(opts.videoTrim.speed))
+      ? Math.max(0.5, Math.min(2, Number(opts.videoTrim.speed)))
+      : 1;
+  const bridgeTag = `<script>window.__renderTargetDurationSec = ${Math.max(1, Math.min(120, durationSec))};window.__videoTrimStartSec = ${bridgeTrimStart};window.__videoTrimSpeed = ${bridgeTrimSpeed};window.__hasExplicitVideoTrim = ${Boolean(opts.videoTrim)};${RENDER_BRIDGE_SCRIPT}</script>`;
+  // Ensure headless file:// render resolves any local /media/, /videos/, or /api/ URL against active local server
+  const localOrigin = `http://127.0.0.1:${activeListenPort}`;
   let documentHtml = html.replace(
-    /(?:https?:\/\/[^"'\s<>]+)?\/api\/media\?path=/gi,
-    `http://127.0.0.1:${activeListenPort}/api/media?path=`
+    /(["'(\s=])(?:https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?)?(\/(?:media|videos|api)\/[^\s"'<>)]+)/gi,
+    (_m, prefix: string, relPath: string) => `${prefix}${localOrigin}${relPath}`
   );
   if (/<head[^>]*>/i.test(documentHtml)) {
     documentHtml = documentHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeTag}`);
@@ -5064,7 +5228,7 @@ async function renderHtmlSceneToMp4(
       await cdp!.send(
         'Runtime.evaluate',
         {
-          expression: `window.__seekScene(${tSec}); new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(function () { resolve(true); }); }); })`,
+          expression: `window.__seekScene(${tSec}); (typeof window.__awaitVideoSeek === 'function' ? window.__awaitVideoSeek() : new Promise(function (resolve) { requestAnimationFrame(function () { requestAnimationFrame(function () { resolve(true); }); }); }))`,
           awaitPromise: true,
           returnByValue: true,
         },
@@ -5189,7 +5353,6 @@ async function renderHtmlSceneToMp4(
       tracks.push(capturedSfxTrack);
     }
 
-    const hasAudio = tracks.length > 0;
     const rawTrim = opts.videoTrim;
     const trimMute = Boolean(rawTrim?.mute);
     const trimSpeed =
@@ -5208,6 +5371,67 @@ async function renderHtmlSceneToMp4(
       Number(rawTrim.endSec) > trimStartSec
         ? Number(rawTrim.endSec)
         : null;
+
+    // If the HTML scene itself embeds a talking-head / source <video>, extract its trimmed audio track when unmuted
+    const sceneHasEmbeddedVideo = /<video\b/i.test(html);
+    if (sceneHasEmbeddedVideo && !trimMute) {
+      const videoTagMatch = /<video\b([^>]*)>/i.exec(html);
+      const attrs = videoTagMatch?.[1] || '';
+      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(attrs);
+      const rawVideoSrc = srcMatch?.[1] || '';
+      const resolvedSrcPath = rawVideoSrc ? resolveConfinedMediaPath({ mediaUrl: rawVideoSrc }) : null;
+      if (resolvedSrcPath && tracks.every((t) => path.resolve(t.path) !== path.resolve(resolvedSrcPath))) {
+        const attrStartM = /\bdata-start-sec=["']([^"']+)["']/i.exec(attrs);
+        const attrSpeedM = /\bdata-speed=["']([^"']+)["']/i.exec(attrs);
+        const vStart =
+          attrStartM && Number.isFinite(Number(attrStartM[1]))
+            ? Math.max(0, Number(attrStartM[1]))
+            : trimStartSec;
+        const vSpeed =
+          attrSpeedM && Number.isFinite(Number(attrSpeedM[1]))
+            ? Math.max(0.5, Math.min(2, Number(attrSpeedM[1])))
+            : trimSpeed;
+        const sourceAudioDur = effectiveDuration * vSpeed;
+        const extractedWav = path.join(tempDir, 'embedded_video_audio.wav');
+        const extractOk = await new Promise<boolean>((resolveExtract) => {
+          try {
+            const exArgs = [
+              '-y',
+              ...(vStart > 0.01 ? ['-ss', vStart.toFixed(3)] : []),
+              '-t', sourceAudioDur.toFixed(3),
+              '-i', resolvedSrcPath,
+              '-vn',
+              ...(Math.abs(vSpeed - 1) > 0.001 ? ['-af', `atempo=${vSpeed.toFixed(4)}`] : []),
+              '-acodec', 'pcm_s16le',
+              '-ar', '44100',
+              '-ac', '2',
+              extractedWav,
+            ];
+            const exProc = spawn(resolveFfmpegExecutable(), exArgs, {
+              stdio: ['ignore', 'ignore', 'ignore'],
+              windowsHide: true,
+            });
+            exProc.on('close', (code) => {
+              resolveExtract(code === 0 && fs.existsSync(extractedWav) && fs.statSync(extractedWav).size > 256);
+            });
+            exProc.on('error', () => resolveExtract(false));
+          } catch {
+            resolveExtract(false);
+          }
+        });
+        if (extractOk) {
+          tracks.unshift({
+            id: 'embedded-video-audio',
+            path: extractedWav,
+            startSec: 0,
+            volume: 0.95,
+            durationSec: effectiveDuration,
+          });
+        }
+      }
+    }
+
+    const hasAudio = tracks.length > 0;
     const includeAudio = hasAudio && !trimMute;
 
     const videoDurationSec = framesToRender / fps;
@@ -5227,14 +5451,22 @@ async function renderHtmlSceneToMp4(
         `tpad=stop_mode=clone:stop_duration=${(muxDurationSec - videoDurationSec).toFixed(3)}`
       );
     }
-    if (Math.abs(trimSpeed - 1) > 0.001) {
-      videoFilterParts.push(`setpts=PTS/${trimSpeed.toFixed(4)}`);
+    // When HTML already embeds and seeks the source <video> at trimStart/trimSpeed, do NOT re-cut framesFile
+    const applyPostTrimOnFrames = !sceneHasEmbeddedVideo;
+    const postTrimSpeed = applyPostTrimOnFrames ? trimSpeed : 1;
+    if (applyPostTrimOnFrames && Math.abs(postTrimSpeed - 1) > 0.001) {
+      videoFilterParts.push(`setpts=PTS/${postTrimSpeed.toFixed(4)}`);
     }
 
-    const effectiveStart = Math.min(trimStartSec, Math.max(0, muxDurationSec - 0.1));
-    const effectiveEnd = trimEndSec !== null ? Math.min(trimEndSec, muxDurationSec) : muxDurationSec;
+    const effectiveStart = applyPostTrimOnFrames
+      ? Math.min(trimStartSec, Math.max(0, muxDurationSec - 0.1))
+      : 0;
+    const effectiveEnd =
+      applyPostTrimOnFrames && trimEndSec !== null
+        ? Math.min(trimEndSec, muxDurationSec)
+        : muxDurationSec;
     const trimmedSourceDur = Math.max(0.1, effectiveEnd - effectiveStart);
-    const finalOutputDur = trimmedSourceDur / trimSpeed;
+    const finalOutputDur = trimmedSourceDur / postTrimSpeed;
 
     const ffArgs: string[] = [
       '-y',
@@ -5270,8 +5502,8 @@ async function renderHtmlSceneToMp4(
       if (delayMs > 0) afChain.push(`adelay=${delayMs}|${delayMs}`);
       if (Math.abs(vol - 1) > 0.001) afChain.push(`volume=${vol.toFixed(3)}`);
       afChain.push(`apad=whole_dur=${muxDurationSec.toFixed(3)}`);
-      if (Math.abs(trimSpeed - 1) > 0.001) {
-        afChain.push(`atempo=${trimSpeed.toFixed(4)}`);
+      if (Math.abs(postTrimSpeed - 1) > 0.001) {
+        afChain.push(`atempo=${postTrimSpeed.toFixed(4)}`);
       }
       if (videoFilterParts.length > 0) {
         ffArgs.push('-vf', videoFilterParts.join(','));
@@ -5349,7 +5581,7 @@ async function renderHtmlSceneToMp4(
         mixLabels.push(rawLabel);
       });
 
-      const atempoPart = Math.abs(trimSpeed - 1) > 0.001 ? `,atempo=${trimSpeed.toFixed(4)}` : '';
+      const atempoPart = Math.abs(postTrimSpeed - 1) > 0.001 ? `,atempo=${postTrimSpeed.toFixed(4)}` : '';
       fcParts.push(
         `${mixLabels.join('')}amix=inputs=${tracks.length}:duration=longest:dropout_transition=0:normalize=0,apad=whole_dur=${muxDurationSec.toFixed(3)}${atempoPart}[aout]`
       );
@@ -5360,7 +5592,7 @@ async function renderHtmlSceneToMp4(
     }
 
     if (effectiveStart > 0.01) {
-      ffArgs.push('-ss', (effectiveStart / trimSpeed).toFixed(3));
+      ffArgs.push('-ss', (effectiveStart / postTrimSpeed).toFixed(3));
     }
 
     ffArgs.push(
@@ -8147,58 +8379,20 @@ async function startServer() {
           (localWhisper.engine === 'whisper.cpp' || localWhisper.engine === 'whisper.cpp (CUDA)') &&
           localWhisper.modelPath
         ) {
-          const outBase = path.join(tempRoot, 'transcript');
-          const srtPath = `${outBase}.srt`;
-          const jsonPath = `${outBase}.json`;
-          const txtPath = `${outBase}.txt`;
-          const wavSrtPath = `${wavPath}.srt`;
-          const wavJsonPath = `${wavPath}.json`;
-          const wavTxtPath = `${wavPath}.txt`;
-          const hasOutputFile = () =>
-            [srtPath, jsonPath, txtPath, wavSrtPath, wavJsonPath, wavTxtPath].some((p) => {
-              try {
-                return fs.existsSync(p) && fs.statSync(p).size > 0;
-              } catch {
-                return false;
-              }
-            });
-
-          const parseSrtTimeToSec = (raw: string): number => {
-            const m = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(raw.trim());
-            if (!m) return 0;
-            const hh = Number(m[1]) || 0;
-            const mm = Number(m[2]) || 0;
-            const ss = Number(m[3]) || 0;
-            const ms = Number((m[4] || '0').padEnd(3, '0')) || 0;
-            return Number((hh * 3600 + mm * 60 + ss + ms / 1000).toFixed(2));
-          };
-
-          const parseSrtToSegments = (rawSrt: string) => {
-            const cleaned = rawSrt.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-            const blocks = cleaned.split(/\n{2,}/);
-            const result: Array<{ startSec: number; endSec: number; text: string }> = [];
-            for (const block of blocks) {
-              const lines = block
-                .split('\n')
-                .map((l) => l.trim())
-                .filter(Boolean);
-              if (lines.length === 0) continue;
-              const tcIdx = lines.findIndex((l) => l.includes('-->'));
-              if (tcIdx === -1) continue;
-              const [startRaw, endRaw] = lines[tcIdx].split('-->');
-              const text = lines
-                .slice(tcIdx + 1)
-                .join(' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-              if (!text) continue;
-              result.push({
-                startSec: parseSrtTimeToSec(startRaw || ''),
-                endSec: parseSrtTimeToSec(endRaw || ''),
-                text,
-              });
+          const parseTimestampToSec = (raw: string): number => {
+            const parts = raw.trim().replace(',', '.').split(':');
+            if (parts.length === 3) {
+              const hh = Number(parts[0]) || 0;
+              const mm = Number(parts[1]) || 0;
+              const ss = Number(parts[2]) || 0;
+              return Number((hh * 3600 + mm * 60 + ss).toFixed(2));
             }
-            return result;
+            if (parts.length === 2) {
+              const mm = Number(parts[0]) || 0;
+              const ss = Number(parts[1]) || 0;
+              return Number((mm * 60 + ss).toFixed(2));
+            }
+            return 0;
           };
 
           const parseWhisperStdout = (rawOut: string) => {
@@ -8209,20 +8403,20 @@ async function startServer() {
             const segments: Array<{ startSec: number; endSec: number; text: string }> = [];
             const looseLines: string[] = [];
             const sysLogPrefix =
-              /^(ggml_|whisper_|main:|system_info:|load_backend:|register_|output_|read_wav:|error:|warning:|usage:|cuda\b|cublas\b|metal\b|vulkan\b|opencl\b|avx\b|sse\b|f16c\b|fma\b|blas\b)/i;
+              /^(ggml_|whisper_|main:|system_info:|load_backend:|register_|output_|read_wav:|error:|warning:|usage:|cuda\b|cublas\b|cudart\b|metal\b|vulkan\b|opencl\b|avx\b|sse\b|f16c\b|fma\b|blas\b)/i;
             const tsLineRe =
-              /^\[\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*\]\s*(.+)$/;
+              /^\[\s*((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{1,3})\s*\]\s*(.*)$/;
 
             for (const rawLine of lines) {
               const line = rawLine.trim();
               if (!line) continue;
               const tsMatch = tsLineRe.exec(line);
               if (tsMatch) {
-                const text = tsMatch[3].trim();
+                const text = tsMatch[3].replace(/\s+/g, ' ').trim();
                 if (text) {
                   segments.push({
-                    startSec: parseSrtTimeToSec(tsMatch[1]),
-                    endSec: parseSrtTimeToSec(tsMatch[2]),
+                    startSec: parseTimestampToSec(tsMatch[1]),
+                    endSec: parseTimestampToSec(tsMatch[2]),
                     text,
                   });
                 }
@@ -8240,6 +8434,7 @@ async function startServer() {
             };
           };
 
+          // Strictly run whisper-cli.exe without writing .srt/.txt/.json files to disk (-osrt / -of omitted)
           const args = [
             '-m',
             localWhisper.modelPath,
@@ -8247,9 +8442,6 @@ async function startServer() {
             wavPath,
             '-l',
             body.language?.trim() || 'auto',
-            '-osrt',
-            '-of',
-            outBase,
           ];
           const isCmdScript = process.platform === 'win32' && /\.(cmd|bat)$/i.test(localWhisper.binPath);
           const { stdoutText, stderrText } = await new Promise<{
@@ -8272,7 +8464,7 @@ async function startServer() {
 
             const stdoutChunks: Buffer[] = [];
             let stdoutBytes = 0;
-            const maxStdoutBytes = 2 * 1024 * 1024;
+            const maxStdoutBytes = 4 * 1024 * 1024;
             const stderrChunks: Buffer[] = [];
             let stderrBytes = 0;
             const maxStderrBytes = 64 * 1024;
@@ -8291,22 +8483,13 @@ async function startServer() {
                 if (dropped) stderrBytes -= dropped.length;
               }
             });
-            proc.on('error', (err) => {
-              if (hasOutputFile()) {
-                resolve({
-                  stdoutText: Buffer.concat(stdoutChunks).toString('utf8'),
-                  stderrText: Buffer.concat(stderrChunks).toString('utf8'),
-                });
-              } else {
-                reject(err);
-              }
-            });
+            proc.on('error', reject);
             proc.on('close', (code) => {
               const out = Buffer.concat(stdoutChunks).toString('utf8');
               const err = Buffer.concat(stderrChunks).toString('utf8');
               // whisper-cli.exe writes GPU/model init logs to stderr even on success.
-              // Never treat stderr as an error if exit code is 0 or an output file was generated.
-              if (code === 0 || hasOutputFile()) {
+              // Never treat stderr as an error when exit code is 0.
+              if (code === 0) {
                 resolve({ stdoutText: out, stderrText: err });
                 return;
               }
@@ -8315,67 +8498,24 @@ async function startServer() {
             });
           });
 
-          let segments: Array<{ startSec: number; endSec: number; text: string }> = [];
-          let fullText = '';
+          const parsedOut = parseWhisperStdout(stdoutText);
+          let segments = parsedOut.segments;
+          let fullText = parsedOut.text;
 
-          // 1) Primary: generated .srt file (-osrt -of <outBase>)
-          const existingSrt = [srtPath, wavSrtPath].find((p) => fs.existsSync(p));
-          if (existingSrt) {
-            const rawSrt = fs.readFileSync(existingSrt, 'utf8');
-            segments = parseSrtToSegments(rawSrt);
-            fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
-          }
-
-          // 2) Secondary: .json file (e.g. if a custom whisper.cmd wrapper emits JSON)
-          if (!fullText) {
-            const existingJson = [jsonPath, wavJsonPath].find((p) => fs.existsSync(p));
-            if (existingJson) {
-              try {
-                const rawJson = JSON.parse(fs.readFileSync(existingJson, 'utf8')) as {
-                  transcription?: Array<{
-                    offsets?: { from?: number; to?: number };
-                    text?: string;
-                  }>;
-                };
-                segments = (rawJson.transcription ?? [])
-                  .map((seg) => ({
-                    startSec: Number(((seg.offsets?.from ?? 0) / 1000).toFixed(2)),
-                    endSec: Number(((seg.offsets?.to ?? 0) / 1000).toFixed(2)),
-                    text: String(seg.text ?? '').trim(),
-                  }))
-                  .filter((s) => s.text.length > 0);
-                fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
-              } catch {
-                // fall through to .txt / stdout
-              }
+          if (!fullText && segments.length === 0 && stderrText.trim()) {
+            const parsedFromErr = parseWhisperStdout(stderrText);
+            if (parsedFromErr.segments.length > 0) {
+              segments = parsedFromErr.segments;
+              fullText = parsedFromErr.text;
             }
-          }
-
-          // 3) Tertiary: .txt file
-          if (!fullText) {
-            const existingTxt = [txtPath, wavTxtPath].find((p) => fs.existsSync(p));
-            if (existingTxt) {
-              fullText = fs
-                .readFileSync(existingTxt, 'utf8')
-                .replace(/^\uFEFF/, '')
-                .replace(/\s+/g, ' ')
-                .trim();
-            }
-          }
-
-          // 4) Fallback: parse cleaned stdout (strip ggml_/whisper_/main: system logs)
-          if (!fullText && stdoutText.trim()) {
-            const parsedOut = parseWhisperStdout(stdoutText);
-            segments = parsedOut.segments;
-            fullText = parsedOut.text;
           }
 
           if (!fullText && segments.length === 0) {
             const hint = stderrText.trim().slice(-600);
             throw new Error(
               hint
-                ? `whisper.cpp не вернул распознанный текст. Лог: ${hint}`
-                : 'whisper.cpp завершился, но не создал файл транскрипции (.srt/.txt/.json).'
+                ? `whisper.cpp не вернул распознанный текст в stdout. Лог: ${hint}`
+                : 'whisper.cpp завершился без распознанного текста в stdout.'
             );
           }
 

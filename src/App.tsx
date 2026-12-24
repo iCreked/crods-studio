@@ -1671,6 +1671,14 @@ export default function App() {
         version: ref.version,
         format: ref.format,
         workspaceRelPath: ref.workspaceRelPath,
+        mediaUrl:
+          ref.mediaUrl ||
+          (ref.workspaceRelPath && /^(?:media|videos)\//i.test(ref.workspaceRelPath)
+            ? `/${ref.workspaceRelPath.replace(/^\/+/, '')}`
+            : undefined),
+        videoSourceType: ref.videoSourceType,
+        fileName: ref.fileName,
+        durationSec: ref.durationSec,
       }));
 
       const expectsFile = isGeneratorTarget
@@ -3593,8 +3601,17 @@ export default function App() {
           version: ref.version,
           format: ref.format,
           workspaceRelPath: ref.workspaceRelPath,
+          mediaUrl:
+            ref.mediaUrl ||
+            (ref.workspaceRelPath && /^(?:media|videos)\//i.test(ref.workspaceRelPath)
+              ? `/${ref.workspaceRelPath.replace(/^\/+/, '')}`
+              : undefined),
+          videoSourceType: ref.videoSourceType,
+          fileName: ref.fileName,
+          durationSec: ref.durationSec,
         }));
 
+        const effectiveVideoTrim = inherited.videoTrim || promptInherited.videoTrim;
         const scriptChunks =
           inherited.scriptChunks.length > 0 ? inherited.scriptChunks : promptInherited.scriptChunks;
         const chunkText = scriptChunks
@@ -3670,12 +3687,12 @@ export default function App() {
                 linkedVideoRefsPayload.length > 0 ? linkedVideoRefsPayload : undefined,
               styleVariables: inherited.styleConfig || promptInherited.styleConfig || undefined,
               subtitlesStyle: inherited.subtitlesConfig || promptInherited.subtitlesConfig || undefined,
-              videoTrim: inherited.videoTrim
+              videoTrim: effectiveVideoTrim
                 ? {
-                    startSec: inherited.videoTrim.startSec,
-                    endSec: inherited.videoTrim.endSec,
-                    speed: inherited.videoTrim.speed,
-                    mute: inherited.videoTrim.mute,
+                    startSec: effectiveVideoTrim.startSec,
+                    endSec: effectiveVideoTrim.endSec,
+                    speed: effectiveVideoTrim.speed,
+                    mute: effectiveVideoTrim.mute,
                   }
                 : undefined,
               scriptChunks:
@@ -4556,6 +4573,755 @@ export default function App() {
         toastDoneText = isRu
           ? 'Пример «Нарезка и звук» добавлен на холст.'
           : 'Trim & Audio example added to canvas.';
+      } else if (preset === 'talking-head-broll') {
+        // Schema A (6 nodes): Talking Head Source + Trim + Whisper Script Splitter + Generator Bus -> Empty Scene -> Sequence
+        const srcVideoId = `exA-src-${stamp}`;
+        const trimId = `exA-trim-${stamp}`;
+        const splitterId = `exA-split-${stamp}`;
+        const genId = `exA-gen-${stamp}`;
+        const scene1Id = `exA-s1-${stamp}`;
+        const seqId = `exA-seq-${stamp}`;
+
+        const row1Y = colY;
+        const row2Y = row1Y + Math.max(sceneH + 64, 340);
+        const col4X = col3X + col2StepX;
+        const legendY = Math.max(row2Y + 380, row1Y + sceneH + 340);
+
+        groupW = col4X + 340 + padX - startX;
+        groupH = legendY + 90 - startY;
+
+        const talkChunks = isRu
+          ? [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Сцена 1 (Спикер)',
+                startSec: 0,
+                endSec: 12,
+                timecode: '00:00 – 00:12',
+                text: 'Спикер объясняет идею в кадре: ключевые тезисы появляются сбоку от лица, внизу идут живые караоке-субтитры.',
+              },
+            ]
+          : [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Scene 1 (Speaker)',
+                startSec: 0,
+                endSec: 12,
+                timecode: '00:00 – 00:12',
+                text: 'Speaker presents key points on camera: bullet graphics animate beside the face while live captions track below.',
+              },
+            ];
+
+        exampleCards = [
+          {
+            id: srcVideoId,
+            cardType: 'video',
+            videoSourceType: 'media-video',
+            x: col1X,
+            y: row1Y,
+            title: isRu ? 'Говорящая голова (Исходник)' : 'Talking Head Source',
+            summary: isRu
+              ? 'Перетащите сюда MP4 спикера с диска'
+              : 'Drop or load speaker MP4 footage here',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: trimId,
+            cardType: 'trim',
+            x: col2X,
+            y: row1Y,
+            title: 'Video Trim / Speed',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            trimConfig: { ...DEFAULT_TRIM_CONFIG, startSec: 0, endSec: 12, speed: 1, mute: false },
+          },
+          {
+            id: splitterId,
+            cardType: 'splitter',
+            x: col1X,
+            y: row2Y,
+            title: isRu ? 'Script Splitter (Whisper)' : 'Script Splitter (Whisper)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            splitterConfig: {
+              ...DEFAULT_SPLITTER_CONFIG,
+              rawText: talkChunks[0].text,
+              targetDurationSec: 12,
+              chunks: talkChunks,
+            },
+          },
+          {
+            id: genId,
+            cardType: 'generator',
+            x: col2X,
+            y: row2Y,
+            title: isRu ? 'Шина Generator (Стиль и B-roll)' : 'Generator Bus (Graphics & Subs)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            generatorConfig: {
+              ...DEFAULT_GENERATOR_CONFIG,
+              mode: 'video',
+              promptText: isRu
+                ? 'Положи видео говорящей головы на полный экран, добавь аккуратную плашку заголовка сверху, живые субтитры снизу и B-roll карточки в свободных углах, не закрывая лицо спикера.'
+                : 'Place the talking-head video full-screen, animate clean top callout graphics, live captions below, and inset B-roll cards without covering the speaker’s face.',
+              pipelineMode: 'sequential',
+            },
+          },
+          {
+            id: scene1Id,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col3X,
+            y: row1Y,
+            title: isRu ? 'Пустая сцена 1 (Говорящая голова)' : 'Empty Scene 1 (Talking Head)',
+            summary: tRef.current.cards.awaitingGeneration,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: seqId,
+            cardType: 'sequence',
+            x: col4X,
+            y: row1Y + 40,
+            title: isRu ? 'Sequence (Финал MP4)' : 'Sequence (Final MP4)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG },
+          },
+        ];
+
+        exampleConnections = [
+          {
+            id: `exA-c-vtrim-${stamp}`,
+            fromCardId: srcVideoId,
+            fromSide: 'right',
+            toCardId: trimId,
+            toSide: 'left',
+            toPinId: 'trim-video-in',
+            color: 'white',
+            pinType: 'exec',
+            label: isRu ? 'Исходник' : 'Source',
+          },
+          {
+            id: `exA-c-vsplit-${stamp}`,
+            fromCardId: srcVideoId,
+            fromSide: 'right',
+            toCardId: splitterId,
+            toSide: 'left',
+            toPinId: 'video-in',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Whisper STT',
+          },
+          {
+            id: `exA-c-trims1-${stamp}`,
+            fromCardId: trimId,
+            fromSide: 'right',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'white',
+            pinType: 'exec',
+            label: isRu ? 'Отрезок 0–12с' : 'Clip 0–12s',
+          },
+          {
+            id: `exA-c-splitgen-${stamp}`,
+            fromCardId: splitterId,
+            fromSide: 'right',
+            fromPinId: 'scene-0',
+            toCardId: genId,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Текст' : 'Script',
+          },
+          {
+            id: `exA-c-gens1-${stamp}`,
+            fromCardId: genId,
+            fromSide: 'right',
+            fromPinId: 'gen-data-out',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Шина стиля и промпта' : 'Prompt Bus',
+          },
+          {
+            id: `exA-c-s1seq-${stamp}`,
+            fromCardId: scene1Id,
+            fromSide: 'right',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'then-0',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Then 0',
+          },
+        ];
+
+        exampleGroup = {
+          id: groupId,
+          x: startX,
+          y: startY,
+          width: groupW,
+          height: groupH,
+          title: isRu
+            ? 'Схема А: Говорящая голова с графикой и B-roll'
+            : 'Schema A: Talking Head + Graphics & B-roll',
+          color: 'blue',
+        };
+
+        exampleStickers = isRu
+          ? [
+              {
+                id: `exA-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 340,
+                text: '1. Исходник спикера + Whisper\nЗагрузите MP4 в «Исходник», отрежьте нужные секунды в Video Trim и распознайте речь в Script Splitter.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `exA-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: 340,
+                text: '2. Шина Generator\nПодключайте Style / Subtitles / картинки B-roll прямо в Generator — сцена получит видео + титры автоматически.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `exA-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: col4X + 320 - col3X,
+                text: '3. Сборка MP4\nНажмите «⚡ Запустить все сцены» на Generator, затем «Render Sequence» (звук спикера подхватится из исходника).',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+            ]
+          : [
+              {
+                id: `exA-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 340,
+                text: '1. Speaker Video + Whisper\nDrop speaker MP4 into Talking Head Source, pick START/END in Video Trim, and transcribe speech in Script Splitter.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `exA-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: 340,
+                text: '2. Generator Bus\nWire Style Variables, Subtitles Style, or B-roll images into Generator; Empty Scene merges video + captions cleanly.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `exA-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: col4X + 320 - col3X,
+                text: '3. Render MP4\nClick Run on Generator, then Render Sequence — trimmed speaker audio is automatically preserved.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+            ];
+
+        toastDoneText = isRu
+          ? 'Схема А («Говорящая голова с графикой») добавлена на холст.'
+          : 'Schema A (Talking Head + B-roll) added to canvas.';
+      } else if (preset === 'doc-music') {
+        // Schema B (9 nodes): Voice + Music -> Ducking -> Sequence Audio, Style + Splitter -> Generator Bus -> 2 Empty Scenes -> Sequence
+        const voiceId = `exB-voice-${stamp}`;
+        const musicId = `exB-music-${stamp}`;
+        const duckingId = `exB-duck-${stamp}`;
+        const styleId = `exB-style-${stamp}`;
+        const splitterId = `exB-split-${stamp}`;
+        const genId = `exB-gen-${stamp}`;
+        const scene1Id = `exB-s1-${stamp}`;
+        const scene2Id = `exB-s2-${stamp}`;
+        const seqId = `exB-seq-${stamp}`;
+
+        const row1Y = colY;
+        const row2Y = row1Y + 250;
+        const row3Y = row2Y + 280;
+        const row4Y = row3Y + 300;
+        const scene2Y = row1Y + Math.max(sceneH + 64, 340);
+        const col4X = col3X + col2StepX;
+        const legendY = Math.max(row4Y + 380, scene2Y + sceneH + 60);
+
+        groupW = col4X + 340 + padX - startX;
+        groupH = legendY + 90 - startY;
+
+        const docChunks = isRu
+          ? [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Сцена 1 (Вступление)',
+                startSec: 0,
+                endSec: 8,
+                timecode: '00:00 – 00:08',
+                text: '1991 год навсегда изменил архитектуру вычислений: вступительные титры, крупная дата и атмосферная фактура.',
+              },
+              {
+                id: 'scene-1',
+                index: 1,
+                label: 'Сцена 2 (Инфографика)',
+                startSec: 8,
+                endSec: 16,
+                timecode: '00:08 – 00:16',
+                text: 'Три главных прорыва десятилетия: сравнительный график роста скорости и карта технологических центров.',
+              },
+            ]
+          : [
+              {
+                id: 'scene-0',
+                index: 0,
+                label: 'Scene 1 (Intro)',
+                startSec: 0,
+                endSec: 8,
+                timecode: '00:00 – 00:08',
+                text: 'A single architectural shift reshaped modern computing: dramatic editorial title, giant year marker, and tactile grain.',
+              },
+              {
+                id: 'scene-1',
+                index: 1,
+                label: 'Scene 2 (Data Graph)',
+                startSec: 8,
+                endSec: 16,
+                timecode: '00:08 – 00:16',
+                text: 'Three breakthroughs in a decade: animated growth chart and clean timeline callouts.',
+              },
+            ];
+
+        exampleCards = [
+          {
+            id: voiceId,
+            cardType: 'audio',
+            x: col1X,
+            y: row1Y,
+            title: isRu ? 'Голос диктора (TTS)' : 'Voiceover (TTS)',
+            summary: isRu
+              ? 'Озвучьте сценарий или загрузите речь'
+              : 'Generate TTS voiceover or drop speech WAV/MP3',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: musicId,
+            cardType: 'audio',
+            x: col1X,
+            y: row2Y,
+            title: isRu ? 'Фоновая музыка' : 'Background Music',
+            summary: isRu ? 'Добавьте фоновый трек' : 'Drop ambient music track',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: styleId,
+            cardType: 'style',
+            x: col1X,
+            y: row3Y,
+            title: isRu ? 'Стиль документалки' : 'Documentary Style',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            styleConfig: { ...DEFAULT_STYLE_CONFIG, backgroundColor: '#0D0E12', accentColor: '#F59E0B', textColor: '#F8FAFC', fontFamily: 'serif', tempo: 'calm' },
+          },
+          {
+            id: splitterId,
+            cardType: 'splitter',
+            x: col1X,
+            y: row4Y,
+            title: isRu ? 'Сценарий (Документалка)' : 'Script Splitter',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            splitterConfig: {
+              ...DEFAULT_SPLITTER_CONFIG,
+              rawText: docChunks.map((ch) => ch.text).join('\n\n'),
+              targetDurationSec: 8,
+              chunks: docChunks,
+            },
+          },
+          {
+            id: duckingId,
+            cardType: 'ducking',
+            x: col2X,
+            y: row1Y + 80,
+            title: 'Audio Ducking',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            duckingConfig: { ...DEFAULT_DUCKING_CONFIG, duckingLevel: 0.2 },
+          },
+          {
+            id: genId,
+            cardType: 'generator',
+            x: col2X,
+            y: row3Y + 70,
+            title: isRu ? 'Шина Generator (Все сцены)' : 'Generator Bus (All Scenes)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            generatorConfig: {
+              ...DEFAULT_GENERATOR_CONFIG,
+              mode: 'video',
+              promptText: isRu
+                ? 'Премиальный документальный стиль: кинематографичная типографика, плавная инфографика, мягкая виньетка и единая цветовая палитра между сценами.'
+                : 'High-end documentary motion style: editorial serif typography, smooth data callouts, subtle film vignette, and strict visual continuity.',
+              pipelineMode: 'sequential',
+            },
+          },
+          {
+            id: scene1Id,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col3X,
+            y: row1Y + 80,
+            title: isRu ? 'Пустая сцена 1 (Вступление)' : 'Empty Scene 1 (Intro)',
+            summary: tRef.current.cards.awaitingGeneration,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: scene2Id,
+            cardType: 'video',
+            videoSourceType: 'scene',
+            x: col3X,
+            y: scene2Y + 80,
+            title: isRu ? 'Пустая сцена 2 (Инфографика)' : 'Empty Scene 2 (Data Graph)',
+            summary: tRef.current.cards.awaitingGeneration,
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+          },
+          {
+            id: seqId,
+            cardType: 'sequence',
+            x: col4X,
+            y: Math.round((row1Y + scene2Y) / 2) + 80,
+            title: isRu ? 'Sequence (Финал MP4)' : 'Sequence (Final MP4)',
+            summary: '',
+            version: 1,
+            format: selectedFormat,
+            status: 'ready',
+            costRub: 0,
+            usage: emptyUsage,
+            modelId: '',
+            modelLabel: '',
+            createdAt: now,
+            sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG },
+          },
+        ];
+
+        exampleConnections = [
+          {
+            id: `exB-c-vd-${stamp}`,
+            fromCardId: voiceId,
+            fromSide: 'right',
+            toCardId: duckingId,
+            toSide: 'left',
+            toPinId: 'voice-in',
+            color: 'orange',
+            pinType: 'audio',
+            label: isRu ? 'Голос' : 'Voice',
+          },
+          {
+            id: `exB-c-md-${stamp}`,
+            fromCardId: musicId,
+            fromSide: 'right',
+            toCardId: duckingId,
+            toSide: 'left',
+            toPinId: 'music-in',
+            color: 'orange',
+            pinType: 'audio',
+            label: isRu ? 'Музыка' : 'Music',
+          },
+          {
+            id: `exB-c-vs-${stamp}`,
+            fromCardId: voiceId,
+            fromSide: 'right',
+            toCardId: splitterId,
+            toSide: 'left',
+            toPinId: 'audio-in',
+            color: 'orange',
+            pinType: 'audio',
+            label: isRu ? 'Тайминг речи' : 'Speech Sync',
+          },
+          {
+            id: `exB-c-dseq-${stamp}`,
+            fromCardId: duckingId,
+            fromSide: 'right',
+            fromPinId: 'mixed-out',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'audio-global',
+            color: 'orange',
+            pinType: 'audio',
+            label: isRu ? 'Авто-дакинг' : 'Ducked Audio',
+          },
+          {
+            id: `exB-c-stgen-${stamp}`,
+            fromCardId: styleId,
+            fromSide: 'right',
+            fromPinId: 'style-out',
+            toCardId: genId,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Стиль' : 'Style',
+          },
+          {
+            id: `exB-c-spgen-${stamp}`,
+            fromCardId: splitterId,
+            fromSide: 'right',
+            fromPinId: 'scene-0',
+            toCardId: genId,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Сцены 1..N' : 'Script Bus',
+          },
+          {
+            id: `exB-c-gens1-${stamp}`,
+            fromCardId: genId,
+            fromSide: 'right',
+            fromPinId: 'gen-data-out',
+            toCardId: scene1Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Шина → Сцена 1' : 'Bus → Scene 1',
+          },
+          {
+            id: `exB-c-gens2-${stamp}`,
+            fromCardId: genId,
+            fromSide: 'right',
+            fromPinId: 'gen-data-out',
+            toCardId: scene2Id,
+            toSide: 'left',
+            color: 'yellow',
+            pinType: 'data',
+            label: isRu ? 'Шина → Сцена 2' : 'Bus → Scene 2',
+          },
+          {
+            id: `exB-c-s1seq-${stamp}`,
+            fromCardId: scene1Id,
+            fromSide: 'right',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'then-0',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Then 0',
+          },
+          {
+            id: `exB-c-s2seq-${stamp}`,
+            fromCardId: scene2Id,
+            fromSide: 'right',
+            toCardId: seqId,
+            toSide: 'left',
+            toPinId: 'then-1',
+            color: 'white',
+            pinType: 'exec',
+            label: 'Then 1',
+          },
+        ];
+
+        exampleGroup = {
+          id: groupId,
+          x: startX,
+          y: startY,
+          width: groupW,
+          height: groupH,
+          title: isRu
+            ? 'Схема Б: Многосценовый документальный ролик (9 нод)'
+            : 'Schema B: Multi-Scene Documentary Pipeline (9 Nodes)',
+          color: 'amber',
+        };
+
+        exampleStickers = isRu
+          ? [
+              {
+                id: `exB-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 340,
+                text: '1. Звук, стиль и сценарий\nОзвучка и музыка идут в Audio Ducking. Стиль и Script Splitter подаются в единую шину Generator.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `exB-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: 340,
+                text: '2. Умная шина Generator\nОдин жёлтый провод к каждой сцене автоматически раздаст общий стиль и её собственный фрагмент сценария (1, 2...).',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `exB-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: col4X + 320 - col3X,
+                text: '3. Сведение и финал MP4\nAudio Ducking автоматически приглушает музыку на словах диктора при сборке через Sequence.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+            ]
+          : [
+              {
+                id: `exB-n1-${stamp}`,
+                x: col1X,
+                y: stickerRowY,
+                width: 340,
+                text: '1. Audio, Style & Script\nVoice & Music flow into Audio Ducking. Style & Script Splitter feed directly into the Generator bus.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'amber',
+              },
+              {
+                id: `exB-n2-${stamp}`,
+                x: col2X,
+                y: stickerRowY,
+                width: 340,
+                text: '2. Smart Generator Bus\nA single yellow wire from Generator to each scene distributes shared styling plus chunk #1 to Scene 1, chunk #2 to Scene 2.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'blue',
+              },
+              {
+                id: `exB-n3-${stamp}`,
+                x: col3X,
+                y: stickerRowY,
+                width: col4X + 320 - col3X,
+                text: '3. Auto-Ducked MP4 Assembly\nClick Run on Generator, then Render Sequence — music automatically ducks under voiceover.',
+                font: 'sans',
+                size: 'sm',
+                style: 'glass',
+                color: 'emerald',
+              },
+            ];
+
+        toastDoneText = isRu
+          ? 'Схема Б («Документальный ролик + дакинг») добавлена на холст.'
+          : 'Schema B (Multi-Scene Documentary + Ducking) added to canvas.';
       } else {
         // Preset 1: Quick Shorts pipeline
         const styleId = `ex1-style-${stamp}`;

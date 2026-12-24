@@ -196,7 +196,7 @@ input[type="range"].timeline-scrubber::-moz-range-thumb {
 }
 
 .node-reveal {
-  animation: node-reveal 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: node-reveal 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -336,3 +336,15 @@ body.perf-mode .chat-shimmer-text {
   background: none !important;
   color: #d4d4d8 !important;
 }
+
+/* Isolate heavy media players & iframes while dragging nodes/groups so they never steal pointer events or trigger repaints */
+.is-dragging-node {
+  cursor: grabbing !important;
+}
+
+.is-dragging-node iframe,
+.is-dragging-node video,
+.is-dragging-node audio {
+  pointer-events: none !important;
+}
+

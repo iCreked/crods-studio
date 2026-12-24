@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Focus, Frame, Minus, Plus, Trash2, Type, Upload, X } from 'lucide-react';
 import { CONNECTION_COLORS } from '../data/presets';
 import { useI18n } from '../i18n';
@@ -370,11 +370,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     baseStickerIds: Set<string>;
     baseConnIds: Set<string>;
   } | null>(null);
-  const [groupDragState, setGroupDragState] = useState<{
-    startClientX: number;
-    startClientY: number;
-    cards: Array<{ id: string; x: number; y: number }>;
-    stickers: Array<{ id: string; x: number; y: number }>;
+  const activeConnMenuIdRef = useRef<string | null>(activeConnMenuId);
+  activeConnMenuIdRef.current = activeConnMenuId;
+  const activeDirectDragCleanupRef = useRef<(() => void) | null>(null);
+  const pendingDragClearRef = useRef<{
+    elements: Array<{ el: HTMLElement; resetWillChange: boolean; resetTransform?: string }>;
+    rafId: number | null;
   } | null>(null);
 
   const panStartRef = useRef<{
@@ -587,36 +588,420 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     [clearConnectionSelection]
   );
 
-  const handleStartGroupDrag = useCallback(
+  const flushPendingDragTransforms = useCallback(() => {
+    const pending = pendingDragClearRef.current;
+    if (!pending) return;
+    pendingDragClearRef.current = null;
+    if (pending.rafId !== null) {
+      window.cancelAnimationFrame(pending.rafId);
+    }
+    for (const item of pending.elements) {
+      if (item.resetTransform !== undefined) {
+        item.el.style.transform = item.resetTransform;
+      }
+      if (item.resetWillChange) {
+        item.el.style.willChange = 'auto';
+        item.el.style.backfaceVisibility = '';
+      }
+    }
+  }, []);
+
+  // Clear temporary drag translate3d transforms right after React commits updated left/top
+  // coordinates so dragged cards/stickers/frames never flicker back for a frame on drop.
+  useLayoutEffect(() => {
+    if (pendingDragClearRef.current) {
+      flushPendingDragTransforms();
+    }
+  }, [cards, textStickers, groupFrames, flushPendingDragTransforms]);
+
+  useEffect(() => {
+    return () => {
+      activeDirectDragCleanupRef.current?.();
+      flushPendingDragTransforms();
+    };
+  }, [flushPendingDragTransforms]);
+
+  const startDirectDrag = useCallback(
+    (params: {
+      kind: 'single-card' | 'single-sticker' | 'group-selection' | 'group-frame';
+      frameId?: string;
+      startClientX: number;
+      startClientY: number;
+      cardSnaps: Array<{ id: string; x: number; y: number }>;
+      stickerSnaps: Array<{ id: string; x: number; y: number }>;
+    }): boolean => {
+      const worldEl = worldLayerRef.current;
+      const viewportEl = viewportRef.current;
+      if (!worldEl || !viewportEl) return false;
+
+      // Safety: abort any stale drag before starting a new one.
+      activeDirectDragCleanupRef.current?.();
+      flushPendingDragTransforms();
+
+      // Cache DOM elements once at pointerdown via data-node-id (with legacy attr fallbacks).
+      const cardElMap = new Map<string, HTMLElement>();
+      if (params.cardSnaps.length > 0) {
+        worldEl.querySelectorAll<HTMLElement>('[data-node-id][data-card-id], [data-card-id]').forEach((el) => {
+          const id = el.getAttribute('data-node-id') || el.getAttribute('data-card-id');
+          if (id) cardElMap.set(id, el);
+        });
+      }
+      const stickerElMap = new Map<string, HTMLElement>();
+      if (params.stickerSnaps.length > 0) {
+        worldEl.querySelectorAll<HTMLElement>('[data-node-id][data-sticker-id], [data-sticker-id]').forEach((el) => {
+          const id = el.getAttribute('data-node-id') || el.getAttribute('data-sticker-id');
+          if (id) stickerElMap.set(id, el);
+        });
+      }
+      let frameEl: HTMLElement | null = null;
+      let frameSnap: { x: number; y: number } | null = null;
+      if (params.frameId) {
+        const frameObj = groupFramesRef.current.find((f) => f.id === params.frameId);
+        if (frameObj) frameSnap = { x: frameObj.x, y: frameObj.y };
+        worldEl
+          .querySelectorAll<HTMLElement>('[data-node-id][data-group-frame-id], [data-group-frame-id]')
+          .forEach((el) => {
+            const id = el.getAttribute('data-node-id') || el.getAttribute('data-group-frame-id');
+            if (id === params.frameId) {
+              frameEl = el;
+            }
+          });
+      }
+
+      const draggedCards: Array<{ id: string; x: number; y: number; el: HTMLElement }> = [];
+      const movedCardIds = new Set<string>();
+      for (const snap of params.cardSnaps) {
+        const el = cardElMap.get(snap.id);
+        if (el) {
+          el.style.willChange = 'transform';
+          el.style.backfaceVisibility = 'hidden';
+          draggedCards.push({ ...snap, el });
+          movedCardIds.add(snap.id);
+        }
+      }
+
+      const draggedStickers: Array<{ id: string; x: number; y: number; el: HTMLElement }> = [];
+      for (const snap of params.stickerSnaps) {
+        const el = stickerElMap.get(snap.id);
+        if (el) {
+          el.style.willChange = 'transform';
+          el.style.backfaceVisibility = 'hidden';
+          draggedStickers.push({ ...snap, el });
+        }
+      }
+
+      if (frameEl) {
+        (frameEl as HTMLElement).style.willChange = 'transform';
+        (frameEl as HTMLElement).style.backfaceVisibility = 'hidden';
+      }
+
+      if (draggedCards.length === 0 && draggedStickers.length === 0 && !frameEl) {
+        return false;
+      }
+
+      // Pre-collect only the SVG edges touching moved cards for zero-React-render wire updates.
+      const connGroupMap = new Map<string, SVGGElement>();
+      if (movedCardIds.size > 0) {
+        worldEl.querySelectorAll<SVGGElement>('[data-conn-id]').forEach((g) => {
+          const id = g.getAttribute('data-conn-id');
+          if (id) connGroupMap.set(id, g);
+        });
+      }
+
+      const activeMenuId = activeConnMenuIdRef.current;
+      const activeConnMenuEl = activeMenuId
+        ? worldEl.querySelector<HTMLElement>('[data-conn-menu="true"]')
+        : null;
+      let activeMenuBaseMidX = 0;
+      let activeMenuBaseMidY = 0;
+
+      const edges: Array<{
+        fromMoved: boolean;
+        toMoved: boolean;
+        p1: { x: number; y: number };
+        p2: { x: number; y: number };
+        fromSide: PortSide;
+        toSide: PortSide;
+        paths: SVGPathElement[];
+        labelGroup: SVGGElement | null;
+        isActiveMenu: boolean;
+      }> = [];
+
+      if (movedCardIds.size > 0) {
+        for (const item of renderedConnectionsRef.current) {
+          const fromMoved = movedCardIds.has(item.conn.fromCardId);
+          const toMoved = movedCardIds.has(item.conn.toCardId);
+          if (!fromMoved && !toMoved) continue;
+          const group = connGroupMap.get(item.conn.id);
+          if (!group) continue;
+          const paths = Array.from(group.querySelectorAll<SVGPathElement>('[data-conn-path="true"]'));
+          const labelGroup = group.querySelector<SVGGElement>('[data-conn-label="true"]');
+          const isActiveMenu = Boolean(activeConnMenuEl && item.conn.id === activeMenuId);
+          if (isActiveMenu) {
+            activeMenuBaseMidX = item.bezier.midX;
+            activeMenuBaseMidY = item.bezier.midY;
+          }
+          edges.push({
+            fromMoved,
+            toMoved,
+            p1: item.bezier.pts.p0,
+            p2: item.bezier.pts.p3,
+            fromSide: item.conn.fromSide,
+            toSide: item.conn.toSide,
+            paths,
+            labelGroup,
+            isActiveMenu,
+          });
+        }
+      }
+
+      // Isolate heavy <iframe>, <video>, and <audio> elements while dragging.
+      viewportEl.classList.add('is-dragging-node');
+
+      let lastDx = 0;
+      let lastDy = 0;
+      let hasMoved = false;
+      let ended = false;
+
+      const detachListeners = () => {
+        window.removeEventListener('pointermove', handleMove);
+        window.removeEventListener('mousemove', handleMove);
+        window.removeEventListener('pointerup', handleUp);
+        window.removeEventListener('mouseup', handleUp);
+        window.removeEventListener('pointercancel', handleUp);
+        window.removeEventListener('blur', handleUp);
+      };
+
+      const collectElsToClear = (restoreToOrigin: boolean) => {
+        const list: Array<{ el: HTMLElement; resetWillChange: boolean; resetTransform?: string }> = [];
+        if (frameEl) {
+          list.push({
+            el: frameEl,
+            resetWillChange: true,
+            resetTransform: restoreToOrigin && frameSnap ? `translate3d(${frameSnap.x}px, ${frameSnap.y}px, 0)` : undefined,
+          });
+        }
+        for (const c of draggedCards) {
+          list.push({
+            el: c.el,
+            resetWillChange: true,
+            resetTransform: restoreToOrigin ? `translate3d(${c.x}px, ${c.y}px, 0)` : undefined,
+          });
+        }
+        for (const s of draggedStickers) {
+          list.push({
+            el: s.el,
+            resetWillChange: true,
+            resetTransform: restoreToOrigin ? `translate3d(${s.x}px, ${s.y}px, 0)` : undefined,
+          });
+        }
+        if (activeConnMenuEl) {
+          list.push({ el: activeConnMenuEl, resetWillChange: false, resetTransform: 'translateX(-50%)' });
+        }
+        return list;
+      };
+
+      const abortWithoutCommit = () => {
+        if (ended) return;
+        ended = true;
+        detachListeners();
+        viewportEl.classList.remove('is-dragging-node');
+        if (activeDirectDragCleanupRef.current === abortWithoutCommit) {
+          activeDirectDragCleanupRef.current = null;
+        }
+        for (const item of collectElsToClear(true)) {
+          if (item.resetTransform !== undefined) item.el.style.transform = item.resetTransform;
+          if (item.resetWillChange) {
+            item.el.style.willChange = 'auto';
+            item.el.style.backfaceVisibility = '';
+          }
+        }
+      };
+
+      const handleMove = (e: PointerEvent | MouseEvent) => {
+        if (ended) return;
+        if (e.buttons === 0) {
+          handleUp();
+          return;
+        }
+        const zoom = liveCameraRef.current.zoom || 1;
+        const dx = Math.round((e.clientX - params.startClientX) / zoom);
+        const dy = Math.round((e.clientY - params.startClientY) / zoom);
+        if (hasMoved && dx === lastDx && dy === lastDy) return;
+        if (!hasMoved && dx === 0 && dy === 0) return;
+
+        hasMoved = true;
+        lastDx = dx;
+        lastDy = dy;
+
+        if (frameEl && frameSnap) {
+          frameEl.style.transform = `translate3d(${frameSnap.x + dx}px, ${frameSnap.y + dy}px, 0)`;
+        }
+        for (const c of draggedCards) {
+          c.el.style.transform = `translate3d(${c.x + dx}px, ${c.y + dy}px, 0)`;
+        }
+        for (const s of draggedStickers) {
+          s.el.style.transform = `translate3d(${s.x + dx}px, ${s.y + dy}px, 0)`;
+        }
+
+        for (const edge of edges) {
+          const p1 = edge.fromMoved ? { x: edge.p1.x + dx, y: edge.p1.y + dy } : edge.p1;
+          const p2 = edge.toMoved ? { x: edge.p2.x + dx, y: edge.p2.y + dy } : edge.p2;
+          const bezier = getBezierPath(p1, edge.fromSide, p2, edge.toSide);
+          for (const pathEl of edge.paths) {
+            pathEl.setAttribute('d', bezier.path);
+          }
+          if (edge.labelGroup) {
+            edge.labelGroup.setAttribute('transform', `translate(${bezier.midX}, ${bezier.midY})`);
+          }
+          if (edge.isActiveMenu && activeConnMenuEl) {
+            const mdx = bezier.midX - activeMenuBaseMidX;
+            const mdy = bezier.midY - activeMenuBaseMidY;
+            activeConnMenuEl.style.transform = `translate3d(calc(-50% + ${mdx}px), ${mdy}px, 0)`;
+          }
+        }
+      };
+
+      const handleUp = () => {
+        if (ended) return;
+        ended = true;
+        detachListeners();
+        viewportEl.classList.remove('is-dragging-node');
+        if (activeDirectDragCleanupRef.current === abortWithoutCommit) {
+          activeDirectDragCleanupRef.current = null;
+        }
+
+        if (!hasMoved || (lastDx === 0 && lastDy === 0)) {
+          for (const item of collectElsToClear(true)) {
+            if (item.resetTransform !== undefined) item.el.style.transform = item.resetTransform;
+            if (item.resetWillChange) {
+              item.el.style.willChange = 'auto';
+              item.el.style.backfaceVisibility = '';
+            }
+          }
+          return;
+        }
+
+        // Resting inline style uses the exact same translate3d(x, y, 0), so keep it untouched on drop
+        // and only clear temporary will-change flags & restore activeConnMenu transform after React commits.
+        const toClear = collectElsToClear(false);
+        const rafId = window.requestAnimationFrame(() => {
+          flushPendingDragTransforms();
+        });
+        pendingDragClearRef.current = { elements: toClear, rafId };
+
+        // Commit coordinates strictly ONCE on pointerup.
+        if (params.kind === 'single-card' && draggedCards.length === 1) {
+          const c = draggedCards[0];
+          onMoveCard(c.id, c.x + lastDx, c.y + lastDy);
+        } else if (params.kind === 'single-sticker' && draggedStickers.length === 1) {
+          const s = draggedStickers[0];
+          onUpdateTextSticker(s.id, { x: s.x + lastDx, y: s.y + lastDy });
+        } else if (params.kind === 'group-frame' && params.frameId) {
+          onMoveGroupFrame(params.frameId, lastDx, lastDy);
+        } else if (params.kind === 'group-selection') {
+          const cardPositions: Record<string, { x: number; y: number }> = {};
+          for (const c of draggedCards) {
+            cardPositions[c.id] = { x: c.x + lastDx, y: c.y + lastDy };
+          }
+          const stickerPositions: Record<string, { x: number; y: number }> = {};
+          for (const s of draggedStickers) {
+            stickerPositions[s.id] = { x: s.x + lastDx, y: s.y + lastDy };
+          }
+          if (onMoveBatch) {
+            onMoveBatch(cardPositions, stickerPositions);
+          } else {
+            Object.entries(cardPositions).forEach(([cid, pos]) => onMoveCard(cid, pos.x, pos.y));
+            Object.entries(stickerPositions).forEach(([sid, pos]) =>
+              onUpdateTextSticker(sid, { x: pos.x, y: pos.y })
+            );
+          }
+        }
+      };
+
+      activeDirectDragCleanupRef.current = abortWithoutCommit;
+      window.addEventListener('pointermove', handleMove);
+      window.addEventListener('mousemove', handleMove);
+      window.addEventListener('pointerup', handleUp);
+      window.addEventListener('mouseup', handleUp);
+      window.addEventListener('pointercancel', handleUp);
+      window.addEventListener('blur', handleUp);
+      return true;
+    },
+    [flushPendingDragTransforms, onMoveBatch, onMoveCard, onMoveGroupFrame, onUpdateTextSticker]
+  );
+
+  const handleStartNodeDrag = useCallback(
     (kind: 'card' | 'sticker', id: string, clientX: number, clientY: number): boolean => {
       const selCards = selectedCardIdsRef.current;
       const selStickers = selectedStickerIdsRef.current;
       const inSelection = kind === 'card' ? selCards.has(id) : selStickers.has(id);
       const totalSelected = selCards.size + selStickers.size;
-      if (!inSelection || totalSelected < 2) {
-        if (!inSelection && totalSelected > 0) {
-          setSelectedCardIds(new Set());
-          setSelectedStickerIds(new Set());
-        }
-        return false;
+
+      if (inSelection && totalSelected >= 2) {
+        const cardSnaps = cardsRef.current
+          .filter((c) => selCards.has(c.id))
+          .map((c) => ({ id: c.id, x: c.x, y: c.y }));
+        const stickerSnaps = stickersRef.current
+          .filter((s) => selStickers.has(s.id))
+          .map((s) => ({ id: s.id, x: s.x, y: s.y }));
+        return startDirectDrag({
+          kind: 'group-selection',
+          startClientX: clientX,
+          startClientY: clientY,
+          cardSnaps,
+          stickerSnaps,
+        });
       }
 
-      const cardSnaps = cardsRef.current
-        .filter((c) => selCards.has(c.id))
-        .map((c) => ({ id: c.id, x: c.x, y: c.y }));
-      const stickerSnaps = stickersRef.current
-        .filter((s) => selStickers.has(s.id))
-        .map((s) => ({ id: s.id, x: s.x, y: s.y }));
+      if (!inSelection && totalSelected > 0) {
+        setSelectedCardIds(new Set());
+        setSelectedStickerIds(new Set());
+      }
 
-      setGroupDragState({
+      if (kind === 'card') {
+        const targetCard = cardsRef.current.find((c) => c.id === id);
+        if (!targetCard) return false;
+        return startDirectDrag({
+          kind: 'single-card',
+          startClientX: clientX,
+          startClientY: clientY,
+          cardSnaps: [{ id: targetCard.id, x: targetCard.x, y: targetCard.y }],
+          stickerSnaps: [],
+        });
+      }
+
+      const targetSticker = stickersRef.current.find((s) => s.id === id);
+      if (!targetSticker) return false;
+      return startDirectDrag({
+        kind: 'single-sticker',
         startClientX: clientX,
         startClientY: clientY,
-        cards: cardSnaps,
-        stickers: stickerSnaps,
+        cardSnaps: [],
+        stickerSnaps: [{ id: targetSticker.id, x: targetSticker.x, y: targetSticker.y }],
       });
-      return true;
     },
-    []
+    [startDirectDrag]
+  );
+
+  const handleStartGroupFrameDrag = useCallback(
+    (frameId: string, clientX: number, clientY: number): boolean => {
+      const cardSnaps = cardsRef.current
+        .filter((c) => c.groupId === frameId)
+        .map((c) => ({ id: c.id, x: c.x, y: c.y }));
+      const stickerSnaps = stickersRef.current
+        .filter((s) => s.groupId === frameId)
+        .map((s) => ({ id: s.id, x: s.x, y: s.y }));
+      return startDirectDrag({
+        kind: 'group-frame',
+        frameId,
+        startClientX: clientX,
+        startClientY: clientY,
+        cardSnaps,
+        stickerSnaps,
+      });
+    },
+    [startDirectDrag]
   );
 
   const animateCameraTo = useCallback(
@@ -829,17 +1214,36 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     return () => window.clearTimeout(timer);
   }, [contextMenu]);
 
-  const applyCameraDom = useCallback((nextCam: CanvasCamera) => {
-    liveCameraRef.current = nextCam;
-    if (worldLayerRef.current) {
-      worldLayerRef.current.style.transform = `translate3d(${nextCam.x}px, ${nextCam.y}px, 0) scale(${nextCam.zoom})`;
-    }
-    if (viewportRef.current) {
-      const nextDotStep = Math.max(18, Math.round(28 * nextCam.zoom));
-      viewportRef.current.style.backgroundSize = `${nextDotStep}px ${nextDotStep}px`;
-      viewportRef.current.style.backgroundPosition = `${nextCam.x}px ${nextCam.y}px`;
+  const setWorldLayerActive = useCallback((active: boolean) => {
+    const el = worldLayerRef.current;
+    if (!el) return;
+    if (active) {
+      el.style.willChange = 'transform';
+      el.style.backfaceVisibility = 'hidden';
+    } else {
+      el.style.willChange = 'auto';
+      el.style.backfaceVisibility = 'visible';
     }
   }, []);
+
+  const applyCameraDom = useCallback(
+    (nextCam: CanvasCamera) => {
+      liveCameraRef.current = nextCam;
+      if (worldLayerRef.current) {
+        if (worldLayerRef.current.style.willChange !== 'transform') {
+          worldLayerRef.current.style.willChange = 'transform';
+          worldLayerRef.current.style.backfaceVisibility = 'hidden';
+        }
+        worldLayerRef.current.style.transform = `translate3d(${nextCam.x}px, ${nextCam.y}px, 0) scale(${nextCam.zoom})`;
+      }
+      if (viewportRef.current) {
+        const nextDotStep = Math.max(18, Math.round(28 * nextCam.zoom));
+        viewportRef.current.style.backgroundSize = `${nextDotStep}px ${nextDotStep}px`;
+        viewportRef.current.style.backgroundPosition = `${nextCam.x}px ${nextCam.y}px`;
+      }
+    },
+    []
+  );
 
   const commitLiveCamera = useCallback(() => {
     if (wheelCommitTimerRef.current !== null) {
@@ -847,8 +1251,9 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       wheelCommitTimerRef.current = null;
     }
     isWheelZoomingRef.current = false;
+    setWorldLayerActive(false);
     onCameraChange(liveCameraRef.current);
-  }, [onCameraChange]);
+  }, [onCameraChange, setWorldLayerActive]);
 
   useEffect(() => {
     if (!isPanningRef.current && !isWheelZoomingRef.current) {
@@ -872,6 +1277,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         isPanningRef.current = false;
         panStartRef.current = null;
         setIsPanning(false);
+        setWorldLayerActive(false);
         if (wasPanning) {
           onCameraChange(liveCameraRef.current);
         }
@@ -887,14 +1293,16 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('pointercancel', forceReleasePan);
       window.removeEventListener('blur', forceReleasePan);
     };
-  }, [onCameraChange]);
+  }, [onCameraChange, setWorldLayerActive]);
 
   useEffect(() => {
     if (!isPanning) return;
+    setWorldLayerActive(true);
     const handleUp = () => {
       isPanningRef.current = false;
       panStartRef.current = null;
       setIsPanning(false);
+      setWorldLayerActive(false);
       onCameraChange(liveCameraRef.current);
     };
     const handleMove = (e: PointerEvent | MouseEvent) => {
@@ -932,7 +1340,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('blur', handleUp);
       window.removeEventListener('contextmenu', preventContextMenu, true);
     };
-  }, [applyCameraDom, clampCamera, isPanning, onCameraChange]);
+  }, [applyCameraDom, clampCamera, isPanning, onCameraChange, setWorldLayerActive]);
 
   useEffect(() => {
     if (!draftWire) {
@@ -1025,53 +1433,6 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('blur', handleUp);
     };
   }, [Boolean(draftWire), clampCamera, onCameraChange]);
-
-  useEffect(() => {
-    if (!groupDragState) return;
-    const handleUp = () => setGroupDragState(null);
-    const handleMove = (e: PointerEvent) => {
-      if (e.buttons === 0) {
-        handleUp();
-        return;
-      }
-      const dx = (e.clientX - groupDragState.startClientX) / cameraRef.current.zoom;
-      const dy = (e.clientY - groupDragState.startClientY) / cameraRef.current.zoom;
-      const cardPositions: Record<string, { x: number; y: number }> = {};
-      for (const snap of groupDragState.cards) {
-        cardPositions[snap.id] = {
-          x: Math.round(snap.x + dx),
-          y: Math.round(snap.y + dy),
-        };
-      }
-      const stickerPositions: Record<string, { x: number; y: number }> = {};
-      for (const snap of groupDragState.stickers) {
-        stickerPositions[snap.id] = {
-          x: Math.round(snap.x + dx),
-          y: Math.round(snap.y + dy),
-        };
-      }
-      if (onMoveBatch) {
-        onMoveBatch(cardPositions, stickerPositions);
-      } else {
-        Object.entries(cardPositions).forEach(([cid, pos]) => onMoveCard(cid, pos.x, pos.y));
-        Object.entries(stickerPositions).forEach(([sid, pos]) =>
-          onUpdateTextSticker(sid, { x: pos.x, y: pos.y })
-        );
-      }
-    };
-    window.addEventListener('pointermove', handleMove);
-    window.addEventListener('pointerup', handleUp);
-    window.addEventListener('mouseup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
-    window.addEventListener('blur', handleUp);
-    return () => {
-      window.removeEventListener('pointermove', handleMove);
-      window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('mouseup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
-      window.removeEventListener('blur', handleUp);
-    };
-  }, [groupDragState, onMoveBatch, onMoveCard, onUpdateTextSticker]);
 
   useEffect(() => {
     if (!marquee) return;
@@ -1369,7 +1730,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       y: Math.round(cursorY - worldY * nextZoom),
     });
 
-    // Direct GPU transform update during wheel zooming; commit React state after 150ms settle
+    // Direct GPU transform update during wheel zooming; commit & re-rasterize crisp vectors after 120ms settle
     isWheelZoomingRef.current = true;
     applyCameraDom(nextCam);
     if (wheelCommitTimerRef.current !== null) {
@@ -1377,7 +1738,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     }
     wheelCommitTimerRef.current = window.setTimeout(() => {
       commitLiveCamera();
-    }, 150);
+    }, 120);
   };
 
   const zoomToTarget = (nextZoomRaw: number) => {
@@ -1935,7 +2296,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         style={{
           transform: `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.zoom})`,
           transformOrigin: '0 0',
-          willChange: 'transform',
+          willChange: 'auto',
           backfaceVisibility: 'visible',
         }}
       >
@@ -1946,6 +2307,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               key={frame.id}
               frame={frame}
               zoom={camera.zoom}
+              onStartDrag={handleStartGroupFrameDrag}
               onMoveDelta={onMoveGroupFrame}
               onUpdate={onUpdateGroupFrame}
               onDelete={onDeleteGroupFrame}
@@ -1980,8 +2342,9 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
           {renderedConnections.map(({ conn, pinType, bezier, stroke, markerColorId, isDashed }) => {
             const isSelected = selectedConnIds.has(conn.id);
             return (
-              <g key={conn.id} className="pointer-events-auto cursor-pointer">
+              <g key={conn.id} data-conn-id={conn.id} className="pointer-events-auto cursor-pointer">
                 <path
+                  data-conn-path="true"
                   d={bezier.path}
                   fill="none"
                   stroke="transparent"
@@ -1990,6 +2353,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 />
                 {/* Blueprint wire glow (stronger when selected) */}
                 <path
+                  data-conn-path="true"
                   d={bezier.path}
                   fill="none"
                   stroke={stroke}
@@ -1999,6 +2363,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                   className="pointer-events-none"
                 />
                 <path
+                  data-conn-path="true"
                   d={bezier.path}
                   fill="none"
                   stroke={stroke}
@@ -2010,6 +2375,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 />
                 {conn.label && (
                   <g
+                    data-conn-label="true"
                     transform={`translate(${bezier.midX}, ${bezier.midY})`}
                     onPointerDown={(e) => handleSelectWire(conn.id, e)}
                   >
@@ -2170,7 +2536,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 onSelectSingleCard={selectSingleCard}
                 onToggleMultiSelect={toggleCardMultiSelect}
                 onStartGroupDrag={(cardId, clientX, clientY) =>
-                  handleStartGroupDrag('card', cardId, clientX, clientY)
+                  handleStartNodeDrag('card', cardId, clientX, clientY)
                 }
                 onOpenFullscreen={onOpenFullscreen}
                 onSelectForEdit={onSelectForEdit}
@@ -2251,7 +2617,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               isMultiSelected={selectedStickerIds.has(sticker.id)}
               onToggleMultiSelect={toggleStickerMultiSelect}
               onStartGroupDrag={(stickerId, clientX, clientY) =>
-                handleStartGroupDrag('sticker', stickerId, clientX, clientY)
+                handleStartNodeDrag('sticker', stickerId, clientX, clientY)
               }
               onUpdate={onUpdateTextSticker}
               onDelete={onDeleteTextSticker}
@@ -2261,6 +2627,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
         {activeConnObj && (
           <div
+            data-conn-menu="true"
             onPointerDown={(e) => e.stopPropagation()}
             style={{
               position: 'absolute',

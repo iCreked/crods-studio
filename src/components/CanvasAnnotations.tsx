@@ -40,6 +40,7 @@ const SIZE_OPTIONS: Array<{ id: StickerSize; label: string }> = [
 interface GroupFrameNodeProps {
   frame: CanvasGroupFrame;
   zoom: number;
+  onStartDrag?: (frameId: string, clientX: number, clientY: number) => boolean;
   onMoveDelta: (frameId: string, dx: number, dy: number) => void;
   onUpdate: (frameId: string, patch: Partial<CanvasGroupFrame>) => void;
   onDelete: (frameId: string) => void;
@@ -48,6 +49,7 @@ interface GroupFrameNodeProps {
 export const GroupFrameNode: React.FC<GroupFrameNodeProps> = ({
   frame,
   zoom,
+  onStartDrag,
   onMoveDelta,
   onUpdate,
   onDelete,
@@ -134,12 +136,15 @@ export const GroupFrameNode: React.FC<GroupFrameNodeProps> = ({
 
   return (
     <div
+      data-node-id={frame.id}
+      data-group-frame-id={frame.id}
       onPointerEnter={() => setIsHovered(true)}
       onPointerLeave={() => setIsHovered(false)}
       style={{
         position: 'absolute',
-        left: `${frame.x}px`,
-        top: `${frame.y}px`,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${frame.x}px, ${frame.y}px, 0)`,
         width: `${frame.width}px`,
         height: `${frame.height}px`,
         backgroundColor: colorTheme.bg,
@@ -153,6 +158,9 @@ export const GroupFrameNode: React.FC<GroupFrameNodeProps> = ({
           if (e.button !== 0 || isEditingTitle) return;
           if ((e.target as HTMLElement).closest('button, input')) return;
           e.stopPropagation();
+          if (onStartDrag && onStartDrag(frame.id, e.clientX, e.clientY)) {
+            return;
+          }
           setIsDragging(true);
           lastPointerRef.current = { x: e.clientX, y: e.clientY };
         }}
@@ -406,10 +414,13 @@ export const TextStickerNode: React.FC<TextStickerNodeProps> = ({
   return (
     <div
       ref={rootRef}
+      data-node-id={sticker.id}
+      data-sticker-id={sticker.id}
       style={{
         position: 'absolute',
-        left: `${sticker.x}px`,
-        top: `${sticker.y}px`,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${sticker.x}px, ${sticker.y}px, 0)`,
       }}
       onPointerEnter={() => setIsHovered(true)}
       onPointerLeave={() => setIsHovered(false)}

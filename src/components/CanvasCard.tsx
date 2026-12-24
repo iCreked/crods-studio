@@ -2441,14 +2441,16 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
   return (
     <div
+      data-node-id={card.id}
       data-card-id={card.id}
       style={{
         position: 'absolute',
-        left: `${card.x}px`,
-        top: `${card.y}px`,
+        left: 0,
+        top: 0,
+        transform: `translate3d(${card.x}px, ${card.y}px, 0)`,
         zIndex,
         contain: 'style',
-        willChange: 'transform',
+        willChange: 'auto',
       }}
       onPointerDownCapture={(e) => {
         onBringToFront?.(card.id);
@@ -2463,15 +2465,17 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
         if (isRenaming || tag === 'input' || tag === 'textarea') return;
         e.preventDefault();
       }}
-      className="group/node node-reveal"
+      className="group/node"
     >
-      {/* Input pins on LEFT side */}
-      {renderCardPinsForSide('left')}
+      <div className="relative node-reveal">
+        {/* Input pins on LEFT side */}
+        {renderCardPinsForSide('left')}
 
-      <div className={isRendering ? 'rendering-glow-border' : undefined}>{cardInner}</div>
+        <div className={isRendering ? 'rendering-glow-border' : undefined}>{cardInner}</div>
 
-      {/* Output pins on RIGHT side */}
-      {renderCardPinsForSide('right')}
+        {/* Output pins on RIGHT side */}
+        {renderCardPinsForSide('right')}
+      </div>
     </div>
   );
 };

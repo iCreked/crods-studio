@@ -445,6 +445,12 @@ export default function App() {
   const isCanvasInteractingRef = useRef<boolean>(false);
   const autosaveTimerRef = useRef<number | null>(null);
   const pendingAutosavePayloadRef = useRef<PersistedStudioState | null>(null);
+  const pendingUploadsRef = useRef<
+    Record<
+      string,
+      Promise<{ diskPath?: string; workspaceRelPath?: string; mediaUrl?: string; fileName?: string } | undefined>
+    >
+  >({});
   const appliedConfigFallbackRef = useRef<boolean>(false);
   const undoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
   const redoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
@@ -791,7 +797,7 @@ export default function App() {
 
     // Defer serialization and network save while dragging, panning, or zooming.
     if (isCanvasInteractingRef.current) {
-      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1200);
+      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1500);
       return;
     }
 
@@ -828,7 +834,7 @@ export default function App() {
       if (autosaveTimerRef.current !== null) {
         window.clearTimeout(autosaveTimerRef.current);
       }
-      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1200);
+      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1500);
     },
     [flushScheduledAutosave]
   );
@@ -856,7 +862,7 @@ export default function App() {
     };
   }, []);
 
-  // Auto-save state to server data/studio_state.json (1200ms debounce, zero JSON.stringify during drag/pan/zoom).
+  // Auto-save state to server data/studio_state.json (1500ms debounce, zero JSON.stringify during drag/pan/zoom).
   // Strips transient/cached fields (waveform arrays, progress flags) and avoids duplicating active canvas HTML.
   useEffect(() => {
     if (!isStateLoaded || canvases.length === 0 || !activeCanvasId) return;
@@ -1213,18 +1219,105 @@ export default function App() {
         const x = Math.round(worldX + idx * 48);
         const y = Math.round(worldY + idx * 48);
 
+        const uploadRawMediaToServer = async (
+          rawFile: File,
+          kind: 'video' | 'audio' | 'image' | 'file'
+        ): Promise<{ diskPath?: string; workspaceRelPath?: string; mediaUrl?: string; fileName?: string } | undefined> => {
+          try {
+            const resp = await fetch(
+              `/api/media/upload?name=${encodeURIComponent(rawFile.name)}&kind=${encodeURIComponent(kind)}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': rawFile.type || 'application/octet-stream' },
+                body: rawFile,
+              }
+            );
+            const data = (await resp.json().catch(() => ({}))) as {
+              ok?: boolean;
+              url?: string;
+              mediaUrl?: string;
+              diskPath?: string;
+              workspaceRelPath?: string;
+              fileName?: string;
+            };
+            if (!resp.ok || !data.ok) return undefined;
+            return {
+              diskPath: data.diskPath,
+              workspaceRelPath: data.workspaceRelPath,
+              mediaUrl: data.mediaUrl || data.url,
+              fileName: data.fileName,
+            };
+          } catch {
+            return undefined;
+          }
+        };
+
+        const patchUploadedCardMeta = (
+          targetCardId: string,
+          kind: 'video' | 'audio' | 'image',
+          uploaded: { diskPath?: string; workspaceRelPath?: string; mediaUrl?: string; fileName?: string },
+          blobUrlToRevoke?: string
+        ) => {
+          const applyPatch = (c: CanvasCard): CanvasCard => {
+            if (c.id !== targetCardId) return c;
+            const next: CanvasCard = {
+              ...c,
+              diskPath: uploaded.diskPath || c.diskPath,
+              workspaceRelPath: uploaded.workspaceRelPath || c.workspaceRelPath,
+              fileName: uploaded.fileName || c.fileName,
+            };
+            if (uploaded.mediaUrl) {
+              if (kind === 'video') next.mediaUrl = uploaded.mediaUrl;
+              else if (kind === 'audio') next.audioUrl = uploaded.mediaUrl;
+              else if (kind === 'image') next.previewImageUrl = uploaded.mediaUrl;
+            }
+            return next;
+          };
+          setCards((prev) => prev.map(applyPatch));
+          setCanvases((prev) =>
+            prev.map((tab) => ({ ...tab, cards: tab.cards.map(applyPatch) }))
+          );
+          if (blobUrlToRevoke && blobUrlToRevoke.startsWith('blob:') && uploaded.mediaUrl) {
+            window.setTimeout(() => {
+              try {
+                URL.revokeObjectURL(blobUrlToRevoke);
+              } catch {
+                // ignore
+              }
+            }, 1500);
+          }
+        };
+
         if (isAudio) {
-          const [dataUrl, arrayBuf] = await Promise.all([
-            readFileAsDataUrl(file),
-            file.arrayBuffer(),
-          ]);
+          const arrayBuf = await file.arrayBuffer();
           const analyzed = await analyzeAudioBufferSource(arrayBuf, WAVEFORM_BAR_COUNT);
-          const saved = await saveFileToWorkspace(file.name, dataUrl, {
-            isBase64: true,
-            rawFile: file,
-            subDir: 'output',
-          });
-          if (saved) savedCount++;
+          const hasCustomWorkspace = Boolean(dirHandleRef.current || workspaceFolderPath);
+          let saved: { relPath: string; diskPath?: string } | undefined;
+          let initialAudioUrl = URL.createObjectURL(file);
+
+          if (hasCustomWorkspace) {
+            const dataUrl = await readFileAsDataUrl(file);
+            saved = await saveFileToWorkspace(file.name, dataUrl, {
+              isBase64: true,
+              rawFile: file,
+              subDir: 'output',
+            });
+            if (saved) savedCount++;
+            initialAudioUrl = dataUrl;
+          }
+
+          if (!saved?.diskPath) {
+            const tempBlob = initialAudioUrl.startsWith('blob:') ? initialAudioUrl : undefined;
+            const uploadPromise = uploadRawMediaToServer(file, 'audio').then((uploaded) => {
+              delete pendingUploadsRef.current[cardId];
+              if (uploaded) {
+                patchUploadedCardMeta(cardId, 'audio', uploaded, tempBlob);
+              }
+              return uploaded;
+            });
+            pendingUploadsRef.current[cardId] = uploadPromise;
+            savedCount++;
+          }
 
           createdCards.push({
             id: cardId,
@@ -1241,7 +1334,7 @@ export default function App() {
             modelId: 'local-audio',
             modelLabel: currT.toasts.localAudioLabel,
             createdAt: nowStr,
-            audioUrl: dataUrl,
+            audioUrl: initialAudioUrl,
             voiceLabel: currT.toasts.localFileLabel,
             durationSec: analyzed?.durationSec ?? 0,
             waveform: analyzed?.waveform ?? buildFallbackWaveform(file.name, WAVEFORM_BAR_COUNT),
@@ -1252,13 +1345,30 @@ export default function App() {
             diskPath: saved?.diskPath,
           });
         } else if (isVideo) {
-          const dataUrl = await readFileAsDataUrl(file);
-          const saved = await saveFileToWorkspace(file.name, dataUrl, {
-            isBase64: true,
-            rawFile: file,
-            subDir: 'output',
-          });
-          if (saved) savedCount++;
+          const hasCustomWorkspace = Boolean(dirHandleRef.current || workspaceFolderPath);
+          let saved: { relPath: string; diskPath?: string } | undefined;
+          const previewBlobUrl = URL.createObjectURL(file);
+
+          if (hasCustomWorkspace) {
+            saved = await saveFileToWorkspace(file.name, '', {
+              isBase64: true,
+              rawFile: file,
+              subDir: 'output',
+            });
+            if (saved) savedCount++;
+          }
+
+          if (!saved?.diskPath) {
+            const uploadPromise = uploadRawMediaToServer(file, 'video').then((uploaded) => {
+              delete pendingUploadsRef.current[cardId];
+              if (uploaded) {
+                patchUploadedCardMeta(cardId, 'video', uploaded, previewBlobUrl);
+              }
+              return uploaded;
+            });
+            pendingUploadsRef.current[cardId] = uploadPromise;
+            savedCount++;
+          }
 
           createdCards.push({
             id: cardId,
@@ -1276,7 +1386,7 @@ export default function App() {
             modelId: 'local-file',
             modelLabel: currT.toasts.localFileLabel,
             createdAt: nowStr,
-            mediaUrl: dataUrl,
+            mediaUrl: previewBlobUrl,
             fileName: file.name,
             fileExt: ext,
             fileSizeBytes: file.size,
@@ -1284,13 +1394,31 @@ export default function App() {
             diskPath: saved?.diskPath,
           });
         } else if (isImage) {
-          const dataUrl = await readFileAsDataUrl(file);
-          const saved = await saveFileToWorkspace(file.name, dataUrl, {
-            isBase64: true,
-            rawFile: file,
-            subDir: 'output',
-          });
-          if (saved) savedCount++;
+          const hasCustomWorkspace = Boolean(dirHandleRef.current || workspaceFolderPath);
+          let saved: { relPath: string; diskPath?: string } | undefined;
+          const previewBlobUrl = URL.createObjectURL(file);
+
+          if (hasCustomWorkspace) {
+            const dataUrl = await readFileAsDataUrl(file);
+            saved = await saveFileToWorkspace(file.name, dataUrl, {
+              isBase64: true,
+              rawFile: file,
+              subDir: 'output',
+            });
+            if (saved) savedCount++;
+          }
+
+          if (!saved?.diskPath) {
+            const uploadPromise = uploadRawMediaToServer(file, 'image').then((uploaded) => {
+              delete pendingUploadsRef.current[cardId];
+              if (uploaded) {
+                patchUploadedCardMeta(cardId, 'image', uploaded, previewBlobUrl);
+              }
+              return uploaded;
+            });
+            pendingUploadsRef.current[cardId] = uploadPromise;
+            savedCount++;
+          }
 
           createdCards.push({
             id: cardId,
@@ -1307,7 +1435,7 @@ export default function App() {
             modelId: 'local-file',
             modelLabel: currT.toasts.localFileLabel,
             createdAt: nowStr,
-            previewImageUrl: dataUrl,
+            previewImageUrl: previewBlobUrl,
             fileName: file.name,
             fileExt: ext,
             fileSizeBytes: file.size,
@@ -1374,7 +1502,7 @@ export default function App() {
         }
       }
     },
-    [saveFileToWorkspace, selectedFormat, showToast]
+    [saveFileToWorkspace, selectedFormat, showToast, workspaceFolderPath]
   );
 
   const runGeneration = useCallback(
@@ -3882,19 +4010,24 @@ export default function App() {
       if (!linkedAudio) return;
       setSplittingAudioCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
+        const pendingUpload = pendingUploadsRef.current[linkedAudio.id];
+        const resolvedUpload = pendingUpload ? await pendingUpload : undefined;
+        const resolvedSource = {
+          title: linkedAudio.title,
+          fileName: resolvedUpload?.fileName || linkedAudio.fileName,
+          diskPath: resolvedUpload?.diskPath || linkedAudio.diskPath,
+          workspaceRelPath: resolvedUpload?.workspaceRelPath || linkedAudio.workspaceRelPath,
+          mediaUrl: resolvedUpload?.mediaUrl || linkedAudio.mediaUrl,
+          audioUrl:
+            (linkedAudio.cardType === 'audio' ? resolvedUpload?.mediaUrl : undefined) ||
+            linkedAudio.audioUrl,
+          durationSec: linkedAudio.durationSec,
+        };
         const resp = await fetch('/api/split-audio', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            source: {
-              title: linkedAudio.title,
-              fileName: linkedAudio.fileName,
-              diskPath: linkedAudio.diskPath,
-              workspaceRelPath: linkedAudio.workspaceRelPath,
-              mediaUrl: linkedAudio.mediaUrl,
-              audioUrl: linkedAudio.audioUrl,
-              durationSec: linkedAudio.durationSec,
-            },
+            source: resolvedSource,
             chunks: chunks.map((ch) => ({
               id: ch.id,
               index: ch.index,
@@ -4014,20 +4147,43 @@ export default function App() {
       if (!linkedMedia) return;
       setTranscribingCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
+        const pendingUpload = pendingUploadsRef.current[linkedMedia.id];
+        const resolvedUpload = pendingUpload ? await pendingUpload : undefined;
+        const resolvedSource = {
+          title: linkedMedia.title,
+          fileName: resolvedUpload?.fileName || linkedMedia.fileName,
+          diskPath: resolvedUpload?.diskPath || linkedMedia.diskPath,
+          workspaceRelPath: resolvedUpload?.workspaceRelPath || linkedMedia.workspaceRelPath,
+          mediaUrl: resolvedUpload?.mediaUrl || linkedMedia.mediaUrl,
+          audioUrl:
+            (linkedMedia.cardType === 'audio' ? resolvedUpload?.mediaUrl : undefined) ||
+            linkedMedia.audioUrl,
+          durationSec: linkedMedia.durationSec,
+        };
+        const hasDiskOrServerUrl = Boolean(
+          resolvedSource.diskPath ||
+            resolvedSource.workspaceRelPath ||
+            (resolvedSource.mediaUrl &&
+              !resolvedSource.mediaUrl.startsWith('data:') &&
+              !resolvedSource.mediaUrl.startsWith('blob:')) ||
+            (resolvedSource.audioUrl &&
+              !resolvedSource.audioUrl.startsWith('data:') &&
+              !resolvedSource.audioUrl.startsWith('blob:'))
+        );
+        if (!hasDiskOrServerUrl) {
+          throw new Error(
+            activeLang === 'ru'
+              ? 'Файл ещё не сохранён на диск. Подождите окончания загрузки или перетащите файл снова.'
+              : 'File is not saved to disk yet. Please wait for upload or drop the file again.'
+          );
+        }
+
         const owningProvider = (settings.providers ?? []).find((p) => p.apiKey?.trim());
         const resp = await fetch('/api/transcribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            source: {
-              title: linkedMedia.title,
-              fileName: linkedMedia.fileName,
-              diskPath: linkedMedia.diskPath,
-              workspaceRelPath: linkedMedia.workspaceRelPath,
-              mediaUrl: linkedMedia.mediaUrl,
-              audioUrl: linkedMedia.audioUrl,
-              durationSec: linkedMedia.durationSec,
-            },
+            source: resolvedSource,
             apiKey: (owningProvider?.apiKey || settings.apiKey || '').trim() || undefined,
             apiBaseUrl: (owningProvider?.apiBaseUrl || settings.apiBaseUrl || '').trim() || undefined,
           }),

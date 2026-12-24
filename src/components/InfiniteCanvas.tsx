@@ -2666,7 +2666,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               top: `${activeConnObj.bezier.midY + 18}px`,
               transform: 'translateX(-50%)',
             }}
-            className="crods-glass pointer-events-auto z-40 w-64 rounded-[14px] border border-white/10 bg-[#121215]/75 p-3 shadow-2xl backdrop-blur-md space-y-2.5"
+            className="crods-glass pointer-events-auto z-40 w-64 rounded-[14px] border border-white/10 bg-[#121218]/95 p-3 shadow-2xl space-y-2.5"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">

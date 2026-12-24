@@ -172,7 +172,7 @@ export const GroupFrameNode: React.FC<GroupFrameNodeProps> = ({
             borderColor: colorTheme.border,
             color: colorTheme.text,
           }}
-          className="inline-flex h-7 cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold backdrop-blur-md active:cursor-grabbing"
+          className="inline-flex h-7 cursor-grab items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold active:cursor-grabbing"
           onDoubleClick={(e) => {
             e.stopPropagation();
             setIsEditingTitle(true);
@@ -205,7 +205,7 @@ export const GroupFrameNode: React.FC<GroupFrameNodeProps> = ({
         {(isHovered || isDragging || isResizing) && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
-            className="flex items-center gap-1 rounded-lg border border-white/[0.12] bg-[#121218]/92 px-1.5 py-1 shadow-xl backdrop-blur-md"
+            className="flex items-center gap-1 rounded-lg border border-white/[0.12] bg-[#121218]/95 px-1.5 py-1 shadow-xl"
           >
             {GROUP_COLORS.map((col) => {
               const colLabel = t.canvas.groupColors[col.id as GroupColor] ?? col.label;
@@ -432,7 +432,7 @@ export const TextStickerNode: React.FC<TextStickerNodeProps> = ({
           onPointerDown={(e) => e.stopPropagation()}
           className="absolute bottom-full left-0 z-30 pb-2"
         >
-          <div className="flex items-center gap-1 rounded-lg border border-white/[0.14] bg-[#121218]/95 px-1.5 py-1 shadow-2xl backdrop-blur-xl whitespace-nowrap">
+          <div className="flex items-center gap-1 rounded-lg border border-white/[0.14] bg-[#121218]/95 px-1.5 py-1 shadow-2xl whitespace-nowrap">
             {/* Font selector */}
             <div className="flex items-center gap-0.5">
               {FONT_OPTIONS.map((f) => (
@@ -559,7 +559,7 @@ export const TextStickerNode: React.FC<TextStickerNodeProps> = ({
           FONT_CLASS[sticker.font]
         } ${SIZE_CLASS[sticker.size]} ${
           sticker.style === 'glass'
-            ? 'rounded-xl border px-3.5 py-2 backdrop-blur-md shadow-xl'
+            ? 'rounded-xl border px-3.5 py-2 shadow-xl'
             : sticker.style === 'badge'
               ? 'rounded-full border px-3.5 py-1 shadow-lg'
               : 'rounded-md px-1.5 py-0.5'

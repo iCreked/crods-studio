@@ -622,6 +622,18 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const el = videoRef.current;
+    return () => {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
   /** Latest playhead position, readable from iframe-sync effects without re-running them. */
   const currentTimeRef = useRef(0);
   const dragOriginRef = useRef<{

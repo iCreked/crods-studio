@@ -39,6 +39,7 @@ const RENDERS_DIR = path.join(DATA_DIR, 'renders');
 const AUDIO_DIR = path.join(DATA_DIR, 'audio');
 const AUDIO_SPLITS_DIR = path.join(AUDIO_DIR, 'splits');
 const MEDIA_DIR = path.join(DATA_DIR, 'media');
+const VIDEOS_DIR = path.join(DATA_DIR, 'videos');
 const IMAGES_DIR = path.join(DATA_DIR, 'images');
 const FILES_DIR = path.join(DATA_DIR, 'files');
 const STATE_FILE = path.join(DATA_DIR, 'studio_state.json');
@@ -855,7 +856,7 @@ function findMediaByBasenameFallback(
         ? path.resolve(wsCandidate)
         : '';
 
-    const roots = [MEDIA_DIR, IMAGES_DIR, FILES_DIR, AUDIO_DIR, RENDERS_DIR, DATA_DIR];
+    const roots = [MEDIA_DIR, VIDEOS_DIR, IMAGES_DIR, FILES_DIR, AUDIO_DIR, RENDERS_DIR, DATA_DIR];
     if (wsRoot) {
       roots.unshift(wsRoot, path.join(wsRoot, 'output'), path.join(wsRoot, 'media'), path.join(wsRoot, 'images'));
     }
@@ -4368,7 +4369,7 @@ function resolveFfprobeExecutable(): string {
 /** Confines media lookups to allowed studio directories or explicitly registered paths. */
 function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
   const wsRoot = readWorkspaceFolderFromSavedState();
-  const allowedDirs = [AUDIO_DIR, RENDERS_DIR, MEDIA_DIR, IMAGES_DIR, FILES_DIR];
+  const allowedDirs = [AUDIO_DIR, RENDERS_DIR, MEDIA_DIR, VIDEOS_DIR, IMAGES_DIR, FILES_DIR, DATA_DIR];
   if (wsRoot) {
     const resolvedWs = path.resolve(wsRoot);
     if (fs.existsSync(resolvedWs)) allowedDirs.push(resolvedWs);
@@ -4404,7 +4405,7 @@ function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
   }
 
   const urlCandidates = [source.mediaUrl, source.audioUrl].filter(
-    (u): u is string => typeof u === 'string' && u.length > 0
+    (u): u is string => typeof u === 'string' && u.length > 0 && !u.startsWith('data:') && !u.startsWith('blob:')
   );
   for (const rawUrl of urlCandidates) {
     let pathname = rawUrl;
@@ -4423,14 +4424,26 @@ function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
     }
     const mounts: Array<[string, string]> = [
       ['/api/audio/', AUDIO_DIR],
+      ['/audio/', AUDIO_DIR],
       ['/api/renders/', RENDERS_DIR],
+      ['/renders/', RENDERS_DIR],
       ['/api/media/', MEDIA_DIR],
+      ['/media/', MEDIA_DIR],
+      ['/api/videos/', VIDEOS_DIR],
+      ['/videos/', VIDEOS_DIR],
       ['/api/images/', IMAGES_DIR],
       ['/api/files/', FILES_DIR],
+      ['/files/', FILES_DIR],
     ];
     for (const [prefix, dir] of mounts) {
       if (pathname.startsWith(prefix)) {
-        const relName = decodeURIComponent(pathname.slice(prefix.length));
+        const rawSlice = pathname.slice(prefix.length);
+        let relName = rawSlice;
+        try {
+          relName = decodeURIComponent(rawSlice);
+        } catch {
+          // keep raw slice if malformed percent-encoding
+        }
         const ok = isAllowed(path.join(dir, relName));
         if (ok) return ok;
       }
@@ -4438,8 +4451,15 @@ function resolveConfinedMediaPath(source: PremiereSourceInput): string | null {
   }
 
   // Fallback by basename/stem in studio media & workspace folders
+  const nonInlineUrl =
+    (source.mediaUrl && !source.mediaUrl.startsWith('data:') && !source.mediaUrl.startsWith('blob:')
+      ? source.mediaUrl
+      : '') ||
+    (source.audioUrl && !source.audioUrl.startsWith('data:') && !source.audioUrl.startsWith('blob:')
+      ? source.audioUrl
+      : '');
   const fallbackHint =
-    source.diskPath || source.workspaceRelPath || source.mediaUrl || source.audioUrl || '';
+    source.diskPath || source.workspaceRelPath || nonInlineUrl || source.fileName || source.title || '';
   if (fallbackHint) {
     const recovered = findMediaByBasenameFallback(fallbackHint, wsRoot);
     if (recovered) {
@@ -5430,6 +5450,9 @@ async function startServer() {
   if (!fs.existsSync(MEDIA_DIR)) {
     fs.mkdirSync(MEDIA_DIR, { recursive: true });
   }
+  if (!fs.existsSync(VIDEOS_DIR)) {
+    fs.mkdirSync(VIDEOS_DIR, { recursive: true });
+  }
   if (!fs.existsSync(IMAGES_DIR)) {
     fs.mkdirSync(IMAGES_DIR, { recursive: true });
   }
@@ -5446,7 +5469,13 @@ async function startServer() {
     }
   }
   app.use('/api/renders', express.static(RENDERS_DIR));
+  app.use('/renders', express.static(RENDERS_DIR));
   app.use('/api/audio', express.static(AUDIO_DIR));
+  app.use('/audio', express.static(AUDIO_DIR));
+  app.use('/media', express.static(MEDIA_DIR));
+  app.use('/api/media', express.static(MEDIA_DIR));
+  app.use('/videos', express.static(VIDEOS_DIR));
+  app.use('/api/videos', express.static(VIDEOS_DIR));
   app.use(
     '/api/images',
     (_req, res, next) => {
@@ -5553,14 +5582,19 @@ async function startServer() {
           if (fs.existsSync(STATE_FILE)) {
             const stateObj = JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8')) as {
               cards?: Array<{ diskPath?: string; attachedAudioPath?: string }>;
+              canvases?: Array<{ cards?: Array<{ diskPath?: string; attachedAudioPath?: string }> }>;
             } | null;
-            if (Array.isArray(stateObj?.cards)) {
-              isReferencedInState = stateObj.cards.some(
+            const checkCards = (list?: Array<{ diskPath?: string; attachedAudioPath?: string }>) =>
+              Array.isArray(list) &&
+              list.some(
                 (c) =>
                   (c.diskPath && path.resolve(c.diskPath) === candidate) ||
                   (c.attachedAudioPath && path.resolve(c.attachedAudioPath) === candidate)
               );
-            }
+            isReferencedInState =
+              checkCards(stateObj?.cards) ||
+              (Array.isArray(stateObj?.canvases) &&
+                stateObj.canvases.some((tab) => checkCards(tab?.cards)));
           }
         } catch {
           // ignore
@@ -5579,6 +5613,115 @@ async function startServer() {
       res.sendFile(candidate);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Ошибка чтения медиафайла.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Streaming upload endpoint for dropped canvas media files (saves directly into data/media, data/audio, data/images, data/files)
+  app.post('/api/media/upload', (req, res) => {
+    try {
+      const rawName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+      const rawKind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : 'file';
+      if (!rawName) {
+        res.status(400).json({ error: 'Имя файла не указано.' });
+        return;
+      }
+      // Preserve Cyrillic, Latin, spaces, dots, hyphens, underscores; strip forbidden OS/path characters
+      const baseOnly = path.basename(rawName.replace(/\\/g, '/'));
+      const sanitized = baseOnly
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/^\.+/, '')
+        .trim();
+      const ext = path.extname(sanitized).toLowerCase();
+      const stem = (ext ? sanitized.slice(0, sanitized.length - ext.length) : sanitized).trim() || 'file';
+      const finalFileName = `${stem}${ext}`;
+
+      const targetDir =
+        rawKind === 'video'
+          ? MEDIA_DIR
+          : rawKind === 'audio'
+            ? AUDIO_DIR
+            : rawKind === 'image'
+              ? IMAGES_DIR
+              : FILES_DIR;
+      const urlPrefix =
+        rawKind === 'video'
+          ? '/media'
+          : rawKind === 'audio'
+            ? '/api/audio'
+            : rawKind === 'image'
+              ? '/api/images'
+              : '/api/files';
+      const relFolder =
+        rawKind === 'video'
+          ? 'media'
+          : rawKind === 'audio'
+            ? 'audio'
+            : rawKind === 'image'
+              ? 'images'
+              : 'files';
+
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+
+      let destName = finalFileName;
+      let destPath = path.join(targetDir, destName);
+      // Avoid overwriting a different-sized file with the same name
+      const incomingLen = Number(req.headers['content-length'] || 0);
+      if (fs.existsSync(destPath) && incomingLen > 0) {
+        try {
+          if (fs.statSync(destPath).size !== incomingLen) {
+            destName = `${stem}-${Date.now()}${ext}`;
+            destPath = path.join(targetDir, destName);
+          }
+        } catch {
+          destName = `${stem}-${Date.now()}${ext}`;
+          destPath = path.join(targetDir, destName);
+        }
+      }
+
+      const resolvedDest = path.resolve(destPath);
+      if (!resolvedDest.startsWith(path.resolve(targetDir) + path.sep)) {
+        res.status(400).json({ error: 'Недопустимый путь сохранения файла.' });
+        return;
+      }
+
+      const outStream = fs.createWriteStream(resolvedDest);
+      let responded = false;
+      const fail = (err: unknown) => {
+        if (responded) return;
+        responded = true;
+        try {
+          outStream.destroy();
+          if (fs.existsSync(resolvedDest)) fs.unlinkSync(resolvedDest);
+        } catch {
+          // ignore
+        }
+        const msg = err instanceof Error ? err.message : 'Ошибка сохранения файла на диск.';
+        res.status(500).json({ error: msg });
+      };
+
+      req.on('error', fail);
+      outStream.on('error', fail);
+      outStream.on('finish', () => {
+        if (responded) return;
+        responded = true;
+        registeredMediaPaths.add(resolvedDest);
+        const publicUrl = `${urlPrefix}/${encodeURIComponent(destName)}`;
+        res.json({
+          ok: true,
+          url: publicUrl,
+          mediaUrl: publicUrl,
+          diskPath: resolvedDest,
+          workspaceRelPath: `${relFolder}/${destName}`,
+          fileName: destName,
+        });
+      });
+
+      req.pipe(outStream);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка загрузки файла.';
       res.status(500).json({ error: msg });
     }
   });
@@ -7387,21 +7530,64 @@ async function startServer() {
     });
 
   interface LocalWhisperInfo {
-    engine: 'whisper.cpp' | 'faster-whisper' | 'whisper CLI';
+    engine: 'whisper.cpp' | 'whisper.cpp (CUDA)' | 'faster-whisper' | 'whisper CLI';
     binPath: string;
     modelPath?: string;
     modelName?: string;
+    isCuda?: boolean;
   }
 
   const resolveLocalWhisper = async (): Promise<LocalWhisperInfo | null> => {
+    const userProfile = process.env.USERPROFILE || os.homedir() || '';
+    const desktopWhisper = userProfile ? path.join(userProfile, 'Desktop', '_tools', 'whisper') : '';
     const searchDirs = [
+      ...(desktopWhisper ? [path.join(desktopWhisper, 'gpu'), desktopWhisper] : []),
       path.join(APP_ROOT, 'bin', 'whisper'),
       path.join(process.cwd(), 'bin', 'whisper'),
     ];
     const binCandidates =
       process.platform === 'win32'
-        ? ['whisper-cli.exe', 'main.exe', 'whisper.exe']
+        ? ['whisper-cli.exe', 'main.exe', 'whisper.exe', 'whisper.cmd']
         : ['whisper-cli', 'main', 'whisper'];
+
+    const preferredModels = [
+      'ggml-large-v3-turbo.bin',
+      'ggml-large-v3.bin',
+      'ggml-large-v2.bin',
+      'ggml-large.bin',
+      'ggml-medium.bin',
+      'ggml-small.bin',
+      'ggml-base.bin',
+      'ggml-tiny.bin',
+    ];
+
+    const findBestModelInDirs = (dirs: string[]): { modelPath: string; modelName: string } | null => {
+      const seen = new Set<string>();
+      const collected: Array<{ fullPath: string; name: string }> = [];
+      for (const d of dirs) {
+        const rd = path.resolve(d);
+        if (seen.has(rd)) continue;
+        seen.add(rd);
+        try {
+          if (!fs.existsSync(rd) || !fs.statSync(rd).isDirectory()) continue;
+          for (const f of fs.readdirSync(rd)) {
+            if (/^ggml-.*\.bin$/i.test(f)) {
+              collected.push({ fullPath: path.join(rd, f), name: f });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      for (const m of preferredModels) {
+        const hit = collected.find((c) => c.name.toLowerCase() === m.toLowerCase());
+        if (hit) return { modelPath: hit.fullPath, modelName: hit.name };
+      }
+      if (collected.length > 0) {
+        return { modelPath: collected[0].fullPath, modelName: collected[0].name };
+      }
+      return null;
+    };
 
     for (const dir of searchDirs) {
       try {
@@ -7415,32 +7601,30 @@ async function startServer() {
             break;
           }
         }
-        const preferredModels = ['ggml-base.bin', 'ggml-small.bin', 'ggml-medium.bin', 'ggml-tiny.bin'];
-        let foundModel = '';
-        let foundModelName = '';
-        for (const m of preferredModels) {
-          const hit = files.find((f) => f.toLowerCase() === m.toLowerCase());
-          if (hit) {
-            foundModel = path.join(dir, hit);
-            foundModelName = hit;
-            break;
-          }
-        }
-        if (!foundModel) {
-          const anyGgml = files.find((f) => /^ggml-.*\.bin$/i.test(f));
-          if (anyGgml) {
-            foundModel = path.join(dir, anyGgml);
-            foundModelName = anyGgml;
-          }
-        }
-        if (foundBin && foundModel) {
-          return {
-            engine: 'whisper.cpp',
-            binPath: foundBin,
-            modelPath: foundModel,
-            modelName: foundModelName,
-          };
-        }
+        if (!foundBin) continue;
+
+        const parentDir = path.dirname(dir);
+        const modelDirs = [
+          dir,
+          path.join(dir, 'models'),
+          parentDir,
+          path.join(parentDir, 'models'),
+          ...(desktopWhisper ? [desktopWhisper, path.join(desktopWhisper, 'models')] : []),
+        ];
+        const foundModel = findBestModelInDirs(modelDirs);
+        if (!foundModel) continue;
+
+        const hasCudaDll = files.some((f) => /^(ggml-cuda|cublas\d*|cudart\d*).*\.dll$/i.test(f));
+        const isGpuFolder = path.basename(dir).toLowerCase() === 'gpu';
+        const isCuda = hasCudaDll || isGpuFolder;
+
+        return {
+          engine: isCuda ? 'whisper.cpp (CUDA)' : 'whisper.cpp',
+          binPath: foundBin,
+          modelPath: foundModel.modelPath,
+          modelName: foundModel.modelName,
+          isCuda,
+        };
       } catch {
         // ignore unreadable dir
       }
@@ -7917,7 +8101,10 @@ async function startServer() {
       if (localWhisper) {
         await runFf(['-y', '-i', filePath, '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavPath]);
 
-        if (localWhisper.engine === 'whisper.cpp' && localWhisper.modelPath) {
+        if (
+          (localWhisper.engine === 'whisper.cpp' || localWhisper.engine === 'whisper.cpp (CUDA)') &&
+          localWhisper.modelPath
+        ) {
           const outBase = path.join(tempRoot, 'transcript');
           const args = [
             '-m',
@@ -7930,12 +8117,21 @@ async function startServer() {
             '-l',
             body.language?.trim() || 'auto',
           ];
+          const isCmdScript = process.platform === 'win32' && /\.(cmd|bat)$/i.test(localWhisper.binPath);
           await new Promise<void>((resolve, reject) => {
-            const proc = spawn(localWhisper.binPath, args, {
-              cwd: path.dirname(localWhisper.binPath),
-              stdio: ['ignore', 'pipe', 'pipe'],
-              windowsHide: true,
-            });
+            const quoteWin = (val: string) => `"${val.replace(/"/g, '\\"')}"`;
+            const proc = isCmdScript
+              ? spawn(quoteWin(localWhisper.binPath), args.map(quoteWin), {
+                  cwd: path.dirname(localWhisper.binPath),
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  windowsHide: true,
+                  shell: true,
+                })
+              : spawn(localWhisper.binPath, args, {
+                  cwd: path.dirname(localWhisper.binPath),
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                  windowsHide: true,
+                });
             let errOut = '';
             proc.stderr?.on('data', (c: Buffer) => {
               if (errOut.length < 2000) errOut += c.toString('utf8');

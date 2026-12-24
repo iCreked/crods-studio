@@ -98,6 +98,19 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
     audioRef.current.muted = isMuted;
   }, [volume, isMuted, card.audioUrl]);
 
+  useEffect(() => {
+    const el = audioRef.current;
+    return () => {
+      if (el) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
   const waveformCacheKey = `${card.id}:${card.audioUrl || ''}:${card.title}`;
   const bars = useMemo(() => {
     return normalizeWaveformBars(
@@ -137,9 +150,12 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
     }
   };
 
+  const seekByClientXRef = useRef(seekByClientX);
+  seekByClientXRef.current = seekByClientX;
+
   useEffect(() => {
     if (!isScrubbing) return;
-    const onMove = (e: PointerEvent) => seekByClientX(e.clientX);
+    const onMove = (e: PointerEvent) => seekByClientXRef.current(e.clientX);
     const onUp = () => setIsScrubbing(false);
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -147,7 +163,7 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  });
+  }, [isScrubbing]);
 
   if (card.status === 'rendering') {
     const pct = Math.min(100, Math.max(0, Math.round(card.progressPercent ?? 20)));

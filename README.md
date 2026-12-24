@@ -2,9 +2,9 @@
 
 # CRODS STUDIO
 
-**v1.2.2** · Local node-based production studio inspired by **Unreal Engine Blueprints** for generating interactive motion scenes, TTS voiceovers, and frame-accurate MP4 renders with real-time token cost tracking.
+**v1.2.3** · Local node-based production studio inspired by **Unreal Engine Blueprints** for generating interactive motion scenes, TTS voiceovers, and frame-accurate MP4 renders with real-time token cost tracking.
 
-[![Release](https://img.shields.io/badge/Release-v1.2.2-38BDF8?style=flat-square)](https://github.com/iCreked/crods-studio/releases)
+[![Release](https://img.shields.io/badge/Release-v1.2.3-38BDF8?style=flat-square)](https://github.com/iCreked/crods-studio/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)
@@ -77,7 +77,7 @@ To back up or migrate your entire studio to another PC, simply copy the **`data/
 
 ---
 
-## Node Architecture (`v1.2.2`)
+## Node Architecture (`v1.2.3`)
 
 ### Typed Blueprint Pins & Visual Wire Distinction
 
@@ -96,13 +96,12 @@ User-drawn wires remain clean with no distracting auto-labels (click any wire to
 
 | Category | Node | Function |
 | :--- | :--- | :--- |
-| **Scenes** | **`Prompt (Director)`** | Starting orchestration node pinned at the top of `Library`. Runs connected scenes in **Sequential** (`1→2→3` with rolling visual/story context) or **Parallel** (`3` concurrent streams) mode, streams live progress/elapsed/cost logs into the left chat, and supports optional **Auto-Render Sequence** upon completion. |
 | **Scenes** | **`Empty Scene`** | Placeholder video node (`9:16`, `16:9`, `1:1`) with an inline header format dropdown (fixed position, zero hover overlap), linked-audio count badge in the footer, and animated perimeter glow while generating. |
-| **Scenes** | **`Generator`** | Universal generator supporting **`Video`**, **`Image`**, **`Markdown (.md)`**, and **`Prompt / Script (.txt)`** modes. Includes a toggleable **CRODS STUDIO Node Architecture** rule so generated `.txt` briefs split cleanly into `Script Splitter` and `Scene` nodes. |
+| **Scenes** | **`Generator`** | Universal generator & director node supporting **`Video`**, **`Image`**, **`Prompt / Script (.txt)`**, and **`Rule (.md)`** modes with an embedded prompt box, **`Select`** (chat editing), and **`⚡ Generate`**. Wiring one or more `Empty Scene` nodes to its right yellow `data` pin automatically expands the batch pipeline panel (**Sequential** `1→2→3` vs **Parallel** `3` streams + **Auto-Render Sequence**) and switches the action to **`⚡ Generate All`**. |
 | **Scenes** | **`Sequence`** | Pure timeline assembly and `.mp4` renderer for wired scenes (`Then 0..N`) + global audio. Automatically applies **sidechain auto-ducking** to background global tracks against combined scene speech (`[0:a]`) when no explicit `Audio Ducking` node is wired. |
 | **Scenes** | **`Video Trim / Speed`** | Configures start/end trim range, playback speed (`0.75x–1.5x`), and mute flag across both single-scene and `Sequence` exports. |
 | **Inheritance** | **`Inheritance Filter`** | Selective pass-through gate on inheritance wires to include/exclude `images`, `audio`, `files`, or individual ancestor assets before reaching downstream prompts, previews, or renders. |
-| **Data & Audio** | **`Script Splitter`** | Strips Markdown, splits scripts into timed chunks (`4s`/`6s`/`8s`/`10s`), supports **autonomous audio-only slicing** at natural pauses even without text, auto-fills `rawText` when connecting an audio card with a transcript, and displays full multi-line chunk previews with inline mini audio players (`▶`/`■`). |
+| **Data & Audio** | **`Script Splitter`** | Strips Markdown, splits scripts into timed chunks (`4s`/`6s`/`8s`/`10s`), supports **autonomous audio-only slicing** using exact **`FFmpeg silencedetect` (`-35dB`, `>= 0.35s`)** pause midpoints so neighboring phrases never clip, auto-fills `rawText` when connecting an audio card with a transcript, and displays full multi-line chunk previews with inline mini audio players (`▶`/`■`). |
 | **Data & Audio** | **`Style Variables`** | Global visual tokens (background/accent/text HEX colors, font family, and animation tempo) strictly enforced in the LLM system instruction directly or via `Inheritance Filter`. |
 | **Data & Audio** | **`Subtitles Style`** | Global caption style (`Active Word Karaoke`, `Phrases`, `Big Title`, `No Subtitles`, position, HEX accent, size) enforced across generated scenes even when omitted from the prompt. |
 | **Data & Audio** | **`Audio Ducking`** | Dedicated dual-input sidechain processor (`Voice` / `Music`, including sliced `Script Splitter` clips) for explicit ducking depth control (`10%–50%`). |
@@ -112,17 +111,17 @@ User-drawn wires remain clean with no distracting auto-labels (click any wire to
 ### Inline `.txt` / `.md` Cards & Minimalist Audio Player
 
 - **Expandable Text Cards:** `.txt` and `.md` cards expand directly on the canvas for reading and inline editing, automatically saving edits back to disk via `POST /api/workspace/save-file`.
-- **Minimalist Audio Cards (`328×152`):** Clean 64-bar cached waveform player optimized for 60 FPS with direct disk renaming.
+- **Minimalist Audio Cards (`328×152`):** 48-bar static offscreen `<canvas>` waveform cached in module memory outside React state with CSS `clip-path` playback scrubbing for 60 FPS even with 5+ long tracks on the canvas.
 
 ---
 
 ## Canvas Ergonomics, Glass UI & Shortcuts
 
-- **Multi-Canvas Tabs:** Work across independent canvases from the top bar (`+` create, double-click or pencil to rename, `×` delete with confirmation), each storing its own camera, nodes, wires, notes, and group frames.
+- **Multi-Canvas Tabs with Strict DOM Isolation:** Work across independent canvases from the top bar (`+` create, double-click or pencil to rename, `×` delete with confirmation). Switching tabs unmounts all `<video>`, `<audio>`, and nodes from inactive canvases immediately for clean 60 FPS performance.
 - **Quick RMB Context Menu & Auto-Grouping:** Short right-click (`< 5px`) opens a translucent animated context menu with **`Add Text`**, **`Create Group`**, **`Delete Node`**, **`Group Selected (N)`** (automatically wraps selected nodes with padding), and **`Delete Selected (N)`**. Holding and dragging (`>= 5px`) pans smoothly with fail-safe release guards (`e.buttons === 0` + global `mouseup`/`pointerup`/`pointercancel`/`blur`).
 - **Edge Auto-Pan While Wiring:** Dragging a wire within `50px` of any viewport edge smoothly pans the canvas automatically.
 - **On-Disk File Renaming (`POST /api/rename-file`):** Rename `audio`, `file`, and disk-backed `video` cards directly from the card header with automatic conflict checks and live propagation to connected scenes.
-- **Glassmorphism UI & Performance Mode:** Translucent frosted-glass styling (`backdrop-blur-md`) with smooth open/close animations (`fade + scale 0.96 -> 1.0`, `180ms cubic-bezier(0.16, 1, 0.3, 1)`) across panels, tab bar, zoom HUD, card headers, context menus, and modals. Toggle **Visual Effects & Glass (Glass & Animations)** off in **Settings** to enable `.perf-mode` (solid `#121215` surfaces, zero blur/shadows/animations) for maximum speed on low-end PCs — persisted in `localStorage` and `data/studio_state.json`.
+- **Glassmorphism UI, GPU Isolation & Smooth Animations:** Side panels use flicker-free dark frosted glass (`bg-[#0f0f12]/92`, `backdrop-blur-md`, `isolation: isolate; transform: translateZ(0)`), movable node cards stay blur-free (`#101014`) for 60 FPS dragging, and all modals and context menus use explicit CSS `@keyframes modalEnter` (`180ms cubic-bezier(0.16, 1, 0.3, 1)`). Toggle **Visual Effects & Glass (Glass & Animations)** off in **Settings** to enable `.perf-mode` (solid `#121215` surfaces, zero blur/shadows/animations) for maximum speed on low-end PCs — persisted in `localStorage` and `data/studio_state.json`.
 - **Keyboard Shortcuts:**
   - `Ctrl+Z` — Undo (up to 30 steps per canvas)
   - `Ctrl+Shift+Z` / `Ctrl+Y` — Redo

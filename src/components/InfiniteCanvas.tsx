@@ -2027,7 +2027,9 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               card.y <= worldMaxY;
 
             const promptLinks =
-              card.cardType === 'prompt' ? getPromptNodeLinks(card.id, cards, connections) : undefined;
+              card.cardType === 'prompt' || card.cardType === 'generator'
+                ? getPromptNodeLinks(card.id, cards, connections)
+                : undefined;
             const seqInputs =
               card.cardType === 'sequence' ? getSequenceInputs(card.id, cards, connections) : null;
             const seqSlotCount =

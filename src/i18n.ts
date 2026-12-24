@@ -668,7 +668,7 @@ const EN: StudioTranslations = {
         'Automatically lowers background music volume whenever voiceover plays in both live preview and FFmpeg sidechain render.',
       generatorTitle: 'Generator',
       generatorDesc:
-        'Universal Blueprint generator node. Wire context pins on the left, pick Video, Image, Markdown (.md), or Prompt/Script (.txt), select for chat, and spawn the result directly to the right.',
+        'Universal Blueprint generator & director node. Pick Video, Image, Prompt/Script (.txt), or Rule (.md), type a prompt right inside or use Select for chat. Wire Empty Scene nodes to the right yellow pin to batch-generate all scenes at once.',
       subtitlesTitle: 'Subtitles Style',
       subtitlesDesc:
         'Defines unified subtitle rules (Active Word karaoke, Classic phrases, Headline, or None), vertical position, accent color, and size across wired scenes.',
@@ -1242,7 +1242,7 @@ const RU: StudioTranslations = {
         'Автоматически приглушает фоновую музыку во время голоса диктора и в живом предпросмотре, и при FFmpeg-рендере через sidechaincompress.',
       generatorTitle: 'Генератор (Generator)',
       generatorDesc:
-        'Универсальная нода генерации: подключите контекст слева, выберите режим (Видео, Картинка, .md-файл или Промпт/Сценарий .txt), нажмите «Выбрать» и результат появится справа.',
+        'Универсальная нода генерации и режиссёра. Выберите режим (Видео, Картинка, Промпт/Сценарий .txt или Правило .md), введите промпт прямо в карточке или нажмите «Выбрать» для чата. Подключите Empty Scene к правому жёлтому пину для пакетной генерации всех сцен.',
       subtitlesTitle: 'Стиль субтитров',
       subtitlesDesc:
         'Единые правила субтитров (пословный караоке, классические фразы, крупный заголовок или без субтитров), позиция, цвет акцента и размер шрифта для видео-сцен.',

@@ -247,38 +247,63 @@ input[type="number"] {
   display: none;
 }
 
-/* Reusable translucent glass surfaces */
+/* Reusable translucent glass surfaces (side panels & floating controls only) */
 .crods-glass {
-  background-color: rgba(18, 18, 21, 0.75);
+  background-color: rgba(15, 15, 18, 0.92);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   border-color: rgba(255, 255, 255, 0.1);
+  isolation: isolate;
+  transform: translateZ(0);
 }
 
+/* Solid non-blurred header on movable canvas cards to keep 60 FPS during drag/pan */
 .crods-glass-header {
-  background-color: rgba(18, 18, 21, 0.72);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  background-color: #101014;
   border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Guaranteed smooth CSS enter animation for modals and context menu */
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.modal-enter {
+  animation: modalEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 /* Smooth fade + scale animation for floating context menus */
 .crods-ctx-menu {
   transform-origin: top left;
   transition:
-    opacity 170ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 170ms cubic-bezier(0.16, 1, 0.3, 1);
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .crods-ctx-menu-open {
   opacity: 1;
   transform: scale(1) translateY(0);
+  animation: modalEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .crods-ctx-menu-closed {
   opacity: 0;
-  transform: scale(0.96) translateY(-4px);
+  transform: scale(0.95) translateY(4px);
   pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-enter,
+  .crods-ctx-menu-open {
+    animation: none;
+  }
 }
 
 /* Maximum performance mode (.perf-mode on <body>) for low-end PCs */
@@ -311,4 +336,3 @@ body.perf-mode .chat-shimmer-text {
   background: none !important;
   color: #d4d4d8 !important;
 }
-

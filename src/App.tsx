@@ -567,6 +567,20 @@ export default function App() {
           tabReset.cards,
           Array.isArray(tab.connections) ? tab.connections : []
         );
+        const migratedPromptCards = tabMigrated.cards.map((c) => {
+          if (c.cardType !== 'prompt') return c;
+          const legacyCfg = c.promptConfig ?? DEFAULT_PROMPT_CONFIG;
+          return {
+            ...c,
+            cardType: 'generator' as const,
+            generatorConfig: {
+              ...DEFAULT_GENERATOR_CONFIG,
+              promptText: legacyCfg.promptText ?? '',
+              pipelineMode: legacyCfg.mode ?? 'sequential',
+              autoRenderSequence: Boolean(legacyCfg.autoRenderSequence),
+            },
+          };
+        });
         return {
           id: typeof tab.id === 'string' && tab.id ? tab.id : `canvas-${idx + 1}`,
           name:
@@ -576,7 +590,7 @@ export default function App() {
               ? `Холст ${idx + 1}`
               : `Canvas ${idx + 1}`,
           camera: tab.camera ?? { x: 40, y: 30, zoom: 0.85 },
-          cards: tabMigrated.cards,
+          cards: migratedPromptCards,
           connections: tabMigrated.connections,
           textStickers: Array.isArray(tab.textStickers) ? tab.textStickers : [],
           groupFrames: Array.isArray(tab.groupFrames) ? tab.groupFrames : [],
@@ -1280,7 +1294,7 @@ export default function App() {
     async (
       prompt: string,
       attachments: AttachmentItem[],
-      options?: { fixCard?: CanvasCard; errorMsg?: string }
+      options?: { fixCard?: CanvasCard; errorMsg?: string; targetCard?: CanvasCard }
     ) => {
       const currT = tRef.current;
       const enabledModels = settings.models.filter((m) => m.enabled);
@@ -1331,6 +1345,7 @@ export default function App() {
 
       const activeTarget =
         options?.fixCard ??
+        options?.targetCard ??
         (selectedForEditId ? cards.find((c) => c.id === selectedForEditId) ?? null : null);
       const isGeneratorTarget = Boolean(!options?.fixCard && activeTarget?.cardType === 'generator');
       const isPremiereXmlTarget = Boolean(
@@ -3153,17 +3168,40 @@ export default function App() {
     async (promptCard: CanvasCard) => {
       if (promptAbortControllersRef.current[promptCard.id]) return;
       const currT = tRef.current;
-      const promptCfg = promptCard.promptConfig ?? DEFAULT_PROMPT_CONFIG;
+      const isGenerator = promptCard.cardType === 'generator';
+      const genCfg = promptCard.generatorConfig ?? DEFAULT_GENERATOR_CONFIG;
+      const promptCfg: PromptNodeConfig = isGenerator
+        ? {
+            promptText: genCfg.promptText ?? '',
+            mode: genCfg.pipelineMode ?? 'sequential',
+            autoRenderSequence: Boolean(genCfg.autoRenderSequence),
+          }
+        : (promptCard.promptConfig ?? DEFAULT_PROMPT_CONFIG);
       const links = getPromptNodeLinks(promptCard.id, cards, connections);
       const targetScenes = links.targetScenes.filter(
         (sc) => sc.cardType === 'video' && sc.videoSourceType !== 'media-video'
       );
 
+      // Single generation directly from Generator node when no Empty Scene cards are wired to its right yellow pin
+      if (isGenerator && targetScenes.length === 0) {
+        const inlinePrompt = (genCfg.promptText ?? '').trim();
+        if (!inlinePrompt) {
+          showToast(
+            activeLang === 'ru'
+              ? 'Введите промпт внутри ноды Generator или подключите Empty Scene справа.'
+              : 'Enter a prompt inside Generator or wire Empty Scene nodes to the right yellow pin.'
+          );
+          return;
+        }
+        await runGeneration(inlinePrompt, [], { targetCard: promptCard });
+        return;
+      }
+
       if (targetScenes.length === 0) {
         showToast(
           activeLang === 'ru'
-            ? 'Подключите видео-сцены к выходу ноды Prompt.'
-            : 'Connect video scene nodes to the Prompt node output.'
+            ? 'Подключите видео-сцены к правому жёлтому пину.'
+            : 'Connect video scene nodes to the right yellow output pin.'
         );
         return;
       }
@@ -5762,7 +5800,6 @@ export default function App() {
   const handleAddUtilityNode = useCallback(
     (
       kind:
-        | 'prompt'
         | 'sequence'
         | 'style'
         | 'splitter'
@@ -5780,7 +5817,6 @@ export default function App() {
       const totalH = 42 + box.height;
       const newCardId = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const titleMap = {
-        prompt: currT.nodeLibrary.presets.promptTitle,
         sequence: currT.nodeLibrary.presets.sequenceTitle,
         style: currT.nodeLibrary.presets.styleTitle,
         splitter: currT.nodeLibrary.presets.splitterTitle,
@@ -5808,7 +5844,6 @@ export default function App() {
         modelId: '',
         modelLabel: '',
         createdAt: formatTime(),
-        ...(kind === 'prompt' ? { promptConfig: { ...DEFAULT_PROMPT_CONFIG } } : {}),
         ...(kind === 'sequence' ? { sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG } } : {}),
         ...(kind === 'style' ? { styleConfig: { ...DEFAULT_STYLE_CONFIG } } : {}),
         ...(kind === 'splitter'
@@ -5847,6 +5882,8 @@ export default function App() {
         handleAddEmptyVideoNode(wx, wy);
       } else if (preset === 'filter') {
         handleAddFilterNode(wx, wy);
+      } else if (preset === 'prompt') {
+        handleAddUtilityNode('generator', wx, wy);
       } else {
         handleAddUtilityNode(preset, wx, wy);
       }
@@ -6558,6 +6595,7 @@ export default function App() {
           </div>
 
         <InfiniteCanvas
+          key={activeCanvasId}
           cards={cards}
           connections={connections}
           textStickers={textStickers}

@@ -4680,6 +4680,90 @@ function detectSpeechSegments(
 }
 
 /**
+ * Runs `ffmpeg -af silencedetect=noise=-35dB:d=0.35 -f null -` and returns the
+ * exact midpoint `(silence_start + silence_end) / 2` of every real pause >= minPauseSec.
+ */
+function detectSilenceMidpoints(
+  filePath: string,
+  durationSec: number,
+  noiseDb = -35,
+  minPauseSec = 0.35
+): Promise<number[]> {
+  const safeDb = Number.isFinite(noiseDb) ? Math.max(-60, Math.min(-5, noiseDb)) : -35;
+  const safePause = Number.isFinite(minPauseSec) ? Math.max(0.15, Math.min(5, minPauseSec)) : 0.35;
+  return new Promise((resolve, reject) => {
+    let stderrBuf = '';
+    let child: ReturnType<typeof spawn> | null = null;
+    let settled = false;
+    const finish = (err: Error | null, mids?: number[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(mids ?? []);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish(new Error('Превышено время анализа тишины ffmpeg.'));
+    }, 60000);
+    try {
+      child = spawn(
+        resolveFfmpegExecutable(),
+        [
+          '-hide_banner',
+          '-i',
+          filePath,
+          '-af',
+          `silencedetect=noise=${safeDb}dB:d=${safePause}`,
+          '-f',
+          'null',
+          '-',
+        ],
+        { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+      );
+    } catch (e) {
+      finish(e as Error);
+      return;
+    }
+    child.stderr?.on('data', (c: Buffer) => {
+      stderrBuf += c.toString('utf8');
+      if (stderrBuf.length > 200000) stderrBuf = stderrBuf.slice(-200000);
+    });
+    child.on('error', (e) => finish(e));
+    child.on('close', () => {
+      const midpoints: number[] = [];
+      let currentStart: number | null = null;
+      const lines = stderrBuf.split(/\r?\n/);
+      for (const line of lines) {
+        const sm = /silence_start:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
+        if (sm) {
+          currentStart = Number(sm[1]);
+          continue;
+        }
+        const em = /silence_end:\s*([0-9]+(?:\.[0-9]+)?)/.exec(line);
+        if (em && currentStart !== null) {
+          const endVal = Number(em[1]);
+          if (endVal - currentStart >= safePause) {
+            const mid = (currentStart + endVal) / 2;
+            if (mid > 0.2 && mid < durationSec - 0.2) {
+              midpoints.push(mid);
+            }
+          }
+          currentStart = null;
+        }
+      }
+      if (currentStart !== null && durationSec - currentStart >= safePause) {
+        const mid = (currentStart + durationSec) / 2;
+        if (mid > 0.2 && mid < durationSec - 0.2) {
+          midpoints.push(mid);
+        }
+      }
+      finish(null, midpoints);
+    });
+  });
+}
+
+/**
  * Reads a media file's duration in seconds using ffmpeg's stderr header
  * (no ffprobe dependency — the studio only requires ffmpeg to be installed).
  * Returns 0 when the duration cannot be determined.
@@ -7693,16 +7777,8 @@ async function startServer() {
               }));
             })();
 
-      // Detect silences locally so split cuts snap to natural pauses between phrases.
-      const speechSegs = await detectSpeechSegments(filePath, totalDur, -30, 0.28);
-      const pauseMidpoints: number[] = [];
-      for (let i = 0; i < speechSegs.length - 1; i++) {
-        const gapStart = speechSegs[i].endSec;
-        const gapEnd = speechSegs[i + 1].startSec;
-        if (gapEnd > gapStart + 0.05) {
-          pauseMidpoints.push((gapStart + gapEnd) / 2);
-        }
-      }
+      // Detect real inter-phrase silences (>= 0.35s at -35dB) and cut strictly at their midpoints.
+      const pauseMidpoints = await detectSilenceMidpoints(filePath, totalDur, -35, 0.35);
 
       // Compute proportional target cut points aligned to the nearest pause within ±35% of step.
       const targetStep =

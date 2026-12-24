@@ -196,6 +196,9 @@ export interface GeneratorConfig {
   mode: GeneratorOutputMode;
   outputName: string;
   useStudioArchitecture?: boolean;
+  promptText?: string;
+  pipelineMode?: PromptGenerationMode;
+  autoRenderSequence?: boolean;
 }
 
 export type SubtitleStyleMode = 'karaoke' | 'classic' | 'headline' | 'none';

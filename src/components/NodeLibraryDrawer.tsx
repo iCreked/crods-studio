@@ -207,7 +207,8 @@ const NodeVisualBody: React.FC<{
         <span className="absolute -left-[6px] top-[44%] h-2.5 w-2.5 rounded-full border border-[#0B0B0F] bg-[#F97316]" />
         <span className="absolute -left-[6px] top-[60%] h-2.5 w-2.5 rounded-md border border-[#0B0B0F] bg-[#A855F7]" />
         <span className="absolute -left-[6px] top-[76%] h-2.5 w-2.5 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
-        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-sm border border-[#0B0B0F] bg-[#F8FAFC]" />
+        <span className="absolute -right-[6px] top-[42%] h-2.5 w-2.5 -translate-y-1/2 rounded-sm border border-[#0B0B0F] bg-[#F8FAFC]" />
+        <span className="absolute -right-[6px] top-[58%] h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
 
         <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
           <div className="flex items-center gap-2 min-w-0">
@@ -221,16 +222,21 @@ const NodeVisualBody: React.FC<{
           </span>
         </div>
 
-        <div className="space-y-2.5 bg-[#0D0E13] p-3">
+        <div className="space-y-2 bg-[#0D0E13] p-3">
           <div className="flex h-7 items-center justify-between rounded-lg border border-white/10 bg-[#141417] px-2 text-[10.5px] text-zinc-100">
             <span>{t.nodeLibrary.extraNodes.generatorModeVideo}</span>
             <span className="text-zinc-500">▾</span>
           </div>
-          <div className="h-7 rounded-lg border border-white/10 bg-[#141417] px-2 py-1.5 text-[10px] text-zinc-500 truncate">
-            {t.nodeLibrary.extraNodes.generatorNamePlaceholder}
+          <div className="h-11 rounded-lg border border-white/[0.08] bg-[#0C0C10] px-2 py-1.5 text-[9.5px] text-zinc-500 line-clamp-2">
+            {t.nodeLibrary.extraNodes.promptPlaceholder}
           </div>
-          <div className="flex h-8 items-center justify-center rounded-lg bg-blue-500/85 text-[11px] font-semibold text-white">
-            {t.common.select}
+          <div className="grid grid-cols-[auto_1fr] gap-1.5">
+            <div className="flex h-7 items-center justify-center rounded-lg border border-white/10 bg-white/[0.06] px-2.5 text-[10px] font-medium text-zinc-200">
+              {t.common.select}
+            </div>
+            <div className="flex h-7 items-center justify-center rounded-lg bg-amber-500/90 px-2 text-[10px] font-semibold text-zinc-950">
+              ⚡ Generate
+            </div>
           </div>
         </div>
       </div>
@@ -736,14 +742,6 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   const presetItems = useMemo<NodeLibraryPresetItem[]>(
     () => [
       {
-        kind: 'prompt',
-        category: 'scenes',
-        title: t.nodeLibrary.presets.promptTitle,
-        keywords:
-          'prompt batch generate sequential parallel start master run chain промпт запуск пакетная генерация сцены последовательно параллельно',
-        description: t.nodeLibrary.presets.promptDesc,
-      },
-      {
         kind: 'empty-video',
         category: 'scenes',
         title: t.nodeLibrary.presets.emptyVideoTitle,
@@ -962,10 +960,11 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         onContextMenu={(e) => e.preventDefault()}
         style={{
           width: `${widthPx}px`,
+          isolation: 'isolate',
           transform: isOpen ? 'translate3d(0, 0, 0)' : 'translate3d(100%, 0, 0)',
           transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
         }}
-        className={`crods-glass absolute right-0 top-0 bottom-0 z-40 flex flex-col border-l border-white/10 bg-[#121215]/75 text-[#F4F4F5] shadow-2xl backdrop-blur-md will-change-transform select-none ${
+        className={`crods-glass absolute right-0 top-0 bottom-0 z-40 flex flex-col border-l border-white/10 bg-[#0f0f12]/92 text-[#F4F4F5] shadow-2xl backdrop-blur-md will-change-transform select-none ${
           isOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
         }`}
       >
@@ -1141,7 +1140,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
                   : item.kind === 'prompt'
                     ? 42 + 190
                     : item.kind === 'generator'
-                      ? 42 + 150
+                      ? 42 + 210
                       : item.kind === 'sequence'
                         ? 42 + 188
                         : item.kind === 'style'

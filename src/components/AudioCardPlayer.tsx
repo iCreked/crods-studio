@@ -9,7 +9,11 @@ import {
 } from 'lucide-react';
 import { formatDurationSec } from '../data/presets';
 import { useI18n } from '../i18n';
-import { normalizeWaveformBars, WAVEFORM_BAR_COUNT } from '../utils/audioWaveform';
+import {
+  normalizeWaveformBars,
+  renderWaveformDataUrl,
+  WAVEFORM_BAR_COUNT,
+} from '../utils/audioWaveform';
 import type { CanvasCard } from '../types/studio';
 
 interface AudioCardPlayerProps {
@@ -20,19 +24,45 @@ interface AudioCardPlayerProps {
   onOpenFolder?: () => void;
 }
 
-const WaveformBars = React.memo<{ bars: number[]; activeCount: number }>(({ bars, activeCount }) => (
-  <>
-    {bars.map((amp, idx) => (
-      <div
-        key={idx}
-        className={`flex-1 rounded-full transition-colors duration-75 ${
-          idx < activeCount ? 'bg-blue-400' : 'bg-white/[0.16]'
-        }`}
-        style={{ height: `${Math.max(16, Math.round(amp * 100))}%` }}
-      />
-    ))}
-  </>
-));
+const StaticWaveform = React.memo<{
+  cacheKey: string;
+  bars: number[];
+  progressRatio: number;
+}>(({ cacheKey, bars, progressRatio }) => {
+  const baseSrc = useMemo(
+    () => renderWaveformDataUrl(cacheKey, bars, 'rgba(255,255,255,0.18)', 240, 48),
+    [bars, cacheKey]
+  );
+  const activeSrc = useMemo(
+    () => renderWaveformDataUrl(cacheKey, bars, '#60a5fa', 240, 48),
+    [bars, cacheKey]
+  );
+  const rightInsetPct = Math.max(0, Math.min(100, (1 - progressRatio) * 100));
+
+  return (
+    <>
+      {baseSrc && (
+        <img
+          src={baseSrc}
+          alt=""
+          draggable={false}
+          decoding="async"
+          className="pointer-events-none h-full w-full select-none object-fill"
+        />
+      )}
+      {activeSrc && progressRatio > 0 && (
+        <img
+          src={activeSrc}
+          alt=""
+          draggable={false}
+          decoding="async"
+          className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
+          style={{ clipPath: `inset(0 ${rightInsetPct}% 0 0)` }}
+        />
+      )}
+    </>
+  );
+});
 
 const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
   card,
@@ -68,6 +98,7 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
     audioRef.current.muted = isMuted;
   }, [volume, isMuted, card.audioUrl]);
 
+  const waveformCacheKey = `${card.id}:${card.audioUrl || ''}:${card.title}`;
   const bars = useMemo(() => {
     return normalizeWaveformBars(
       card.waveform,
@@ -77,7 +108,6 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
   }, [card.audioText, card.id, card.title, card.waveform]);
 
   const progressRatio = duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0;
-  const activeBarCount = Math.round(progressRatio * bars.length);
   const effectiveVolume = isMuted ? 0 : volume;
   const volumePct = Math.round(effectiveVolume * 100);
 
@@ -209,9 +239,13 @@ const AudioCardPlayerInner: React.FC<AudioCardPlayerProps> = ({
             setIsScrubbing(true);
             seekByClientX(e.clientX);
           }}
-          className="relative flex h-12 flex-1 cursor-pointer items-center gap-[2px] select-none"
+          className="relative flex h-12 flex-1 cursor-pointer items-center select-none overflow-hidden"
         >
-          <WaveformBars bars={bars} activeCount={activeBarCount} />
+          <StaticWaveform
+            cacheKey={waveformCacheKey}
+            bars={bars}
+            progressRatio={progressRatio}
+          />
         </div>
       </div>
 

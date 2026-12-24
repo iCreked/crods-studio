@@ -4,6 +4,26 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-24
+
+Unified **`Generator`** node with embedded prompt & batch scene pipeline, radical 60 FPS audio/canvas optimizations, active canvas DOM isolation, exact `FFmpeg silencedetect` pause-midpoint audio slicing, flicker-free glass side panels, and guaranteed CSS `@keyframes modalEnter` animations.
+
+### Added
+
+- **Unified `Generator` Node (Merged `Prompt (Director)`):** Removed the standalone `Prompt (Director)` node from the library and merged all orchestration features into **`Generator`**:
+  - Output mode selector (`Video`, `Image`, `Prompt / Script (.txt)`, `Rule (.md)`), embedded prompt textarea inside the card, **`Select`** (to write in the left chat), and **`⚡ Generate`**.
+  - **Right yellow `data` output pin:** Connecting one or more **`Empty Scene`** nodes automatically expands the bottom batch pipeline panel (**`Sequential (Style 1→2→3)`** vs **`Parallel (3 streams)`** + **`Auto-Render Sequence when done`**) and switches the button label to **`⚡ Generate All`**.
+  - Legacy `prompt` nodes saved in older `studio_state.json` files auto-migrate seamlessly into `generator` nodes on load with their prompt and pipeline settings preserved.
+- **Guaranteed Smooth `@keyframes modalEnter` Animations:** Added an explicit CSS enter keyframe animation (`180ms cubic-bezier(0.16, 1, 0.3, 1)`, `scale(0.95) translateY(4px) → scale(1) translateY(0)`) applied to all modals (`? Quick Start`, `Settings`, `Preview`, delete confirmations) and the RMB context menu. Automatically disabled under `.perf-mode` and `prefers-reduced-motion`.
+
+### Changed & Fixed
+
+- **60 FPS Long Audio Optimization:** Replaced 64 DOM `<div>` waveform bars with **48 bars** rendered once into a static offscreen `<canvas>` data URL cached in module-level memory outside React state (`renderWaveformDataUrl`), clipped via CSS `clip-path` during playback scrubbing so pan/zoom never redraws waveforms.
+- **Zero Blur on Movable Canvas Cards:** Removed `backdrop-blur` from node card headers (`crods-glass-header` now uses solid `#101014`) and card overlays so dragging nodes never triggers Chromium blur recomputation.
+- **Strict Active Canvas Isolation:** Mounted `<InfiniteCanvas key={activeCanvasId} />` so switching or creating multi-canvas tabs completely unmounts all `<video>`, `<audio>`, and nodes from inactive canvases.
+- **Exact `FFmpeg silencedetect` Audio Slicing (`Script Splitter`):** Switched `/api/split-audio` to `detectSilenceMidpoints` running `ffmpeg -af silencedetect=noise=-35dB:d=0.35 -f null -`, ignoring short `~0.1s` breaths inside phrases and cutting strictly at the midpoint `(silence_start + silence_end) / 2` of real inter-phrase pauses `>= 0.35s`.
+- **Flicker-Free Glass Side Panels:** Increased left chat sidebar and right `Library` drawer opacity to **`bg-[#0f0f12]/92`** with `backdrop-blur-md` and GPU layer isolation (`isolation: isolate; transform: translateZ(0)`) to prevent canvas bleed-through.
+
 ## [1.2.2] - 2026-12-24
 
 Starting `Prompt (Director)` node with sequential/parallel orchestration, autonomous audio slicing in `Script Splitter`, `Prompt / Script (.txt)` generator mode, inline file preview/editing, automatic music ducking in `Sequence`, Glassmorphism UI with Maximum Performance mode, and fail-safe canvas panning.

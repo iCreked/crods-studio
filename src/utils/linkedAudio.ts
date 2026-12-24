@@ -170,9 +170,13 @@ export function cardSupportsSidePin(
   pinType: PinType
 ): boolean {
   if (!card) return false;
-  if (card.cardType === 'video' || card.cardType === 'generator') {
+  if (card.cardType === 'video') {
     if (side === 'left') return true; // Left inputs: Exec, Audio, Image, Data
     return pinType === 'exec'; // Right output: white Exec flow only
+  }
+  if (card.cardType === 'generator') {
+    if (side === 'left') return true; // Left inputs: Exec, Audio, Image, Data
+    return pinType === 'exec' || pinType === 'data'; // Right outputs: white Exec + yellow Data pipeline pin
   }
   if (card.cardType === 'filter') {
     return pinType === 'exec'; // Left input & Right output: white Exec flow only
@@ -301,7 +305,8 @@ export function isCompatiblePinConnection(
           outCard.cardType === 'subtitles' ||
           outCard.cardType === 'splitter' ||
           outCard.cardType === 'premiere-xml' ||
-          outCard.cardType === 'prompt'
+          outCard.cardType === 'prompt' ||
+          (inCard.cardType === 'video' && outCard.cardType === 'generator')
         );
       }
       return false;
@@ -1019,7 +1024,7 @@ export function getPremiereXmlInputs(
   return { mediaCard, scriptCard };
 }
 
-/** Resolves downstream target scenes (`video` / `generator`) and upstream data inputs wired to a Prompt node. */
+/** Resolves downstream target scenes (`video` / `generator`) and upstream data inputs wired to a Generator/Prompt node. */
 export function getPromptNodeLinks(
   promptCardId: string | null | undefined,
   cards: CanvasCard[],
@@ -1038,7 +1043,7 @@ export function getPromptNodeLinks(
     if (resolveConnectionPinType(conn, cardMap) !== 'data') continue;
     if (conn.fromCardId === promptCardId) {
       const target = cardMap.get(conn.toCardId);
-      if (target && (target.cardType === 'video' || target.cardType === 'generator') && !seenTargets.has(target.id)) {
+      if (target && target.cardType === 'video' && target.id !== promptCardId && !seenTargets.has(target.id)) {
         seenTargets.add(target.id);
         targets.push(target);
       }

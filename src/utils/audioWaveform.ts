@@ -1,4 +1,62 @@
-export const WAVEFORM_BAR_COUNT = 64;
+export const WAVEFORM_BAR_COUNT = 48;
+
+const waveformImageCache = new Map<string, string>();
+const MAX_WAVEFORM_CACHE_SIZE = 200;
+
+/**
+ * Renders 48 waveform bars once into a static data URL cached in module memory
+ * outside React state so pan/zoom and scrubbing never redraw individual bars.
+ */
+export function renderWaveformDataUrl(
+  cacheKey: string,
+  bars: number[],
+  fillColor: string,
+  canvasWidth = 240,
+  canvasHeight = 48
+): string {
+  const fullKey = `${cacheKey}|${fillColor}|${canvasWidth}x${canvasHeight}|${bars.join(',')}`;
+  const cached = waveformImageCache.get(fullKey);
+  if (cached) return cached;
+  if (typeof document === 'undefined') return '';
+
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasWidth;
+  canvas.height = canvasHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+  ctx.fillStyle = fillColor;
+
+  const count = Math.max(1, bars.length);
+  const gap = 2;
+  const barW = Math.max(1.5, (canvasWidth - gap * (count - 1)) / count);
+  const step = barW + gap;
+  const radius = Math.min(barW / 2, 2);
+
+  for (let i = 0; i < count; i++) {
+    const amp = Math.max(0.16, Math.min(1, Number(bars[i]) || 0.16));
+    const h = Math.max(6, Math.round(amp * (canvasHeight - 4)));
+    const x = i * step;
+    const y = (canvasHeight - h) / 2;
+
+    if (typeof ctx.roundRect === 'function') {
+      ctx.beginPath();
+      ctx.roundRect(x, y, barW, h, radius);
+      ctx.fill();
+    } else {
+      ctx.fillRect(x, y, barW, h);
+    }
+  }
+
+  const dataUrl = canvas.toDataURL('image/png');
+  if (waveformImageCache.size >= MAX_WAVEFORM_CACHE_SIZE) {
+    const oldestKey = waveformImageCache.keys().next().value;
+    if (oldestKey) waveformImageCache.delete(oldestKey);
+  }
+  waveformImageCache.set(fullKey, dataUrl);
+  return dataUrl;
+}
 
 export function buildFallbackWaveform(seed: string, barCount = WAVEFORM_BAR_COUNT): number[] {
   let hash = 2166136261;

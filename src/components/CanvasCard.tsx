@@ -218,7 +218,7 @@ export function getCardPreviewBox(
     return { width: 296, height: 186 };
   }
   if (cardType === 'generator') {
-    return { width: 298, height: 196 };
+    return { width: 316, height: 288 };
   }
   if (cardType === 'subtitles') {
     return { width: 296, height: 266 };
@@ -292,7 +292,7 @@ export function getCardPinPosition(
   if (card.cardType === 'generator') {
     const center = Math.round(totalH / 2);
     if (side === 'right') {
-      return { x, y: card.y + center };
+      return { x, y: card.y + center + (pinType === 'data' ? 18 : -18) };
     }
     const offset = VIDEO_PIN_OFFSETS[pinType] ?? 0;
     return { x, y: card.y + center + offset };
@@ -974,7 +974,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       {/* Minimalist Single-Row Draggable Header */}
       <div
         onPointerDown={handleHeaderPointerDown}
-        className="crods-glass-header flex h-[42px] cursor-grab items-center justify-between gap-2 border-b border-white/10 bg-[#121215]/75 px-3 backdrop-blur-md active:cursor-grabbing select-none"
+        className="crods-glass-header flex h-[42px] cursor-grab items-center justify-between gap-2 border-b border-white/10 bg-[#101014] px-3 active:cursor-grabbing select-none"
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {card.cardType === 'audio' && isRenaming ? (
@@ -1748,9 +1748,14 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           <GeneratorNodeBody
             card={card}
             isSelectedForEdit={isSelectedForEdit}
+            isNodeSelected={isMultiSelected || isSelectedForEdit}
             contextCounts={generatorContextCounts}
+            targetScenes={promptLinks?.targetScenes ?? []}
+            progress={promptProgress}
             onUpdateGeneratorConfig={onUpdateGeneratorConfig}
             onSelectForEdit={onSelectForEdit}
+            onRunGenerator={onRunPromptGeneration}
+            onCancelGenerator={onCancelPromptGeneration}
           />
         </div>
       ) : card.cardType === 'subtitles' ? (
@@ -1875,7 +1880,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
           {/* Full-area progress overlay while waiting for initial scene code */}
           {isRendering && !hasLiveVideoPreview && (
-            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0D0F14]/94 px-6 text-center backdrop-blur-sm">
+            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#0D0F14]/96 px-6 text-center">
               <div className="flex w-full max-w-[200px] items-center justify-between gap-2">
                 <span className="truncate font-mono text-[11px] tabular-nums text-zinc-400">
                   <span className="font-medium text-zinc-100">{progressPct}%</span>
@@ -1911,7 +1916,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
           {/* Minimal floating progress bar overlay when live preview is ALREADY running during render */}
           {isRendering && hasLiveVideoPreview && (
-            <div className="absolute inset-x-2.5 bottom-2.5 z-20 rounded-lg border border-white/[0.1] bg-[#0D0F14]/88 px-3 py-2 shadow-xl backdrop-blur-md">
+            <div className="absolute inset-x-2.5 bottom-2.5 z-20 rounded-lg border border-white/[0.1] bg-[#0D0F14]/94 px-3 py-2 shadow-xl">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate font-mono text-[11px] tabular-nums text-zinc-400">
                   <span className="font-medium text-zinc-100">{progressPct}%</span>
@@ -1962,7 +1967,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           {visibleErrorMessage && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="absolute bottom-2 left-2 right-2 z-20 flex items-center justify-between gap-2 rounded-lg border border-white/[0.12] bg-[#121218]/90 px-2.5 py-1.5 font-mono text-[10px] text-amber-200/90 shadow-lg backdrop-blur-md"
+              className="absolute bottom-2 left-2 right-2 z-20 flex items-center justify-between gap-2 rounded-lg border border-white/[0.12] bg-[#121218]/95 px-2.5 py-1.5 font-mono text-[10px] text-amber-200/90 shadow-lg"
             >
               <div className="flex min-w-0 items-center gap-1.5">
                 <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
@@ -2258,7 +2263,12 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           </>
         );
       }
-      return renderTypedPin('exec', 'right', pinCenterY);
+      return (
+        <>
+          {renderTypedPin('exec', 'right', pinCenterY - 18, 'gen-exec-out', 'Exec')}
+          {renderTypedPin('data', 'right', pinCenterY + 18, 'gen-data-out', 'Scene Batch Pipeline')}
+        </>
+      );
     }
 
     if (card.cardType === 'video') {

@@ -1087,6 +1087,7 @@ export const AudioDuckingNodeBody: React.FC<AudioDuckingBodyProps> = ({
 export interface GeneratorBodyProps {
   card: CanvasCard;
   isSelectedForEdit: boolean;
+  isNodeSelected?: boolean;
   contextCounts?: {
     audios: number;
     images: number;
@@ -1094,19 +1095,36 @@ export interface GeneratorBodyProps {
     hasStyle: boolean;
     chunks: number;
   };
+  targetScenes?: CanvasCard[];
+  progress?: { current: number; total: number } | null;
   onUpdateGeneratorConfig?: (cardId: string, next: GeneratorConfig) => void;
   onSelectForEdit?: (cardId: string) => void;
+  onRunGenerator?: (card: CanvasCard) => void;
+  onCancelGenerator?: (cardId: string) => void;
 }
 
 export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
   card,
   isSelectedForEdit,
+  isNodeSelected = false,
   contextCounts,
+  targetScenes = [],
+  progress,
   onUpdateGeneratorConfig,
   onSelectForEdit,
+  onRunGenerator,
+  onCancelGenerator,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const cfg = card.generatorConfig ?? DEFAULT_GENERATOR_CONFIG;
+  const promptText = cfg.promptText ?? '';
+  const pipelineMode: PromptGenerationMode = cfg.pipelineMode === 'parallel' ? 'parallel' : 'sequential';
+  const autoRenderSequence = Boolean(cfg.autoRenderSequence);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useNodeScrollGuard(textareaRef, isNodeSelected || isSelectedForEdit, `${promptText.length}`);
+  const isRunning = Boolean(progress) || card.status === 'rendering';
+  const hasTargets = targetScenes.length > 0;
+
   const patch = (next: Partial<GeneratorConfig>) =>
     onUpdateGeneratorConfig?.(card.id, { ...cfg, ...next });
 
@@ -1125,8 +1143,11 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
         : 'bg-zinc-100';
   const useStudioArch = cfg.useStudioArchitecture !== false;
 
+  const canRun = hasTargets ? !isRunning : Boolean(promptText.trim()) && !isRunning;
+
   return (
-    <div className="space-y-2.5 p-3">
+    <div className="space-y-2 p-3">
+      {/* Output mode selector */}
       <div className="space-y-1" onPointerDown={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between">
           <span className="font-mono text-[9.5px] uppercase tracking-wider text-zinc-500">
@@ -1141,8 +1162,8 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
           options={[
             { value: 'video', label: t.nodeLibrary.extraNodes.generatorModeVideo },
             { value: 'image', label: t.nodeLibrary.extraNodes.generatorModeImage },
-            { value: 'markdown', label: t.nodeLibrary.extraNodes.generatorModeMarkdown },
             { value: 'txt', label: t.nodeLibrary.extraNodes.generatorModeTxt },
+            { value: 'markdown', label: t.nodeLibrary.extraNodes.generatorModeMarkdown },
           ]}
           onChange={(mode) => patch({ mode })}
         />
@@ -1154,7 +1175,7 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
           onPointerDown={(e) => e.stopPropagation()}
           onClick={() => patch({ useStudioArchitecture: !useStudioArch })}
           title={t.nodeLibrary.extraNodes.generatorStudioArchHint}
-          className={`flex min-h-[30px] w-full items-center justify-between gap-2 rounded-lg border px-2 py-1 text-left text-[10px] transition-colors ${
+          className={`flex min-h-[28px] w-full items-center justify-between gap-2 rounded-lg border px-2 py-1 text-left text-[10px] transition-colors ${
             useStudioArch
               ? 'border-amber-400/40 bg-amber-500/12 text-amber-100'
               : 'border-white/[0.08] bg-white/[0.02] text-zinc-400 hover:bg-white/[0.06]'
@@ -1180,7 +1201,8 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
         </button>
       )}
 
-      <div className="space-y-1" onPointerDown={(e) => e.stopPropagation()}>
+      {/* Output filename */}
+      <div onPointerDown={(e) => e.stopPropagation()}>
         <input
           type="text"
           value={cfg.outputName}
@@ -1190,59 +1212,178 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
         />
       </div>
 
-      <div className="flex min-h-[24px] flex-wrap items-center gap-1 rounded-md border border-white/[0.06] bg-white/[0.02] px-2 py-1 text-[9.5px] font-mono">
-        {totalCtx === 0 ? (
-          <span className="text-zinc-500">{t.nodeLibrary.extraNodes.generatorNoContext}</span>
-        ) : (
-          <>
-            {(contextCounts?.audios ?? 0) > 0 && (
-              <span className="rounded bg-orange-500/15 px-1.5 py-0.5 text-orange-300">
-                ♪ {contextCounts!.audios}
-              </span>
-            )}
-            {(contextCounts?.images ?? 0) > 0 && (
-              <span className="rounded bg-purple-500/15 px-1.5 py-0.5 text-purple-300">
-                IMG {contextCounts!.images}
-              </span>
-            )}
-            {(contextCounts?.files ?? 0) > 0 && (
-              <span className="rounded bg-yellow-500/15 px-1.5 py-0.5 text-yellow-300">
-                MD {contextCounts!.files}
-              </span>
-            )}
-            {contextCounts?.hasStyle && (
-              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
-                STYLE
-              </span>
-            )}
-            {(contextCounts?.chunks ?? 0) > 0 && (
-              <span className="rounded bg-yellow-500/20 px-1.5 py-0.5 text-yellow-200">
-                SC {contextCounts!.chunks}
-              </span>
-            )}
-          </>
+      {/* Embedded Prompt Textarea */}
+      <textarea
+        ref={textareaRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        value={promptText}
+        onChange={(e) => patch({ promptText: e.target.value })}
+        placeholder={t.nodeLibrary.extraNodes.promptPlaceholder}
+        rows={3}
+        className={`h-[68px] w-full resize-none rounded-lg border border-white/[0.1] bg-[#0C0C10] px-2.5 py-1.5 text-[11px] leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/60 focus:outline-none select-text ${
+          isNodeSelected || isSelectedForEdit ? 'overflow-y-auto' : 'overflow-y-hidden'
+        }`}
+      />
+
+      {/* Context badges */}
+      <div className="flex min-h-[22px] flex-wrap items-center justify-between gap-1 rounded-md border border-white/[0.06] bg-white/[0.02] px-2 py-0.5 text-[9.5px] font-mono">
+        <div className="flex flex-wrap items-center gap-1">
+          {totalCtx === 0 ? (
+            <span className="text-zinc-500">{t.nodeLibrary.extraNodes.generatorNoContext}</span>
+          ) : (
+            <>
+              {(contextCounts?.audios ?? 0) > 0 && (
+                <span className="rounded bg-orange-500/15 px-1.5 py-0.5 text-orange-300">
+                  ♪ {contextCounts!.audios}
+                </span>
+              )}
+              {(contextCounts?.images ?? 0) > 0 && (
+                <span className="rounded bg-purple-500/15 px-1.5 py-0.5 text-purple-300">
+                  IMG {contextCounts!.images}
+                </span>
+              )}
+              {(contextCounts?.files ?? 0) > 0 && (
+                <span className="rounded bg-yellow-500/15 px-1.5 py-0.5 text-yellow-300">
+                  MD {contextCounts!.files}
+                </span>
+              )}
+              {contextCounts?.hasStyle && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-300">
+                  STYLE
+                </span>
+              )}
+              {(contextCounts?.chunks ?? 0) > 0 && (
+                <span className="rounded bg-yellow-500/20 px-1.5 py-0.5 text-yellow-200">
+                  SC {contextCounts!.chunks}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+        {hasTargets && (
+          <span className="shrink-0 text-amber-300/90">
+            → {targetScenes.length}
+          </span>
         )}
       </div>
 
-      <button
-        type="button"
-        onPointerDown={(e) => e.stopPropagation()}
-        onClick={() => onSelectForEdit?.(card.id)}
-        className={`flex h-8 w-full items-center justify-center gap-1.5 rounded-lg text-[11px] font-semibold transition-colors ${
-          isSelectedForEdit
-            ? 'bg-blue-500 text-white shadow-[0_0_16px_rgba(59,130,246,0.35)]'
-            : 'bg-white/[0.08] text-zinc-100 hover:bg-white/[0.15]'
-        }`}
-      >
-        {isSelectedForEdit ? (
-          <Check className="h-3.5 w-3.5" />
-        ) : (
-          <Pencil className="h-3 w-3" />
-        )}
-        <span className="truncate">
-          {isSelectedForEdit ? t.common.selected : t.common.select}
-        </span>
-      </button>
+      {/* Auto-expanded batch pipeline panel when connected to at least 1 Empty Scene */}
+      {hasTargets && (
+        <div
+          className="space-y-1.5 rounded-lg border border-amber-400/20 bg-amber-500/[0.04] p-2"
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="grid grid-cols-2 gap-1 rounded-md border border-white/[0.08] bg-[#0C0C10] p-0.5">
+            {(
+              [
+                { value: 'sequential', label: t.nodeLibrary.extraNodes.promptModeSequential },
+                { value: 'parallel', label: t.nodeLibrary.extraNodes.promptModeParallel },
+              ] as Array<{ value: PromptGenerationMode; label: string }>
+            ).map((opt) => {
+              const active = pipelineMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => patch({ pipelineMode: opt.value })}
+                  className={`h-6 rounded px-1.5 text-[9.5px] font-medium transition-colors truncate ${
+                    active
+                      ? 'bg-amber-500/90 text-zinc-950 font-semibold'
+                      : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => patch({ autoRenderSequence: !autoRenderSequence })}
+            className={`flex h-6 w-full items-center gap-2 rounded-md border px-2 text-[10px] transition-colors ${
+              autoRenderSequence
+                ? 'border-amber-400/40 bg-amber-500/12 text-amber-100'
+                : 'border-white/[0.08] bg-white/[0.02] text-zinc-300 hover:bg-white/[0.06]'
+            }`}
+          >
+            <span
+              className={`flex h-3 w-3 shrink-0 items-center justify-center rounded border ${
+                autoRenderSequence
+                  ? 'border-amber-400 bg-amber-500 text-zinc-950'
+                  : 'border-white/20 bg-[#0B0C10] text-transparent'
+              }`}
+            >
+              <Check className="h-2 w-2" />
+            </span>
+            <span className="truncate">{t.nodeLibrary.extraNodes.promptAutoRender}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Action row: Select (write in left chat) + Generate / Generate All */}
+      {isRunning && progress ? (
+        <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+            <div
+              className="h-full bg-amber-400 transition-all duration-200"
+              style={{
+                width: `${Math.max(
+                  6,
+                  Math.round((progress.current / Math.max(1, progress.total)) * 100)
+                )}%`,
+              }}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => onCancelGenerator?.(card.id)}
+            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>
+              {t.nodeLibrary.extraNodes.promptStopProgress(progress.current, progress.total)}
+            </span>
+          </button>
+        </div>
+      ) : (
+        <div className="grid grid-cols-[auto_1fr] gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            onClick={() => onSelectForEdit?.(card.id)}
+            className={`flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition-colors ${
+              isSelectedForEdit
+                ? 'bg-blue-500 text-white'
+                : 'border border-white/10 bg-white/[0.06] text-zinc-100 hover:bg-white/[0.12]'
+            }`}
+          >
+            {isSelectedForEdit ? (
+              <Check className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <Pencil className="h-3 w-3 shrink-0" />
+            )}
+            <span className="truncate">
+              {isSelectedForEdit ? t.common.selected : t.common.select}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!canRun}
+            onClick={() => onRunGenerator?.(card)}
+            className="flex h-8 items-center justify-center gap-1.5 rounded-lg bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0 fill-current" />
+            <span className="truncate">
+              {hasTargets
+                ? t.nodeLibrary.extraNodes.promptGenerateBtn(targetScenes.length)
+                : lang === 'ru'
+                  ? 'Сгенерировать'
+                  : 'Generate'}
+            </span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };

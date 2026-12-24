@@ -50,6 +50,9 @@ export const DEFAULT_GENERATOR_CONFIG: GeneratorConfig = {
   mode: 'video',
   outputName: '',
   useStudioArchitecture: true,
+  promptText: '',
+  pipelineMode: 'sequential',
+  autoRenderSequence: false,
 };
 
 export const DEFAULT_SUBTITLES_CONFIG: SubtitlesStyleConfig = {

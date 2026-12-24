@@ -54,7 +54,9 @@ export const AnimatedModal: React.FC<AnimatedModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         style={{ transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)' }}
         className={`w-full transition-all duration-[180ms] ${
-          visible ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-[0.96] translate-y-1.5'
+          visible
+            ? 'modal-enter opacity-100 scale-100 translate-y-0'
+            : 'opacity-0 scale-[0.95] translate-y-1'
         }`}
       >
         {children}

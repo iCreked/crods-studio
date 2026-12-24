@@ -68,6 +68,7 @@ interface InfiniteCanvasProps {
   fullscreenCardId?: string | null;
   attachedAudioIds?: string[];
   onCameraChange: (camera: CanvasCamera) => void;
+  onInteractionChange?: (active: boolean) => void;
   onCopySelection?: (cardIds: string[], stickerIds: string[]) => void;
   onPasteClipboard?: () => { cardIds: string[]; stickerIds: string[] } | void;
   onUndo?: () => void;
@@ -239,6 +240,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   fullscreenCardId = null,
   attachedAudioIds = [],
   onCameraChange,
+  onInteractionChange,
   onCopySelection,
   onPasteClipboard,
   onUndo,
@@ -309,6 +311,20 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   const liveCameraRef = useRef<CanvasCamera>(camera);
   const animRafRef = useRef<number | null>(null);
   const isPanningRef = useRef(false);
+  const onInteractionChangeRef = useRef(onInteractionChange);
+  onInteractionChangeRef.current = onInteractionChange;
+  const lastReportedInteractionRef = useRef(false);
+  const syncInteractionState = useCallback(() => {
+    const active = Boolean(
+      isPanningRef.current ||
+        isWheelZoomingRef.current ||
+        activeDirectDragCleanupRef.current !== null
+    );
+    if (lastReportedInteractionRef.current !== active) {
+      lastReportedInteractionRef.current = active;
+      onInteractionChangeRef.current?.(active);
+    }
+  }, []);
   const spaceDidPanRef = useRef(false);
   const spaceDownRef = useRef(false);
   const fullscreenOpenRef = useRef(Boolean(fullscreenCardId));
@@ -809,6 +825,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         if (activeDirectDragCleanupRef.current === abortWithoutCommit) {
           activeDirectDragCleanupRef.current = null;
         }
+        syncInteractionState();
         for (const item of collectElsToClear(true)) {
           if (item.resetTransform !== undefined) item.el.style.transform = item.resetTransform;
           if (item.resetWillChange) {
@@ -870,6 +887,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         if (activeDirectDragCleanupRef.current === abortWithoutCommit) {
           activeDirectDragCleanupRef.current = null;
         }
+        syncInteractionState();
 
         if (!hasMoved || (lastDx === 0 && lastDy === 0)) {
           for (const item of collectElsToClear(true)) {
@@ -920,6 +938,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       };
 
       activeDirectDragCleanupRef.current = abortWithoutCommit;
+      syncInteractionState();
       window.addEventListener('pointermove', handleMove);
       window.addEventListener('mousemove', handleMove);
       window.addEventListener('pointerup', handleUp);
@@ -928,7 +947,14 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.addEventListener('blur', handleUp);
       return true;
     },
-    [flushPendingDragTransforms, onMoveBatch, onMoveCard, onMoveGroupFrame, onUpdateTextSticker]
+    [
+      flushPendingDragTransforms,
+      onMoveBatch,
+      onMoveCard,
+      onMoveGroupFrame,
+      onUpdateTextSticker,
+      syncInteractionState,
+    ]
   );
 
   const handleStartNodeDrag = useCallback(
@@ -1252,8 +1278,9 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     }
     isWheelZoomingRef.current = false;
     setWorldLayerActive(false);
+    syncInteractionState();
     onCameraChange(liveCameraRef.current);
-  }, [onCameraChange, setWorldLayerActive]);
+  }, [onCameraChange, setWorldLayerActive, syncInteractionState]);
 
   useEffect(() => {
     if (!isPanningRef.current && !isWheelZoomingRef.current) {
@@ -1278,6 +1305,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         panStartRef.current = null;
         setIsPanning(false);
         setWorldLayerActive(false);
+        syncInteractionState();
         if (wasPanning) {
           onCameraChange(liveCameraRef.current);
         }
@@ -1293,16 +1321,18 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('pointercancel', forceReleasePan);
       window.removeEventListener('blur', forceReleasePan);
     };
-  }, [onCameraChange, setWorldLayerActive]);
+  }, [onCameraChange, setWorldLayerActive, syncInteractionState]);
 
   useEffect(() => {
     if (!isPanning) return;
     setWorldLayerActive(true);
+    syncInteractionState();
     const handleUp = () => {
       isPanningRef.current = false;
       panStartRef.current = null;
       setIsPanning(false);
       setWorldLayerActive(false);
+      syncInteractionState();
       onCameraChange(liveCameraRef.current);
     };
     const handleMove = (e: PointerEvent | MouseEvent) => {
@@ -1340,7 +1370,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('blur', handleUp);
       window.removeEventListener('contextmenu', preventContextMenu, true);
     };
-  }, [applyCameraDom, clampCamera, isPanning, onCameraChange, setWorldLayerActive]);
+  }, [applyCameraDom, clampCamera, isPanning, onCameraChange, setWorldLayerActive, syncInteractionState]);
 
   useEffect(() => {
     if (!draftWire) {
@@ -1732,6 +1762,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
     // Direct GPU transform update during wheel zooming; commit & re-rasterize crisp vectors after 120ms settle
     isWheelZoomingRef.current = true;
+    syncInteractionState();
     applyCameraDom(nextCam);
     if (wheelCommitTimerRef.current !== null) {
       window.clearTimeout(wheelCommitTimerRef.current);

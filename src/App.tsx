@@ -277,6 +277,18 @@ function normalizeLoadedSessions(
   return { sessions: [fresh], activeId: fresh.id };
 }
 
+function stripCardTransientFields(card: CanvasCard): CanvasCard {
+  const { waveform: _waveform, progressPercent: _pp, progressStage: _ps, ...clean } = card;
+  return clean as CanvasCard;
+}
+
+function sanitizeCanvasTabForSave(tab: CanvasTab): CanvasTab {
+  return {
+    ...tab,
+    cards: Array.isArray(tab.cards) ? tab.cards.map(stripCardTransientFields) : [],
+  };
+}
+
 function loadInitialLocalState(): Partial<PersistedStudioState> | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -366,22 +378,13 @@ export default function App() {
   const [selectedFormat, setSelectedFormat] = useState<SceneFormat>('9:16');
 
   const [camera, setCamera] = useState<CanvasCamera>({ x: 40, y: 30, zoom: 0.85 });
-  const [cards, setCards] = useState<CanvasCard[]>(INITIAL_STARTER_CARDS);
-  const [connections, setConnections] = useState<CanvasConnection[]>(INITIAL_STARTER_CONNECTIONS);
+  const [cards, setCards] = useState<CanvasCard[]>([]);
+  const [connections, setConnections] = useState<CanvasConnection[]>([]);
   const [textStickers, setTextStickers] = useState<CanvasTextSticker[]>([]);
   const [groupFrames, setGroupFrames] = useState<CanvasGroupFrame[]>([]);
-  const [canvases, setCanvases] = useState<CanvasTab[]>(() => [
-    {
-      id: 'canvas-1',
-      name: 'Canvas 1',
-      camera: { x: 40, y: 30, zoom: 0.85 },
-      cards: INITIAL_STARTER_CARDS,
-      connections: INITIAL_STARTER_CONNECTIONS,
-      textStickers: [],
-      groupFrames: [],
-    },
-  ]);
-  const [activeCanvasId, setActiveCanvasId] = useState<string>('canvas-1');
+  // Keep canvases empty until GET /api/state resolves so a default tab never collides with saved tabs.
+  const [canvases, setCanvases] = useState<CanvasTab[]>([]);
+  const [activeCanvasId, setActiveCanvasId] = useState<string>('');
   const [editingCanvasTabId, setEditingCanvasTabId] = useState<string | null>(null);
   const [editingCanvasName, setEditingCanvasName] = useState<string>('');
   const [canvasPendingDeleteId, setCanvasPendingDeleteId] = useState<string | null>(null);
@@ -439,6 +442,9 @@ export default function App() {
   const hasHydratedBackendRef = useRef<boolean>(false);
   const allowServerSaveRef = useRef<boolean>(false);
   const skipNextSaveRef = useRef<boolean>(false);
+  const isCanvasInteractingRef = useRef<boolean>(false);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const pendingAutosavePayloadRef = useRef<PersistedStudioState | null>(null);
   const appliedConfigFallbackRef = useRef<boolean>(false);
   const undoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
   const redoStacksRef = useRef<Record<string, CanvasSnapshot[]>>({});
@@ -675,9 +681,27 @@ export default function App() {
     );
   }, []);
 
+  const initDefaultFirstCanvas = useCallback((lang: StudioLanguage) => {
+    const initialTab: CanvasTab = {
+      id: 'canvas-1',
+      name: lang === 'ru' ? 'Холст 1' : 'Canvas 1',
+      camera: { x: 40, y: 30, zoom: 0.85 },
+      cards: INITIAL_STARTER_CARDS,
+      connections: INITIAL_STARTER_CONNECTIONS,
+      textStickers: [],
+      groupFrames: [],
+    };
+    setCanvases([initialTab]);
+    setActiveCanvasId(initialTab.id);
+    setCards(initialTab.cards);
+    setConnections(initialTab.connections);
+    setTextStickers(initialTab.textStickers);
+    setGroupFrames(initialTab.groupFrames);
+    setCamera(initialTab.camera);
+  }, []);
+
   // Single Source of Truth hydration: ALWAYS wait for GET /api/state first.
-  // Read localStorage ONLY if data/studio_state.json does not exist yet (first launch)
-  // or if the server is temporarily unreachable.
+  // Create the default first canvas ONLY when the server returned 0 canvases.
   useEffect(() => {
     if (hasHydratedBackendRef.current) return;
     hasHydratedBackendRef.current = true;
@@ -699,11 +723,6 @@ export default function App() {
         if (proj) {
           // Server file exists and is authoritative — never let stale localStorage override it
           applyHydratedState(proj);
-          try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(proj));
-          } catch {
-            // Ignore localStorage quota errors
-          }
           skipNextSaveRef.current = true;
           allowServerSaveRef.current = true;
           return;
@@ -714,6 +733,8 @@ export default function App() {
           const backup = loadInitialLocalState();
           if (backup) {
             applyHydratedState(backup);
+          } else {
+            initDefaultFirstCanvas('en');
           }
           skipNextSaveRef.current = true;
           allowServerSaveRef.current = false;
@@ -727,6 +748,7 @@ export default function App() {
           applyHydratedState(legacyLocal);
           skipNextSaveRef.current = false; // Persist migrated data to data/studio_state.json immediately
         } else {
+          initDefaultFirstCanvas('en');
           skipNextSaveRef.current = true; // Avoid creating an empty file until first edit
         }
         allowServerSaveRef.current = true;
@@ -736,6 +758,8 @@ export default function App() {
         const backup = loadInitialLocalState();
         if (backup) {
           applyHydratedState(backup);
+        } else {
+          initDefaultFirstCanvas('en');
         }
         skipNextSaveRef.current = true;
         allowServerSaveRef.current = false; // Never overwrite server state when we couldn't read it
@@ -750,27 +774,104 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [applyHydratedState, showToast]);
+  }, [applyHydratedState, initDefaultFirstCanvas, showToast]);
 
   // Sync global performance mode class on <body> with Settings toggle
   useEffect(() => {
     document.body.classList.toggle('perf-mode', settings.uiEffectsEnabled === false);
   }, [settings.uiEffectsEnabled]);
 
-  // Auto-save state to server data/studio_state.json (400ms debounce, atomic write)
-  // and mirror to localStorage as backup. NEVER writes before initial hydration completes.
+  const flushScheduledAutosave = useCallback(() => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const payload = pendingAutosavePayloadRef.current;
+    if (!payload) return;
+
+    // Defer serialization and network save while dragging, panning, or zooming.
+    if (isCanvasInteractingRef.current) {
+      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1200);
+      return;
+    }
+
+    pendingAutosavePayloadRef.current = null;
+
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(payload);
+    } catch {
+      return;
+    }
+
+    try {
+      localStorage.setItem(STORAGE_KEY, serialized);
+    } catch {
+      // Ignore quota errors (e.g. large dropped video DataURLs still save to server)
+    }
+
+    if (!allowServerSaveRef.current) return;
+
+    fetch('/api/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: serialized,
+    }).catch(() => {});
+  }, []);
+
+  const scheduleAutosave = useCallback(
+    (payload?: PersistedStudioState) => {
+      if (payload) {
+        pendingAutosavePayloadRef.current = payload;
+      }
+      if (!pendingAutosavePayloadRef.current) return;
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+      }
+      autosaveTimerRef.current = window.setTimeout(flushScheduledAutosave, 1200);
+    },
+    [flushScheduledAutosave]
+  );
+
+  const handleCanvasInteractionChange = useCallback(
+    (active: boolean) => {
+      isCanvasInteractingRef.current = active;
+      if (active) {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+      } else if (pendingAutosavePayloadRef.current) {
+        scheduleAutosave();
+      }
+    },
+    [scheduleAutosave]
+  );
+
   useEffect(() => {
-    if (!isStateLoaded) return;
+    return () => {
+      if (autosaveTimerRef.current !== null) {
+        window.clearTimeout(autosaveTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Auto-save state to server data/studio_state.json (1200ms debounce, zero JSON.stringify during drag/pan/zoom).
+  // Strips transient/cached fields (waveform arrays, progress flags) and avoids duplicating active canvas HTML.
+  useEffect(() => {
+    if (!isStateLoaded || canvases.length === 0 || !activeCanvasId) return;
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false;
       return;
     }
 
     const normalizedSettings = ensureProvidersInSettings(settings);
+    const hasActiveTab = canvases.some((c) => c.id === activeCanvasId);
+    const targetTabId = hasActiveTab ? activeCanvasId : canvases[0].id;
     const liveTabSnapshot: CanvasTab = {
-      id: activeCanvasId,
+      id: targetTabId,
       name:
-        canvases.find((c) => c.id === activeCanvasId)?.name ??
+        canvases.find((c) => c.id === targetTabId)?.name ??
         (normalizedSettings.language === 'ru' ? 'Холст 1' : 'Canvas 1'),
       camera,
       cards,
@@ -778,13 +879,11 @@ export default function App() {
       textStickers,
       groupFrames,
     };
-    const syncedCanvases =
-      canvases.length > 0
-        ? canvases.some((c) => c.id === activeCanvasId)
-          ? canvases.map((c) => (c.id === activeCanvasId ? liveTabSnapshot : c))
-          : [...canvases, liveTabSnapshot]
-        : [liveTabSnapshot];
+    const syncedCanvases = canvases
+      .map((c) => (c.id === targetTabId ? liveTabSnapshot : c))
+      .map(sanitizeCanvasTabForSave);
 
+    // Avoid duplicating active canvas cards/HTML at both top level and inside `canvases`.
     const stateToSave: PersistedStudioState = {
       schemaVersion: CURRENT_SCHEMA_VERSION,
       selectedModelId,
@@ -793,12 +892,12 @@ export default function App() {
       settings: normalizedSettings,
       ttsVoiceSettings,
       camera,
-      cards,
-      connections,
-      textStickers,
-      groupFrames,
+      cards: [],
+      connections: [],
+      textStickers: [],
+      groupFrames: [],
       canvases: syncedCanvases,
-      activeCanvasId,
+      activeCanvasId: targetTabId,
       chatSessions,
       activeChatId,
       workspaceRules,
@@ -809,23 +908,7 @@ export default function App() {
       favoriteNodePresets,
     };
 
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(stateToSave));
-    } catch {
-      // Ignore quota errors (e.g. large dropped video DataURLs still save to server)
-    }
-
-    if (!allowServerSaveRef.current) return;
-
-    const timer = setTimeout(() => {
-      fetch('/api/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(stateToSave),
-      }).catch(() => {});
-    }, 1000);
-
-    return () => clearTimeout(timer);
+    scheduleAutosave(stateToSave);
   }, [
     activeCanvasId,
     activeChatId,
@@ -837,12 +920,14 @@ export default function App() {
     favoriteNodePresets,
     groupFrames,
     isStateLoaded,
+    scheduleAutosave,
     selectedFormat,
     selectedModelId,
     settings,
     splitPercent,
     textStickers,
     ttsVoiceSettings,
+    welcomeDismissed,
     workspaceFolderName,
     workspaceFolderPath,
     workspaceRules,
@@ -4970,11 +5055,12 @@ export default function App() {
 
   const flushActiveCanvasIntoTabs = useCallback(
     (tabs: CanvasTab[]): CanvasTab[] => {
-      const exists = tabs.some((tab) => tab.id === activeCanvasId);
+      if (tabs.length === 0) return tabs;
+      const targetId = tabs.some((tab) => tab.id === activeCanvasId) ? activeCanvasId : tabs[0].id;
       const live: CanvasTab = {
-        id: activeCanvasId,
+        id: targetId,
         name:
-          tabs.find((tab) => tab.id === activeCanvasId)?.name ??
+          tabs.find((tab) => tab.id === targetId)?.name ??
           (activeLang === 'ru' ? 'Холст 1' : 'Canvas 1'),
         camera,
         cards,
@@ -4982,7 +5068,7 @@ export default function App() {
         textStickers,
         groupFrames,
       };
-      return exists ? tabs.map((tab) => (tab.id === activeCanvasId ? live : tab)) : [...tabs, live];
+      return tabs.map((tab) => (tab.id === targetId ? live : tab));
     },
     [activeCanvasId, activeLang, camera, cards, connections, groupFrames, textStickers]
   );
@@ -6740,7 +6826,7 @@ export default function App() {
           </div>
 
         <InfiniteCanvas
-          key={activeCanvasId}
+          key={activeCanvasId || 'canvas-init'}
           cards={cards}
           connections={connections}
           textStickers={textStickers}
@@ -6753,6 +6839,7 @@ export default function App() {
           fullscreenCardId={fullscreenCardId}
           attachedAudioIds={attachedAudioIds}
           onCameraChange={setCamera}
+          onInteractionChange={handleCanvasInteractionChange}
           onCopySelection={handleCopySelection}
           onPasteClipboard={handlePasteClipboard}
           onUndo={handleUndo}

@@ -7687,6 +7687,9 @@ async function startServer() {
                   const resp = await providerFetch(url, {
                     method: 'GET',
                     redirect: 'follow',
+                    headers: {
+                      'User-Agent': 'CRODS-STUDIO',
+                    },
                     signal: controller.signal,
                   });
                   if (!resp.ok || !resp.body) {
@@ -7706,15 +7709,61 @@ async function startServer() {
               throw lastErr || new Error('Не удалось скачать файл.');
             };
 
-            // 1. Download Windows whisper.cpp x64 binary zip
-            await downloadFile(
-              [
-                'https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip',
-                'https://github.com/ggerganov/whisper.cpp/releases/latest/download/whisper-bin-x64.zip',
-              ],
-              zipPath,
-              240000
-            );
+            // 1. Resolve latest Windows whisper.cpp x64 archive via GitHub Releases API
+            const releaseZipUrls: string[] = [];
+            try {
+              const metaController = new AbortController();
+              const metaTimer = setTimeout(() => metaController.abort(), 15000);
+              try {
+                const metaResp = await providerFetch(
+                  'https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest',
+                  {
+                    method: 'GET',
+                    redirect: 'follow',
+                    headers: {
+                      'User-Agent': 'CRODS-STUDIO',
+                      Accept: 'application/vnd.github+json',
+                    },
+                    signal: metaController.signal,
+                  }
+                );
+                if (metaResp.ok) {
+                  const releaseData = (await metaResp.json()) as {
+                    assets?: Array<{ name?: string; browser_download_url?: string }>;
+                  };
+                  const assets = Array.isArray(releaseData.assets) ? releaseData.assets : [];
+                  const exactMatch = assets.find(
+                    (a) =>
+                      typeof a?.name === 'string' &&
+                      a.name.toLowerCase() === 'whisper-bin-x64.zip' &&
+                      typeof a.browser_download_url === 'string'
+                  );
+                  const fallbackMatch =
+                    exactMatch ??
+                    assets.find(
+                      (a) =>
+                        typeof a?.name === 'string' &&
+                        /^whisper-bin.*x64.*\.zip$/i.test(a.name) &&
+                        typeof a.browser_download_url === 'string'
+                    );
+                  if (fallbackMatch?.browser_download_url) {
+                    releaseZipUrls.push(fallbackMatch.browser_download_url);
+                  }
+                }
+              } finally {
+                clearTimeout(metaTimer);
+              }
+            } catch {
+              // Fall through to direct latest download URL below
+            }
+
+            const directFallbackZip =
+              'https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip';
+            if (!releaseZipUrls.includes(directFallbackZip)) {
+              releaseZipUrls.push(directFallbackZip);
+            }
+
+            await downloadFile(releaseZipUrls, zipPath, 240000);
 
             fs.mkdirSync(extractDir, { recursive: true });
             await new Promise<void>((resolve, reject) => {

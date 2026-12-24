@@ -15,6 +15,7 @@ import {
   getPinDefaultColor,
   getPinHexColor,
   getPremiereXmlInputs,
+  getPromptNodeLinks,
   getSequenceInputs,
   getSequenceSlotCount,
   getSplitterInputAudio,
@@ -39,6 +40,7 @@ import type {
   PinType,
   PortSide,
   PremiereXmlConfig,
+  PromptNodeConfig,
   SceneFormat,
   ScriptSplitterConfig,
   SequenceConfig,
@@ -87,6 +89,12 @@ interface InfiniteCanvasProps {
   onRenameCard?: (cardId: string, customName: string) => void;
   onChangeFormat?: (cardId: string, format: SceneFormat) => void;
   onUpdateFilterConfig?: (cardId: string, config: InheritanceFilterConfig) => void;
+  onUpdatePromptConfig?: (cardId: string, config: PromptNodeConfig) => void;
+  onRunPromptGeneration?: (card: CanvasCardType) => void;
+  onCancelPromptGeneration?: (cardId: string) => void;
+  promptProgressById?: Record<string, { current: number; total: number }>;
+  onUpdateFileContent?: (cardId: string, content: string) => void;
+  onGroupSelectedCards?: (cardIds: string[], stickerIds: string[]) => void;
   onUpdateSequenceConfig?: (cardId: string, config: SequenceConfig) => void;
   onUpdateStyleConfig?: (cardId: string, config: StyleVariablesConfig) => void;
   onUpdateSplitterConfig?: (cardId: string, config: ScriptSplitterConfig) => void;
@@ -98,9 +106,6 @@ interface InfiniteCanvasProps {
   onUpdatePremiereXmlConfig?: (cardId: string, config: PremiereXmlConfig) => void;
   onGeneratePremiereXml?: (card: CanvasCardType) => void;
   onRenderSequence?: (card: CanvasCardType) => void;
-  sequenceChainProgressById?: Record<string, { current: number; total: number }>;
-  onGenerateChain?: (card: CanvasCardType) => void;
-  onCancelChain?: (cardId: string) => void;
   splittingAudioCardIds?: Record<string, boolean>;
   onSplitScriptWithAudio?: (card: CanvasCardType, chunks: ScriptSplitterConfig['chunks']) => void;
   onAddConnection: (conn: Omit<CanvasConnection, 'id'>) => void;
@@ -250,6 +255,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onRenameCard,
   onChangeFormat,
   onUpdateFilterConfig,
+  onUpdatePromptConfig,
+  onRunPromptGeneration,
+  onCancelPromptGeneration,
+  promptProgressById,
+  onUpdateFileContent,
+  onGroupSelectedCards,
   onUpdateSequenceConfig,
   onUpdateStyleConfig,
   onUpdateSplitterConfig,
@@ -261,9 +272,6 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onUpdatePremiereXmlConfig,
   onGeneratePremiereXml,
   onRenderSequence,
-  sequenceChainProgressById,
-  onGenerateChain,
-  onCancelChain,
   splittingAudioCardIds,
   onSplitScriptWithAudio,
   onAddConnection,
@@ -308,6 +316,33 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     fromPinId?: string;
     cursorWorldX: number;
     cursorWorldY: number;
+  } | null>(null);
+  const draftWireCursorScreenRef = useRef<{ clientX: number; clientY: number } | null>(null);
+
+  const [contextMenu, setContextMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    worldX: number;
+    worldY: number;
+    hitCardId: string | null;
+  } | null>(null);
+  const [renderedContextMenu, setRenderedContextMenu] = useState<{
+    screenX: number;
+    screenY: number;
+    worldX: number;
+    worldY: number;
+    hitCardId: string | null;
+  } | null>(null);
+  const [ctxMenuVisible, setCtxMenuVisible] = useState(false);
+  const rmbPendingRef = useRef<{
+    clientX: number;
+    clientY: number;
+    camX: number;
+    camY: number;
+    worldX: number;
+    worldY: number;
+    hitCardId: string | null;
+    startedPan: boolean;
   } | null>(null);
 
   const [selectedConnIds, setSelectedConnIds] = useState<Set<string>>(() => new Set());
@@ -371,7 +406,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       let maxY = -Infinity;
 
       for (const c of cardsRef.current) {
-        const box = getCardPreviewBox(c.format, c.cardType);
+        const box = getCardPreviewBox(c.format, c.cardType, c.splitterConfig?.chunks);
         const totalH = box.height + 128;
         minX = Math.min(minX, c.x);
         minY = Math.min(minY, c.y);
@@ -771,11 +806,54 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     setSelectedStickerIds(new Set());
     setSelectedConnIds(new Set());
     setActiveConnMenuId(null);
+    setContextMenu(null);
   }, [activeCanvasId]);
+
+  // Smooth enter/exit animation state for RMB context menu
+  useEffect(() => {
+    if (contextMenu) {
+      setRenderedContextMenu(contextMenu);
+      const raf = requestAnimationFrame(() => setCtxMenuVisible(true));
+      return () => cancelAnimationFrame(raf);
+    }
+    setCtxMenuVisible(false);
+    const timer = window.setTimeout(() => setRenderedContextMenu(null), 180);
+    return () => window.clearTimeout(timer);
+  }, [contextMenu]);
+
+  // Global fail-safe reset so RMB/MMB panning never sticks under fast flicks or focus loss
+  useEffect(() => {
+    const forceReleasePan = () => {
+      if (isPanningRef.current || panStartRef.current || rmbPendingRef.current) {
+        isPanningRef.current = false;
+        panStartRef.current = null;
+        setIsPanning(false);
+      }
+    };
+    window.addEventListener('mouseup', forceReleasePan);
+    window.addEventListener('pointerup', forceReleasePan);
+    window.addEventListener('pointercancel', forceReleasePan);
+    window.addEventListener('blur', forceReleasePan);
+    return () => {
+      window.removeEventListener('mouseup', forceReleasePan);
+      window.removeEventListener('pointerup', forceReleasePan);
+      window.removeEventListener('pointercancel', forceReleasePan);
+      window.removeEventListener('blur', forceReleasePan);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isPanning) return;
-    const handleMove = (e: PointerEvent) => {
+    const handleUp = () => {
+      isPanningRef.current = false;
+      setIsPanning(false);
+      panStartRef.current = null;
+    };
+    const handleMove = (e: PointerEvent | MouseEvent) => {
+      if (isPanning && e.buttons === 0) {
+        handleUp();
+        return;
+      }
       if (!panStartRef.current) return;
       const dx = e.clientX - panStartRef.current.clientX;
       const dy = e.clientY - panStartRef.current.clientY;
@@ -787,22 +865,21 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         })
       );
     };
-    const handleUp = () => {
-      isPanningRef.current = false;
-      setIsPanning(false);
-      panStartRef.current = null;
-    };
     const preventContextMenu = (e: MouseEvent) => {
       e.preventDefault();
     };
     window.addEventListener('pointermove', handleMove);
+    window.addEventListener('mousemove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('mouseup', handleUp);
     window.addEventListener('pointercancel', handleUp);
     window.addEventListener('blur', handleUp);
     window.addEventListener('contextmenu', preventContextMenu, true);
     return () => {
       window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('mousemove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('mouseup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
       window.removeEventListener('blur', handleUp);
       window.removeEventListener('contextmenu', preventContextMenu, true);
@@ -810,8 +887,23 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   }, [clampCamera, isPanning, onCameraChange]);
 
   useEffect(() => {
-    if (!draftWire) return;
+    if (!draftWire) {
+      draftWireCursorScreenRef.current = null;
+      return;
+    }
+    const isActive = true;
+    let rafId = 0;
+
+    const handleUp = () => {
+      draftWireCursorScreenRef.current = null;
+      setDraftWire(null);
+    };
     const handleMove = (e: PointerEvent) => {
+      if (e.buttons === 0) {
+        handleUp();
+        return;
+      }
+      draftWireCursorScreenRef.current = { clientX: e.clientX, clientY: e.clientY };
       if (!viewportRef.current) return;
       const rect = viewportRef.current.getBoundingClientRect();
       const worldX = (e.clientX - rect.left - cameraRef.current.x) / cameraRef.current.zoom;
@@ -820,26 +912,80 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         prev ? { ...prev, cursorWorldX: worldX, cursorWorldY: worldY } : null
       );
     };
-    const handleUp = () => {
-      setDraftWire(null);
+
+    const EDGE_PX = 50;
+    const MIN_SPEED = 4;
+    const MAX_SPEED = 10;
+    const tickEdgePan = () => {
+      if (!isActive) return;
+      const cur = draftWireCursorScreenRef.current;
+      const vp = viewportRef.current;
+      if (cur && vp) {
+        const rect = vp.getBoundingClientRect();
+        const distLeft = cur.clientX - rect.left;
+        const distRight = rect.right - cur.clientX;
+        const distTop = cur.clientY - rect.top;
+        const distBottom = rect.bottom - cur.clientY;
+        let panDx = 0;
+        let panDy = 0;
+        if (distLeft >= 0 && distLeft < EDGE_PX) {
+          const factor = (EDGE_PX - distLeft) / EDGE_PX;
+          panDx += MIN_SPEED + (MAX_SPEED - MIN_SPEED) * factor;
+        } else if (distRight >= 0 && distRight < EDGE_PX) {
+          const factor = (EDGE_PX - distRight) / EDGE_PX;
+          panDx -= MIN_SPEED + (MAX_SPEED - MIN_SPEED) * factor;
+        }
+        if (distTop >= 0 && distTop < EDGE_PX) {
+          const factor = (EDGE_PX - distTop) / EDGE_PX;
+          panDy += MIN_SPEED + (MAX_SPEED - MIN_SPEED) * factor;
+        } else if (distBottom >= 0 && distBottom < EDGE_PX) {
+          const factor = (EDGE_PX - distBottom) / EDGE_PX;
+          panDy -= MIN_SPEED + (MAX_SPEED - MIN_SPEED) * factor;
+        }
+        if (panDx !== 0 || panDy !== 0) {
+          const nextCam = clampCamera({
+            ...cameraRef.current,
+            x: Math.round(cameraRef.current.x + panDx),
+            y: Math.round(cameraRef.current.y + panDy),
+          });
+          if (nextCam.x !== cameraRef.current.x || nextCam.y !== cameraRef.current.y) {
+            cameraRef.current = nextCam;
+            onCameraChange(nextCam);
+            const worldX = (cur.clientX - rect.left - nextCam.x) / nextCam.zoom;
+            const worldY = (cur.clientY - rect.top - nextCam.y) / nextCam.zoom;
+            setDraftWire((prev) =>
+              prev ? { ...prev, cursorWorldX: worldX, cursorWorldY: worldY } : null
+            );
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tickEdgePan);
     };
+    rafId = window.requestAnimationFrame(tickEdgePan);
+
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
     window.addEventListener('mouseup', handleUp);
     window.addEventListener('pointercancel', handleUp);
     window.addEventListener('blur', handleUp);
     return () => {
+      window.cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
       window.removeEventListener('mouseup', handleUp);
       window.removeEventListener('pointercancel', handleUp);
       window.removeEventListener('blur', handleUp);
     };
-  }, [draftWire]);
+  }, [Boolean(draftWire), clampCamera, onCameraChange]);
 
   useEffect(() => {
     if (!groupDragState) return;
+    const handleUp = () => setGroupDragState(null);
     const handleMove = (e: PointerEvent) => {
+      if (e.buttons === 0) {
+        handleUp();
+        return;
+      }
       const dx = (e.clientX - groupDragState.startClientX) / cameraRef.current.zoom;
       const dy = (e.clientY - groupDragState.startClientY) / cameraRef.current.zoom;
       const cardPositions: Record<string, { x: number; y: number }> = {};
@@ -865,12 +1011,17 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         );
       }
     };
-    const handleUp = () => setGroupDragState(null);
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('mouseup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
   }, [groupDragState, onMoveBatch, onMoveCard, onUpdateTextSticker]);
 
@@ -899,10 +1050,14 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
       const hitCardIds: string[] = [];
       for (const c of cardsRef.current) {
-        const box = getCardPreviewBox(c.format, c.cardType);
+        const box = getCardPreviewBox(c.format, c.cardType, c.splitterConfig?.chunks);
         const h =
           box.height +
-          (c.cardType === 'audio' || c.cardType === 'filter' ? 42 : c.cardType === 'file' ? 86 : 114);
+          (c.cardType === 'audio' || c.cardType === 'filter' || c.cardType === 'prompt' || c.cardType === 'splitter'
+            ? 42
+            : c.cardType === 'file'
+              ? 86
+              : 114);
         if (c.x <= maxX && c.x + box.width >= minX && c.y <= maxY && c.y + h >= minY) {
           hitCardIds.push(c.id);
         }
@@ -967,9 +1122,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     const handleUp = () => setMarquee(null);
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
+    window.addEventListener('mouseup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('blur', handleUp);
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('blur', handleUp);
     };
   }, [marquee]);
 
@@ -995,19 +1156,115 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     const isEditableTarget = Boolean(
       targetEl?.closest('input, textarea, select, [contenteditable="true"]')
     );
-    if (
-      e.button === 1 ||
-      (e.button === 2 && !isEditableTarget) ||
-      (spacePressed && e.button === 0 && !isEditableTarget)
-    ) {
+    if (e.button === 2 && !isEditableTarget) {
+      e.stopPropagation();
+      const rect = viewportRef.current?.getBoundingClientRect();
+      const hitCardEl = targetEl?.closest('[data-card-id]') as HTMLElement | null;
+      const hitCardId = hitCardEl?.dataset.cardId ?? null;
+      rmbPendingRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        camX: cameraRef.current.x,
+        camY: cameraRef.current.y,
+        worldX: rect ? Math.round((e.clientX - rect.left - cameraRef.current.x) / cameraRef.current.zoom) : 0,
+        worldY: rect ? Math.round((e.clientY - rect.top - cameraRef.current.y) / cameraRef.current.zoom) : 0,
+        hitCardId,
+        startedPan: false,
+      };
+      const cleanupRmb = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('pointercancel', cleanupOnly);
+        window.removeEventListener('blur', cleanupOnly);
+      };
+      const cleanupOnly = () => {
+        cleanupRmb();
+        rmbPendingRef.current = null;
+        if (isPanningRef.current) {
+          isPanningRef.current = false;
+          panStartRef.current = null;
+          setIsPanning(false);
+        }
+      };
+      const onMove = (ev: PointerEvent) => {
+        if (ev.buttons === 0) {
+          cleanupOnly();
+          return;
+        }
+        const pending = rmbPendingRef.current;
+        if (!pending) return;
+        const dist = Math.hypot(ev.clientX - pending.clientX, ev.clientY - pending.clientY);
+        if (!pending.startedPan && dist >= 5) {
+          pending.startedPan = true;
+          setContextMenu(null);
+          setDraftWire(null);
+          if (animRafRef.current) {
+            cancelAnimationFrame(animRafRef.current);
+            animRafRef.current = null;
+          }
+          isPanningRef.current = true;
+          setIsPanning(true);
+          panStartRef.current = {
+            clientX: pending.clientX,
+            clientY: pending.clientY,
+            camX: pending.camX,
+            camY: pending.camY,
+          };
+        }
+      };
+      const onUp = (ev: PointerEvent | MouseEvent) => {
+        cleanupRmb();
+        const pending = rmbPendingRef.current;
+        rmbPendingRef.current = null;
+        if (!pending || pending.startedPan) return;
+        const vpRect = viewportRef.current?.getBoundingClientRect();
+        if (!vpRect) return;
+        setActiveConnMenuId(null);
+        setContextMenu({
+          screenX: Math.min(Math.max(8, ev.clientX - vpRect.left), Math.max(8, vpRect.width - 216)),
+          screenY: Math.min(Math.max(8, ev.clientY - vpRect.top), Math.max(8, vpRect.height - 130)),
+          worldX: pending.worldX,
+          worldY: pending.worldY,
+          hitCardId: pending.hitCardId,
+        });
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('pointercancel', cleanupOnly);
+      window.addEventListener('blur', cleanupOnly);
+      return;
+    }
+    if (e.button === 1 || (spacePressed && e.button === 0 && !isEditableTarget)) {
       if (e.button === 0) spaceDidPanRef.current = true;
+      setContextMenu(null);
       e.stopPropagation();
       startPan(e);
     }
   };
 
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-canvas-ctx-menu]')) return;
+      setContextMenu(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [contextMenu]);
+
   const handleBackgroundPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     setActiveConnMenuId(null);
+    setContextMenu(null);
     if (e.button === 0 && e.target === e.currentTarget && viewportRef.current) {
       e.preventDefault();
       const rect = viewportRef.current.getBoundingClientRect();
@@ -1038,6 +1295,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (isPanning || isPanningRef.current || panStartRef.current) return;
+    setContextMenu(null);
     if (!viewportRef.current) return;
     if (animRafRef.current) {
       cancelAnimationFrame(animRafRef.current);
@@ -1114,7 +1372,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     let maxY = -Infinity;
 
     for (const c of cards) {
-      const box = getCardPreviewBox(c.format, c.cardType);
+      const box = getCardPreviewBox(c.format, c.cardType, c.splitterConfig?.chunks);
       const totalH = box.height + 128;
       minX = Math.min(minX, c.x);
       minY = Math.min(minY, c.y);
@@ -1189,6 +1447,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
 
     const preset = e.dataTransfer.getData(NODE_PRESET_DRAG_MIME);
     if (
+      preset === 'prompt' ||
       preset === 'empty-video' ||
       preset === 'generator' ||
       preset === 'filter' ||
@@ -1237,6 +1496,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       }
     }
 
+    draftWireCursorScreenRef.current = { clientX, clientY };
     setDraftWire({
       fromCardId: cardId,
       fromCardIds,
@@ -1291,41 +1551,11 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
         );
         const pinType = draftWire.pinType;
         const defaultColor = getPinDefaultColor(pinType);
-        const sourceAudioCard = pinType === 'audio' ? cardMap.get(normalized.fromCardId) : undefined;
-        const srcCard = cardMap.get(normalized.fromCardId);
-        const splitterChunkLabel =
-          srcCard?.cardType === 'splitter' && normalized.fromPinId
-            ? srcCard.splitterConfig?.chunks.find((ch) => ch.id === normalized.fromPinId)?.label
-            : undefined;
-        const defaultLabel =
-          splitterChunkLabel
-            ? splitterChunkLabel
-            : srcCard?.cardType === 'style'
-              ? t.nodeLibrary.extraNodes.styleBadge
-              : srcCard?.cardType === 'subtitles'
-                ? t.nodeLibrary.extraNodes.subtitlesBadge
-                : srcCard?.cardType === 'trim'
-                  ? t.nodeLibrary.extraNodes.trimBadge
-                  : srcCard?.cardType === 'image-prep'
-                    ? t.nodeLibrary.extraNodes.imagePrepBadge
-                    : srcCard?.cardType === 'premiere-xml'
-                      ? t.nodeLibrary.extraNodes.xmlBadge
-                      : srcCard?.cardType === 'ducking'
-                        ? t.nodeLibrary.extraNodes.duckingBadge
-                        : pinType === 'audio'
-                          ? sourceAudioCard?.customName?.trim() ||
-                            audioLabelMap.get(normalized.fromCardId) ||
-                            t.canvas.defaultWireLabels.audio
-                          : pinType === 'image'
-                            ? t.canvas.defaultWireLabels.image
-                            : pinType === 'data'
-                              ? t.canvas.defaultWireLabels.data
-                              : t.canvas.defaultWireLabels.exec;
 
         onAddConnection({
           ...normalized,
           color: defaultColor,
-          label: defaultLabel,
+          label: '',
           pinType,
         });
       }
@@ -1601,6 +1831,22 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       ref={viewportRef}
       onPointerDownCapture={handlePointerDownCapture}
       onPointerDown={handleBackgroundPointerDown}
+      onMouseMove={(e) => {
+        if (isPanning && e.buttons === 0) {
+          isPanningRef.current = false;
+          panStartRef.current = null;
+          setIsPanning(false);
+          return;
+        }
+      }}
+      onPointerMove={(e) => {
+        if (isPanning && e.buttons === 0) {
+          isPanningRef.current = false;
+          panStartRef.current = null;
+          setIsPanning(false);
+          return;
+        }
+      }}
       onWheel={handleWheel}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1772,7 +2018,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 }
               : undefined;
             const audioMeta = linkedAudioByCardId.get(card.id);
-            const box = getCardPreviewBox(card.format, card.cardType);
+            const box = getCardPreviewBox(card.format, card.cardType, card.splitterConfig?.chunks);
             const totalH = box.height + 128;
             const isInViewport =
               card.x + box.width >= worldMinX &&
@@ -1780,6 +2026,8 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               card.y + totalH >= worldMinY &&
               card.y <= worldMaxY;
 
+            const promptLinks =
+              card.cardType === 'prompt' ? getPromptNodeLinks(card.id, cards, connections) : undefined;
             const seqInputs =
               card.cardType === 'sequence' ? getSequenceInputs(card.id, cards, connections) : null;
             const seqSlotCount =
@@ -1894,7 +2142,8 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 sequenceSlotCount={seqSlotCount}
                 sequenceConnectedScenes={seqInputs?.scenes ?? []}
                 sequenceGlobalAudioCount={seqInputs?.globalAudios.length ?? 0}
-                sequenceChainProgress={sequenceChainProgressById?.[card.id] ?? null}
+                promptLinks={promptLinks}
+                promptProgress={promptProgressById?.[card.id] ?? null}
                 duckingVoiceCard={duckInputs?.voiceCard}
                 duckingMusicCard={duckInputs?.musicCard}
                 splitterLinkedFileText={splitterLinkedFileText}
@@ -1905,6 +2154,10 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 imagePrepInputCard={imagePrepInputCard}
                 xmlMediaCard={xmlInputs?.mediaCard}
                 xmlScriptCard={xmlInputs?.scriptCard}
+                onUpdatePromptConfig={onUpdatePromptConfig}
+                onRunPromptGeneration={onRunPromptGeneration}
+                onCancelPromptGeneration={onCancelPromptGeneration}
+                onUpdateFileContent={onUpdateFileContent}
                 onUpdateSequenceConfig={onUpdateSequenceConfig}
                 onUpdateStyleConfig={onUpdateStyleConfig}
                 onUpdateSplitterConfig={onUpdateSplitterConfig}
@@ -1917,8 +2170,6 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 onUpdatePremiereXmlConfig={onUpdatePremiereXmlConfig}
                 onGeneratePremiereXml={onGeneratePremiereXml}
                 onRenderSequence={onRenderSequence}
-                onGenerateChain={onGenerateChain}
-                onCancelChain={onCancelChain}
                 onStartConnection={handleStartConnection}
                 onCompleteConnection={handleCompleteConnection}
               />
@@ -1953,7 +2204,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
               top: `${activeConnObj.bezier.midY + 18}px`,
               transform: 'translateX(-50%)',
             }}
-            className="pointer-events-auto z-40 w-64 rounded-[14px] border border-white/[0.14] bg-[#141419]/92 p-3 shadow-2xl backdrop-blur-xl space-y-2.5"
+            className="crods-glass pointer-events-auto z-40 w-64 rounded-[14px] border border-white/10 bg-[#121215]/75 p-3 shadow-2xl backdrop-blur-md space-y-2.5"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -2085,6 +2336,100 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
           />
         )}
 
+      {/* Dark Glass Floating RMB Context Menu (animated fade+scale on open & close) */}
+      {renderedContextMenu && (() => {
+        const totalSelected = selectedCardIds.size + selectedStickerIds.size;
+        const isBulk = totalSelected >= 2;
+        const hitCard = renderedContextMenu.hitCardId ? cardMap.get(renderedContextMenu.hitCardId) : undefined;
+        return (
+          <div
+            data-canvas-ctx-menu="true"
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            style={{
+              left: `${renderedContextMenu.screenX}px`,
+              top: `${renderedContextMenu.screenY}px`,
+            }}
+            className={`crods-glass crods-ctx-menu absolute z-50 min-w-[204px] rounded-xl border border-white/10 bg-[#121215]/75 p-1.5 shadow-2xl backdrop-blur-md ${
+              ctxMenuVisible ? 'crods-ctx-menu-open' : 'crods-ctx-menu-closed'
+            }`}
+          >
+            {isBulk ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onGroupSelectedCards?.(
+                      Array.from(selectedCardIds),
+                      Array.from(selectedStickerIds)
+                    );
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-blue-200 transition-colors hover:bg-blue-500/20"
+                >
+                  <Frame className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+                  <span className="truncate">{t.canvas.ctxGroupSelected(totalSelected)}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const pickedCards = cardsRef.current.filter((c) => selectedCardIds.has(c.id));
+                    const pickedStickers = stickersRef.current.filter((s) =>
+                      selectedStickerIds.has(s.id)
+                    );
+                    if (onRequestBulkDelete) {
+                      onRequestBulkDelete(pickedCards, pickedStickers);
+                    }
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{t.canvas.ctxDeleteSelected(totalSelected)}</span>
+                </button>
+              </>
+            ) : hitCard ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onRequestDeleteCard(hitCard);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t.canvas.ctxDeleteNode}</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAddTextSticker(renderedContextMenu.worldX, renderedContextMenu.worldY);
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] hover:text-white"
+                >
+                  <Type className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span className="truncate">{t.canvas.ctxAddText}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onAddGroupFrame(renderedContextMenu.worldX, renderedContextMenu.worldY);
+                    setContextMenu(null);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium text-zinc-200 transition-colors hover:bg-white/[0.08] hover:text-white"
+                >
+                  <Frame className="h-3.5 w-3.5 shrink-0 text-blue-400" />
+                  <span className="truncate">{t.canvas.ctxCreateGroup}</span>
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
+
       {viewportSize.width - leftSafeInsetPx - rightSafeInsetPx >= 520 && (
         <div
           style={{
@@ -2100,7 +2445,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       {/* Zoom & Center All HUD */}
       <div
         style={{ right: `${rightSafeInsetPx + 16}px` }}
-        className="absolute bottom-3.5 z-20 flex max-w-[calc(100%-32px)] items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#121216]/90 p-1 shadow-xl backdrop-blur-xl transition-[right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] select-none"
+        className="crods-glass absolute bottom-3.5 z-20 flex max-w-[calc(100%-32px)] items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/10 bg-[#121215]/75 p-1 shadow-2xl backdrop-blur-md transition-[right] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] select-none"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <button

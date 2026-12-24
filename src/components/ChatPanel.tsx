@@ -611,7 +611,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={(e) => void handleDrop(e)}
-      className="chat-font relative flex h-full w-full flex-col bg-[#0B0B0D] text-[#F4F4F5] select-none"
+      className="chat-font crods-glass relative flex h-full w-full flex-col bg-[#121215]/75 text-[#F4F4F5] backdrop-blur-md select-none"
     >
       {/* Airy Ultra-Minimal Header (borderless controls, hairline bottom divider) */}
       <header className="shrink-0 border-b border-white/[0.06] px-3 min-[1200px]:px-4 pt-3 pb-2 space-y-1.5">

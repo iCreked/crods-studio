@@ -37,35 +37,60 @@
   background: rgba(255, 255, 255, 0.22);
 }
 
-/* Refined monochrome-silver pulsing contour for cards currently generating/rendering */
-@keyframes pulse-silver-contour {
+/* Prominent animated luminous perimeter border for cards currently generating/rendering */
+@property --glow-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes crods-render-spin {
+  to {
+    --glow-angle: 360deg;
+  }
+}
+
+@keyframes pulse-rendering-contour {
   0%,
   100% {
     box-shadow:
-      0 0 0 1px rgba(226, 232, 240, 0.16),
-      0 0 18px rgba(226, 232, 240, 0.05),
-      0 18px 46px rgba(0, 0, 0, 0.72);
+      0 0 0 2px rgba(56, 189, 248, 0.72),
+      0 0 22px rgba(56, 189, 248, 0.38),
+      0 18px 46px rgba(0, 0, 0, 0.75);
   }
   50% {
     box-shadow:
-      0 0 0 1px rgba(226, 232, 240, 0.42),
-      0 0 26px rgba(226, 232, 240, 0.11),
-      0 18px 46px rgba(0, 0, 0, 0.72);
+      0 0 0 3px rgba(125, 211, 252, 0.96),
+      0 0 36px rgba(59, 130, 246, 0.62),
+      0 18px 46px rgba(0, 0, 0, 0.75);
   }
 }
 
 .rendering-glow-border {
   position: relative;
-  border-radius: 14px;
-  animation: pulse-silver-contour 2.2s ease-in-out infinite;
+  border-radius: 15px;
+  padding: 2px;
+  background: conic-gradient(
+    from var(--glow-angle),
+    rgba(56, 189, 248, 0.25) 0deg,
+    #38bdf8 90deg,
+    #818cf8 180deg,
+    #38bdf8 270deg,
+    rgba(56, 189, 248, 0.25) 360deg
+  );
+  animation:
+    crods-render-spin 2.2s linear infinite,
+    pulse-rendering-contour 1.6s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .rendering-glow-border {
     animation: none;
+    background: rgba(56, 189, 248, 0.75);
     box-shadow:
-      0 0 0 1px rgba(226, 232, 240, 0.3),
-      0 18px 46px rgba(0, 0, 0, 0.72);
+      0 0 0 2px rgba(56, 189, 248, 0.75),
+      0 0 20px rgba(56, 189, 248, 0.35),
+      0 18px 46px rgba(0, 0, 0, 0.75);
   }
 }
 
@@ -221,3 +246,69 @@ input[type="number"] {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+/* Reusable translucent glass surfaces */
+.crods-glass {
+  background-color: rgba(18, 18, 21, 0.75);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.crods-glass-header {
+  background-color: rgba(18, 18, 21, 0.72);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Smooth fade + scale animation for floating context menus */
+.crods-ctx-menu {
+  transform-origin: top left;
+  transition:
+    opacity 170ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 170ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.crods-ctx-menu-open {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+.crods-ctx-menu-closed {
+  opacity: 0;
+  transform: scale(0.96) translateY(-4px);
+  pointer-events: none;
+}
+
+/* Maximum performance mode (.perf-mode on <body>) for low-end PCs */
+body.perf-mode,
+body.perf-mode * {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+  transition-duration: 0ms !important;
+  transition-delay: 0ms !important;
+  animation: none !important;
+}
+
+body.perf-mode .crods-glass,
+body.perf-mode .crods-glass-header,
+body.perf-mode [class*="backdrop-blur"] {
+  background-color: #121215 !important;
+}
+
+body.perf-mode [data-modal-backdrop="true"] {
+  background-color: rgba(0, 0, 0, 0.85) !important;
+}
+
+body.perf-mode .rendering-glow-border {
+  background: #38bdf8 !important;
+  animation: none !important;
+}
+
+body.perf-mode .chat-shimmer-text {
+  background: none !important;
+  color: #d4d4d8 !important;
+}
+

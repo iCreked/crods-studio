@@ -47,6 +47,7 @@ import {
   getInheritedAssets,
   getPinDefaultColor,
   getPremiereXmlInputs,
+  getPromptNodeLinks,
   getSequenceInputs,
   getSplitterInputAudio,
   migrateLegacyAudioBindingsToWires,
@@ -59,6 +60,7 @@ import {
   DEFAULT_GENERATOR_CONFIG,
   DEFAULT_IMAGE_PREP_CONFIG,
   DEFAULT_PREMIERE_XML_CONFIG,
+  DEFAULT_PROMPT_CONFIG,
   DEFAULT_SEQUENCE_CONFIG,
   DEFAULT_SPLITTER_CONFIG,
   DEFAULT_STYLE_CONFIG,
@@ -86,6 +88,7 @@ import type {
   InheritanceFilterConfig,
   PersistedStudioState,
   PremiereXmlConfig,
+  PromptNodeConfig,
   SceneAudioTrackPlacement,
   SceneFormat,
   ScriptSplitterConfig,
@@ -414,7 +417,7 @@ export default function App() {
   const [isLibraryOpen, setIsLibraryOpen] = useState<boolean>(false);
   const [quickStartOpen, setQuickStartOpen] = useState<boolean>(false);
   const [favoriteNodePresets, setFavoriteNodePresets] = useState<string[]>([]);
-  const [sequenceChainProgressById, setSequenceChainProgressById] = useState<
+  const [promptProgressById, setPromptProgressById] = useState<
     Record<string, { current: number; total: number }>
   >({});
   const [splittingAudioCardIds, setSplittingAudioCardIds] = useState<Record<string, boolean>>({});
@@ -429,7 +432,7 @@ export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const renderControllersRef = useRef<Record<string, AbortController>>({});
-  const chainAbortControllersRef = useRef<Record<string, AbortController>>({});
+  const promptAbortControllersRef = useRef<Record<string, AbortController>>({});
   const cameraAnimRef = useRef<number | null>(null);
   const hasHydratedBackendRef = useRef<boolean>(false);
   const allowServerSaveRef = useRef<boolean>(false);
@@ -732,6 +735,11 @@ export default function App() {
       cancelled = true;
     };
   }, [applyHydratedState, showToast]);
+
+  // Sync global performance mode class on <body> with Settings toggle
+  useEffect(() => {
+    document.body.classList.toggle('perf-mode', settings.uiEffectsEnabled === false);
+  }, [settings.uiEffectsEnabled]);
 
   // Auto-save state to server data/studio_state.json (400ms debounce, atomic write)
   // and mirror to localStorage as backup. NEVER writes before initial hydration completes.
@@ -1436,7 +1444,7 @@ export default function App() {
       }));
 
       const expectsFile = isGeneratorTarget
-        ? generatorMode === 'image' || generatorMode === 'markdown'
+        ? generatorMode === 'image' || generatorMode === 'markdown' || generatorMode === 'txt'
         : modelMeta.kind === 'image' ||
           /\b(xml|premiere|srt|json|md|markdown|rough cut|нарезк|субтитр)\b/i.test(prompt) ||
           (activeTarget?.cardType === 'file' && modelMeta.kind === 'text');
@@ -1481,6 +1489,7 @@ export default function App() {
               : prompt.slice(0, 34) || currT.toasts.newCardFallback),
         ...(isGeneratorTarget && generatorMode === 'image' ? { fileExt: 'png' } : {}),
         ...(isGeneratorTarget && generatorMode === 'markdown' ? { fileExt: 'md' } : {}),
+        ...(isGeneratorTarget && generatorMode === 'txt' ? { fileExt: 'txt' } : {}),
         summary: currT.toasts.generatingShort,
         version: nextVersion,
         format: targetFormat,
@@ -1747,7 +1756,14 @@ export default function App() {
                 }
               : isGeneratorTarget && generatorMode === 'markdown'
                 ? { outputMode: 'markdown', outputName: generatorOutputName || undefined }
-                : {}),
+                : isGeneratorTarget && generatorMode === 'txt'
+                  ? {
+                      outputMode: 'txt',
+                      outputName: generatorOutputName || undefined,
+                      useStudioArchitecture:
+                        activeTarget?.generatorConfig?.useStudioArchitecture !== false,
+                    }
+                  : {}),
             currentCode:
               activeTarget?.cardType === 'video' && activeTarget.videoSourceType !== 'media-video'
                 ? activeTarget.code
@@ -3115,38 +3131,39 @@ export default function App() {
     [cards, connections, executeRenderSequence, showToast]
   );
 
-  const handleCancelChain = useCallback(
-    (seqCardId: string) => {
-      const controller = chainAbortControllersRef.current[seqCardId];
+  const handleCancelPromptGeneration = useCallback(
+    (promptCardId: string) => {
+      const controller = promptAbortControllersRef.current[promptCardId];
       if (controller) {
         controller.abort();
-        delete chainAbortControllersRef.current[seqCardId];
+        delete promptAbortControllersRef.current[promptCardId];
       }
-      setSequenceChainProgressById((prev) => {
-        if (!prev[seqCardId]) return prev;
+      setPromptProgressById((prev) => {
+        if (!prev[promptCardId]) return prev;
         const next = { ...prev };
-        delete next[seqCardId];
+        delete next[promptCardId];
         return next;
       });
-      showToast(activeLang === 'ru' ? 'Генерация цепочки остановлена.' : 'Chain generation stopped.');
+      showToast(activeLang === 'ru' ? 'Генерация остановлена.' : 'Generation stopped.');
     },
     [activeLang, showToast]
   );
 
-  const handleGenerateChain = useCallback(
-    async (seqCard: CanvasCard) => {
-      if (chainAbortControllersRef.current[seqCard.id]) return;
+  const handleRunPromptGeneration = useCallback(
+    async (promptCard: CanvasCard) => {
+      if (promptAbortControllersRef.current[promptCard.id]) return;
       const currT = tRef.current;
-      const seqInputs = getSequenceInputs(seqCard.id, cards, connections);
-      const emptyScenes = seqInputs.scenes
-        .map((entry) => entry.card)
-        .filter((sc) => sc.cardType === 'video' && !sc.code && !sc.mediaUrl);
+      const promptCfg = promptCard.promptConfig ?? DEFAULT_PROMPT_CONFIG;
+      const links = getPromptNodeLinks(promptCard.id, cards, connections);
+      const targetScenes = links.targetScenes.filter(
+        (sc) => sc.cardType === 'video' && sc.videoSourceType !== 'media-video'
+      );
 
-      if (emptyScenes.length === 0) {
+      if (targetScenes.length === 0) {
         showToast(
           activeLang === 'ru'
-            ? 'Нет пустых видео-нод, подключённых в Then 0, Then 1...'
-            : 'No empty video nodes wired into Then 0, Then 1...'
+            ? 'Подключите видео-сцены к выходу ноды Prompt.'
+            : 'Connect video scene nodes to the Prompt node output.'
         );
         return;
       }
@@ -3195,336 +3212,535 @@ export default function App() {
       }
 
       const controller = new AbortController();
-      chainAbortControllersRef.current[seqCard.id] = controller;
+      promptAbortControllersRef.current[promptCard.id] = controller;
       const cardsSnapshot = cards;
       const connectionsSnapshot = connections;
       const audioLabelMap = buildAudioLabelMap(cardsSnapshot);
       const enabledRules = workspaceRules
         .filter((r) => r.enabled)
         .map((r) => ({ name: r.name, content: r.content }));
-      const total = emptyScenes.length;
+      const total = targetScenes.length;
+      const basePromptText = promptCfg.promptText.trim();
+      const mode = promptCfg.mode === 'parallel' ? 'parallel' : 'sequential';
+      const startedAt = Date.now();
+      const targetChatId = activeChatId;
+      const progressMsgId = `prompt-log-${promptCard.id}-${startedAt}`;
       let completedCount = 0;
+      let failedCount = 0;
+      let accumulatedCostRub = 0;
+      const sceneLines: string[] = [];
+      const priorSceneSummaries: Array<{ title: string; summary: string }> = [];
 
-      try {
-        for (let i = 0; i < emptyScenes.length; i++) {
-          if (controller.signal.aborted) break;
-          const scene = emptyScenes[i];
-          setSequenceChainProgressById((prev) => ({
-            ...prev,
-            [seqCard.id]: { current: i + 1, total },
-          }));
+      const formatElapsed = () => `${Math.max(0, (Date.now() - startedAt) / 1000).toFixed(1)}s`;
+      const buildProgressText = (currentIdx: number, statusLine?: string) => {
+        const header =
+          activeLang === 'ru'
+            ? `Prompt (${mode === 'parallel' ? 'параллельно' : 'по цепочке'}) · Сцена ${Math.min(currentIdx, total)}/${total} · ${modelMeta.label} · ${formatElapsed()} · ${accumulatedCostRub.toFixed(2)} ₽`
+            : `Prompt (${mode === 'parallel' ? 'parallel' : 'sequential'}) · Scene ${Math.min(currentIdx, total)}/${total} · ${modelMeta.label} · ${formatElapsed()} · ${accumulatedCostRub.toFixed(2)} ₽`;
+        const lines = [header, ...sceneLines];
+        if (statusLine) lines.push(statusLine);
+        return lines.join('\n');
+      };
 
-          const inherited = getInheritedAssets(scene.id, cardsSnapshot, connectionsSnapshot);
-          const linkedAudioPayload = inherited.audios.map((a) => ({
-            id: a.id,
-            label: audioLabelMap.get(a.id),
-            customName: a.customName,
-            title: a.title,
-            fileName: a.fileName,
-            modelId: a.modelId,
-            audioUrl: a.audioUrl,
-            workspaceRelPath: a.workspaceRelPath,
-            durationSec: a.durationSec,
-            voiceLabel: a.voiceLabel,
-            audioText: a.audioText,
-          }));
-          const linkedImagesPayload = inherited.images.map((img) => ({
-            id: img.id,
-            title: img.title,
-            fileName: img.fileName,
-            workspaceRelPath: img.workspaceRelPath,
-            diskPath: img.diskPath,
-            previewImageUrl: img.previewImageUrl,
-            ...(inherited.imagePreps[img.id] ? { imagePrep: inherited.imagePreps[img.id] } : {}),
-          }));
-          const linkedFilesPayload = inherited.files.map((file) => ({
-            id: file.id,
-            title: file.title,
-            fileName: file.fileName,
-            fileExt: file.fileExt,
-            workspaceRelPath: file.workspaceRelPath,
-            fileContent: file.fileContent,
-          }));
-          const linkedVideoRefsPayload = inherited.videoRefs.map((ref) => ({
-            id: ref.id,
-            title: ref.title,
-            version: ref.version,
-            format: ref.format,
-            workspaceRelPath: ref.workspaceRelPath,
-          }));
+      const progressMessage: ChatMessage = {
+        id: progressMsgId,
+        role: 'assistant',
+        text: buildProgressText(
+          0,
+          activeLang === 'ru' ? 'Подготовка генерации...' : 'Preparing generation...'
+        ),
+        timestamp: formatTime(),
+        status: 'generating',
+        modelLabel: modelMeta.label,
+      };
 
-          const chunkText = inherited.scriptChunks
-            .map((ch) => ch.text.trim())
-            .filter(Boolean)
+      setChatSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetChatId ? { ...s, messages: [...s.messages, progressMessage] } : s
+        )
+      );
+
+      const updateChatProgress = (
+        currentIdx: number,
+        status: ChatMessage['status'],
+        statusLine?: string,
+        finalCost?: number
+      ) => {
+        setChatSessions((prev) =>
+          prev.map((s) =>
+            s.id === targetChatId
+              ? {
+                  ...s,
+                  messages: s.messages.map((m) =>
+                    m.id === progressMsgId
+                      ? {
+                          ...m,
+                          status,
+                          text: buildProgressText(currentIdx, statusLine),
+                          ...(finalCost !== undefined ? { costRub: finalCost } : {}),
+                        }
+                      : m
+                  ),
+                }
+              : s
+          )
+        );
+      };
+
+      // Also include any assets wired directly into the Prompt node itself
+      const promptInherited = getInheritedAssets(promptCard.id, cardsSnapshot, connectionsSnapshot);
+
+      const generateOneScene = async (i: number): Promise<CanvasCard | null> => {
+        if (controller.signal.aborted) return null;
+        const scene = targetScenes[i];
+        const inherited = getInheritedAssets(scene.id, cardsSnapshot, connectionsSnapshot);
+        const mergedAudioMap = new Map<string, CanvasCard>();
+        for (const a of [...promptInherited.audios, ...inherited.audios]) mergedAudioMap.set(a.id, a);
+        const mergedImageMap = new Map<string, CanvasCard>();
+        for (const img of [...promptInherited.images, ...inherited.images]) mergedImageMap.set(img.id, img);
+        const mergedFileMap = new Map<string, CanvasCard>();
+        for (const f of [...promptInherited.files, ...inherited.files]) mergedFileMap.set(f.id, f);
+        const mergedVideoRefMap = new Map<string, CanvasCard>();
+        for (const r of [...promptInherited.videoRefs, ...inherited.videoRefs]) mergedVideoRefMap.set(r.id, r);
+
+        const linkedAudioPayload = Array.from(mergedAudioMap.values()).map((a) => ({
+          id: a.id,
+          label: audioLabelMap.get(a.id),
+          customName: a.customName,
+          title: a.title,
+          fileName: a.fileName,
+          modelId: a.modelId,
+          audioUrl: a.audioUrl,
+          workspaceRelPath: a.workspaceRelPath,
+          durationSec: a.durationSec,
+          voiceLabel: a.voiceLabel,
+          audioText: a.audioText,
+        }));
+        const imagePreps = { ...promptInherited.imagePreps, ...inherited.imagePreps };
+        const linkedImagesPayload = Array.from(mergedImageMap.values()).map((img) => ({
+          id: img.id,
+          title: img.title,
+          fileName: img.fileName,
+          workspaceRelPath: img.workspaceRelPath,
+          diskPath: img.diskPath,
+          previewImageUrl: img.previewImageUrl,
+          ...(imagePreps[img.id] ? { imagePrep: imagePreps[img.id] } : {}),
+        }));
+        const linkedFilesPayload = Array.from(mergedFileMap.values()).map((file) => ({
+          id: file.id,
+          title: file.title,
+          fileName: file.fileName,
+          fileExt: file.fileExt,
+          workspaceRelPath: file.workspaceRelPath,
+          fileContent: file.fileContent,
+        }));
+        const linkedVideoRefsPayload = Array.from(mergedVideoRefMap.values()).map((ref) => ({
+          id: ref.id,
+          title: ref.title,
+          version: ref.version,
+          format: ref.format,
+          workspaceRelPath: ref.workspaceRelPath,
+        }));
+
+        const scriptChunks =
+          inherited.scriptChunks.length > 0 ? inherited.scriptChunks : promptInherited.scriptChunks;
+        const chunkText = scriptChunks
+          .map((ch) => ch.text.trim())
+          .filter(Boolean)
+          .join('\n');
+
+        const promptParts: string[] = [];
+        if (basePromptText) {
+          promptParts.push(
+            activeLang === 'ru'
+              ? `Общая режиссёрская задача:\n${basePromptText}`
+              : `Overall director brief:\n${basePromptText}`
+          );
+        }
+        if (mode === 'sequential' && priorSceneSummaries.length > 0) {
+          const prevCtx = priorSceneSummaries
+            .slice(-3)
+            .map((p, idx) => `- ${idx + 1}. ${p.title}: ${p.summary}`)
             .join('\n');
-          const scenePrompt = chunkText
-            ? activeLang === 'ru'
-              ? `Создай выразительную анимированную сцену #${i + 1} по следующему фрагменту сценария:\n${chunkText}`
+          promptParts.push(
+            activeLang === 'ru'
+              ? `Контекст предыдущих сцен (сохраняй единый визуальный стиль и плавное продолжение):\n${prevCtx}`
+              : `Previous scene context (maintain visual continuity):\n${prevCtx}`
+          );
+        }
+        if (chunkText) {
+          promptParts.push(
+            activeLang === 'ru'
+              ? `Создай выразительную анимированную сцену #${i + 1} по фрагменту сценария:\n${chunkText}`
               : `Create an expressive animated scene #${i + 1} for this script chunk:\n${chunkText}`
-            : activeLang === 'ru'
+          );
+        } else {
+          promptParts.push(
+            activeLang === 'ru'
               ? `Создай анимированную сцену #${i + 1}: ${scene.title || `Сцена ${i + 1}`}`
-              : `Create animated scene #${i + 1}: ${scene.title || `Scene ${i + 1}`}`;
+              : `Create animated scene #${i + 1}: ${scene.title || `Scene ${i + 1}`}`
+          );
+        }
+        const scenePrompt = promptParts.join('\n\n');
 
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === scene.id
+              ? {
+                  ...c,
+                  status: 'rendering',
+                  errorMessage: undefined,
+                  progressPercent: 1,
+                  progressStage: `${i + 1}/${total} · ${currT.cards.generatingStage}`,
+                  modelId: modelMeta.id,
+                  modelLabel: modelMeta.label,
+                }
+              : c
+          )
+        );
+
+        try {
+          const response = await fetch('/api/generate', {
+            method: 'POST',
+            signal: controller.signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: scenePrompt,
+              modelId: modelMeta.id,
+              modelKind: modelMeta.kind,
+              format: scene.format,
+              attachments: [],
+              linkedAudio: linkedAudioPayload.length > 0 ? linkedAudioPayload : undefined,
+              linkedImages: linkedImagesPayload.length > 0 ? linkedImagesPayload : undefined,
+              linkedFiles: linkedFilesPayload.length > 0 ? linkedFilesPayload : undefined,
+              linkedVideoRefs:
+                linkedVideoRefsPayload.length > 0 ? linkedVideoRefsPayload : undefined,
+              styleVariables: inherited.styleConfig || promptInherited.styleConfig || undefined,
+              subtitlesStyle: inherited.subtitlesConfig || promptInherited.subtitlesConfig || undefined,
+              videoTrim: inherited.videoTrim
+                ? {
+                    startSec: inherited.videoTrim.startSec,
+                    endSec: inherited.videoTrim.endSec,
+                    speed: inherited.videoTrim.speed,
+                    mute: inherited.videoTrim.mute,
+                  }
+                : undefined,
+              scriptChunks:
+                scriptChunks.length > 0
+                  ? scriptChunks.map((ch) => ({
+                      id: ch.id,
+                      label: ch.label,
+                      timecode: ch.timecode,
+                      text: ch.text,
+                      ...(typeof ch.targetDurationSec === 'number' &&
+                      Number.isFinite(ch.targetDurationSec) &&
+                      ch.targetDurationSec > 0
+                        ? { targetDurationSec: ch.targetDurationSec }
+                        : {}),
+                    }))
+                  : undefined,
+              workspaceFolderPath: workspaceFolderPath || undefined,
+              workspaceRules: enabledRules,
+              history: [],
+              apiKey: targetApiKey,
+              apiBaseUrl: targetApiBaseUrl,
+            }),
+          });
+
+          type ChainDonePayload = {
+            result?: {
+              cardType: 'video';
+              videoSourceType: 'scene' | 'media-video';
+              title: string;
+              summary: string;
+              runtime?: 'html-gsap' | 'react-motion';
+              code?: string;
+              mediaUrl?: string;
+              durationSec?: number;
+              audioTracks?: SceneAudioTrackPlacement[];
+            };
+            usage?: TokenUsage;
+            error?: string;
+          };
+
+          let payload: ChainDonePayload | null = null;
+          const respType = (response.headers.get('content-type') || '').toLowerCase();
+
+          if (respType.includes('text/event-stream') && response.body) {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let sseBuffer = '';
+
+            const processBlock = (block: string) => {
+              const lines = block.split(/\r?\n/);
+              let eventName = 'message';
+              const dataLines: string[] = [];
+              for (const line of lines) {
+                if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+              }
+              if (dataLines.length === 0) return;
+              const parsed = JSON.parse(dataLines.join('\n')) as ChainDonePayload & {
+                telemetry?: GenerationTelemetry;
+                partialCode?: string;
+              };
+              if (eventName === 'progress') {
+                if (
+                  parsed.telemetry?.progressPercent !== undefined ||
+                  parsed.telemetry?.stage ||
+                  parsed.partialCode
+                ) {
+                  setCards((prev) =>
+                    prev.map((c) =>
+                      c.id === scene.id
+                        ? {
+                            ...c,
+                            progressPercent: parsed.telemetry?.progressPercent ?? c.progressPercent,
+                            progressStage: parsed.telemetry?.stage
+                              ? `${i + 1}/${total} · ${parsed.telemetry.stage}`
+                              : c.progressStage,
+                            code:
+                              parsed.partialCode && parsed.partialCode !== c.code
+                                ? parsed.partialCode
+                                : c.code,
+                          }
+                        : c
+                    )
+                  );
+                }
+              } else if (eventName === 'done') {
+                payload = parsed;
+              } else if (eventName === 'error') {
+                throw new Error(parsed.error || currT.toasts.generationErrorFallback);
+              }
+            };
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              sseBuffer += decoder.decode(value, { stream: true });
+              const blocks = sseBuffer.split(/\r?\n\r?\n/);
+              sseBuffer = blocks.pop() ?? '';
+              for (const block of blocks) {
+                if (block.trim()) processBlock(block);
+              }
+            }
+            if (sseBuffer.trim()) processBlock(sseBuffer);
+          } else {
+            payload = (await response.json()) as ChainDonePayload;
+          }
+
+          if (!response.ok || !payload?.result) {
+            throw new Error(payload?.error || currT.toasts.generationErrorFallback);
+          }
+
+          const res = payload.result;
+          const usage: TokenUsage = payload.usage ?? {
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+          };
+          const costRub = calculateCostRub(usage, modelMeta.pricing);
+          accumulatedCostRub += costRub;
+
+          let savedMeta: { relPath: string; diskPath?: string } | undefined;
+          if (res.videoSourceType === 'scene' && res.code) {
+            const sceneFileName = `${sanitizeBaseName(res.title, `scene_${i + 1}`)}_v1.html`;
+            savedMeta = await saveFileToWorkspace(sceneFileName, res.code, { subDir: 'output' });
+          }
+
+          const maxLinkedAudioDur = linkedAudioPayload.reduce((acc, a) => {
+            const d = Number(a.durationSec);
+            return Number.isFinite(d) && d > acc ? d : acc;
+          }, 0);
+          const splitterTargetDur = scriptChunks.reduce<number | null>((best, ch) => {
+            const d = Number(ch.targetDurationSec);
+            if (!Number.isFinite(d) || d <= 0) return best;
+            const clamped = Math.min(120, Math.max(1, d));
+            return best === null || clamped > best ? clamped : best;
+          }, null);
+          const serverDur =
+            typeof res.durationSec === 'number' &&
+            Number.isFinite(res.durationSec) &&
+            res.durationSec > 0
+              ? Math.min(120, Math.max(1, res.durationSec))
+              : null;
+          const resolvedDurationSec =
+            (maxLinkedAudioDur > 0 ? Math.min(120, Math.ceil(maxLinkedAudioDur)) : null) ??
+            splitterTargetDur ??
+            serverDur ??
+            (res.code ? estimateSceneDurationSec(res.code) : 6);
+
+          const updatedScene: CanvasCard = {
+            ...scene,
+            cardType: 'video',
+            videoSourceType: res.videoSourceType || 'scene',
+            title: res.title || scene.title,
+            summary: res.summary || scene.summary,
+            runtime: res.runtime ?? scene.runtime,
+            code: res.code ?? scene.code,
+            mediaUrl: res.mediaUrl ?? scene.mediaUrl,
+            durationSec: resolvedDurationSec,
+            audioTracks:
+              Array.isArray(res.audioTracks) && res.audioTracks.length > 0
+                ? res.audioTracks
+                : scene.audioTracks,
+            workspaceRelPath: savedMeta?.relPath ?? scene.workspaceRelPath,
+            diskPath: savedMeta?.diskPath ?? scene.diskPath,
+            status: 'ready',
+            progressPercent: 100,
+            progressStage: undefined,
+            errorMessage: undefined,
+            costRub,
+            usage,
+          };
+
+          setCards((prev) => prev.map((c) => (c.id === scene.id ? updatedScene : c)));
+          completedCount += 1;
+          priorSceneSummaries.push({
+            title: updatedScene.title,
+            summary: (updatedScene.summary || '').slice(0, 180),
+          });
+          sceneLines.push(`✓ ${i + 1}. ${updatedScene.title} (${costRub.toFixed(2)} ₽)`);
+          setPromptProgressById((prev) => ({
+            ...prev,
+            [promptCard.id]: { current: completedCount + failedCount, total },
+          }));
+          updateChatProgress(completedCount + failedCount, 'generating');
+          return updatedScene;
+        } catch (sceneErr) {
+          const aborted = sceneErr instanceof Error && sceneErr.name === 'AbortError';
           setCards((prev) =>
             prev.map((c) =>
               c.id === scene.id
                 ? {
                     ...c,
-                    status: 'rendering',
-                    errorMessage: undefined,
-                    progressPercent: 1,
-                    progressStage: `${i + 1}/${total} · ${currT.cards.generatingStage}`,
-                    modelId: modelMeta.id,
-                    modelLabel: modelMeta.label,
+                    status: aborted ? 'ready' : 'error',
+                    progressPercent: undefined,
+                    progressStage: undefined,
+                    errorMessage: aborted
+                      ? undefined
+                      : sceneErr instanceof Error
+                        ? sceneErr.message
+                        : currT.toasts.generationErrorFallback,
                   }
                 : c
             )
           );
-
-          try {
-            const response = await fetch('/api/generate', {
-              method: 'POST',
-              signal: controller.signal,
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                prompt: scenePrompt,
-                modelId: modelMeta.id,
-                modelKind: modelMeta.kind,
-                format: scene.format,
-                attachments: [],
-                linkedAudio: linkedAudioPayload.length > 0 ? linkedAudioPayload : undefined,
-                linkedImages: linkedImagesPayload.length > 0 ? linkedImagesPayload : undefined,
-                linkedFiles: linkedFilesPayload.length > 0 ? linkedFilesPayload : undefined,
-                linkedVideoRefs:
-                  linkedVideoRefsPayload.length > 0 ? linkedVideoRefsPayload : undefined,
-                styleVariables: inherited.styleConfig || undefined,
-                subtitlesStyle: inherited.subtitlesConfig || undefined,
-                videoTrim: inherited.videoTrim
-                  ? {
-                      startSec: inherited.videoTrim.startSec,
-                      endSec: inherited.videoTrim.endSec,
-                      speed: inherited.videoTrim.speed,
-                      mute: inherited.videoTrim.mute,
-                    }
-                  : undefined,
-                scriptChunks:
-                  inherited.scriptChunks.length > 0
-                    ? inherited.scriptChunks.map((ch) => ({
-                        id: ch.id,
-                        label: ch.label,
-                        timecode: ch.timecode,
-                        text: ch.text,
-                        ...(typeof ch.targetDurationSec === 'number' &&
-                        Number.isFinite(ch.targetDurationSec) &&
-                        ch.targetDurationSec > 0
-                          ? { targetDurationSec: ch.targetDurationSec }
-                          : {}),
-                      }))
-                    : undefined,
-                workspaceFolderPath: workspaceFolderPath || undefined,
-                workspaceRules: enabledRules,
-                history: [],
-                apiKey: targetApiKey,
-                apiBaseUrl: targetApiBaseUrl,
-              }),
-            });
-
-            type ChainDonePayload = {
-              result?: {
-                cardType: 'video';
-                videoSourceType: 'scene' | 'media-video';
-                title: string;
-                summary: string;
-                runtime?: 'html-gsap' | 'react-motion';
-                code?: string;
-                mediaUrl?: string;
-                durationSec?: number;
-                audioTracks?: SceneAudioTrackPlacement[];
-              };
-              usage?: TokenUsage;
-              error?: string;
-            };
-
-            let payload: ChainDonePayload | null = null;
-            const respType = (response.headers.get('content-type') || '').toLowerCase();
-
-            if (respType.includes('text/event-stream') && response.body) {
-              const reader = response.body.getReader();
-              const decoder = new TextDecoder('utf-8');
-              let sseBuffer = '';
-
-              const processBlock = (block: string) => {
-                const lines = block.split(/\r?\n/);
-                let eventName = 'message';
-                const dataLines: string[] = [];
-                for (const line of lines) {
-                  if (line.startsWith('event:')) eventName = line.slice(6).trim();
-                  else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
-                }
-                if (dataLines.length === 0) return;
-                const parsed = JSON.parse(dataLines.join('\n')) as ChainDonePayload & {
-                  telemetry?: GenerationTelemetry;
-                  partialCode?: string;
-                };
-                if (eventName === 'progress') {
-                  if (
-                    parsed.telemetry?.progressPercent !== undefined ||
-                    parsed.telemetry?.stage ||
-                    parsed.partialCode
-                  ) {
-                    setCards((prev) =>
-                      prev.map((c) =>
-                        c.id === scene.id
-                          ? {
-                              ...c,
-                              progressPercent: parsed.telemetry?.progressPercent ?? c.progressPercent,
-                              progressStage: parsed.telemetry?.stage
-                                ? `${i + 1}/${total} · ${parsed.telemetry.stage}`
-                                : c.progressStage,
-                              code:
-                                parsed.partialCode && parsed.partialCode !== c.code
-                                  ? parsed.partialCode
-                                  : c.code,
-                            }
-                          : c
-                      )
-                    );
-                  }
-                } else if (eventName === 'done') {
-                  payload = parsed;
-                } else if (eventName === 'error') {
-                  throw new Error(parsed.error || currT.toasts.generationErrorFallback);
-                }
-              };
-
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                sseBuffer += decoder.decode(value, { stream: true });
-                const blocks = sseBuffer.split(/\r?\n\r?\n/);
-                sseBuffer = blocks.pop() ?? '';
-                for (const block of blocks) {
-                  if (block.trim()) processBlock(block);
-                }
-              }
-              if (sseBuffer.trim()) processBlock(sseBuffer);
-            } else {
-              payload = (await response.json()) as ChainDonePayload;
-            }
-
-            if (!response.ok || !payload?.result) {
-              throw new Error(payload?.error || currT.toasts.generationErrorFallback);
-            }
-
-            const res = payload.result;
-            const usage: TokenUsage = payload.usage ?? {
-              prompt_tokens: 0,
-              completion_tokens: 0,
-              cached_tokens: 0,
-            };
-            const costRub = calculateCostRub(usage, modelMeta.pricing);
-
-            let savedMeta: { relPath: string; diskPath?: string } | undefined;
-            if (res.videoSourceType === 'scene' && res.code) {
-              const sceneFileName = `${sanitizeBaseName(res.title, `scene_${i + 1}`)}_v1.html`;
-              savedMeta = await saveFileToWorkspace(sceneFileName, res.code, { subDir: 'output' });
-            }
-
-            const maxLinkedAudioDur = linkedAudioPayload.reduce((acc, a) => {
-              const d = Number(a.durationSec);
-              return Number.isFinite(d) && d > acc ? d : acc;
-            }, 0);
-            const splitterTargetDur = inherited.scriptChunks.reduce<number | null>((best, ch) => {
-              const d = Number(ch.targetDurationSec);
-              if (!Number.isFinite(d) || d <= 0) return best;
-              const clamped = Math.min(120, Math.max(1, d));
-              return best === null || clamped > best ? clamped : best;
-            }, null);
-            const serverDur =
-              typeof res.durationSec === 'number' &&
-              Number.isFinite(res.durationSec) &&
-              res.durationSec > 0
-                ? Math.min(120, Math.max(1, res.durationSec))
-                : null;
-            const resolvedDurationSec =
-              (maxLinkedAudioDur > 0 ? Math.min(120, Math.ceil(maxLinkedAudioDur)) : null) ??
-              splitterTargetDur ??
-              serverDur ??
-              (res.code ? estimateSceneDurationSec(res.code) : 6);
-
-            setCards((prev) =>
-              prev.map((c) =>
-                c.id === scene.id
-                  ? {
-                      ...c,
-                      cardType: 'video',
-                      videoSourceType: res.videoSourceType || 'scene',
-                      title: res.title || c.title,
-                      summary: res.summary || c.summary,
-                      runtime: res.runtime ?? c.runtime,
-                      code: res.code ?? c.code,
-                      mediaUrl: res.mediaUrl ?? c.mediaUrl,
-                      durationSec: resolvedDurationSec,
-                      audioTracks:
-                        Array.isArray(res.audioTracks) && res.audioTracks.length > 0
-                          ? res.audioTracks
-                          : c.audioTracks,
-                      workspaceRelPath: savedMeta?.relPath ?? c.workspaceRelPath,
-                      diskPath: savedMeta?.diskPath ?? c.diskPath,
-                      status: 'ready',
-                      progressPercent: 100,
-                      progressStage: undefined,
-                      errorMessage: undefined,
-                      costRub,
-                      usage,
-                    }
-                  : c
-              )
-            );
-            completedCount += 1;
-          } catch (sceneErr) {
-            const aborted = sceneErr instanceof Error && sceneErr.name === 'AbortError';
-            setCards((prev) =>
-              prev.map((c) =>
-                c.id === scene.id
-                  ? {
-                      ...c,
-                      status: aborted ? 'ready' : 'error',
-                      progressPercent: undefined,
-                      progressStage: undefined,
-                      errorMessage: aborted
-                        ? undefined
-                        : sceneErr instanceof Error
-                          ? sceneErr.message
-                          : currT.toasts.generationErrorFallback,
-                    }
-                  : c
-              )
-            );
-            if (aborted || controller.signal.aborted) break;
+          if (!aborted) {
+            failedCount += 1;
+            const errMsg =
+              sceneErr instanceof Error ? sceneErr.message : currT.toasts.generationErrorFallback;
+            sceneLines.push(`✗ ${i + 1}. ${scene.title} — ${errMsg.slice(0, 80)}`);
+            updateChatProgress(completedCount + failedCount, 'generating');
           }
+          return null;
         }
-        if (!controller.signal.aborted) {
-          showToast(
-            activeLang === 'ru'
-              ? `Цепочка готова: ${completedCount} из ${total} сцен.`
-              : `Chain finished: ${completedCount} of ${total} scenes.`
+      };
+
+      const generatedMap = new Map<string, CanvasCard>();
+      try {
+        setPromptProgressById((prev) => ({
+          ...prev,
+          [promptCard.id]: { current: 1, total },
+        }));
+
+        if (mode === 'sequential') {
+          for (let i = 0; i < total; i++) {
+            if (controller.signal.aborted) break;
+            setPromptProgressById((prev) => ({
+              ...prev,
+              [promptCard.id]: { current: i + 1, total },
+            }));
+            updateChatProgress(
+              i + 1,
+              'generating',
+              activeLang === 'ru'
+                ? `Генерация сцены ${i + 1}/${total}: ${targetScenes[i].title}...`
+                : `Generating scene ${i + 1}/${total}: ${targetScenes[i].title}...`
+            );
+            const resultCard = await generateOneScene(i);
+            if (resultCard) generatedMap.set(resultCard.id, resultCard);
+          }
+        } else {
+          // Parallel worker pool with concurrency 3
+          let cursor = 0;
+          const concurrency = Math.min(3, total);
+          const worker = async () => {
+            while (!controller.signal.aborted) {
+              const idx = cursor++;
+              if (idx >= total) break;
+              const resultCard = await generateOneScene(idx);
+              if (resultCard) generatedMap.set(resultCard.id, resultCard);
+            }
+          };
+          await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        }
+
+        const finalStatus: ChatMessage['status'] = controller.signal.aborted
+          ? 'aborted'
+          : failedCount > 0 && completedCount === 0
+            ? 'error'
+            : undefined;
+        const finalSummary = controller.signal.aborted
+          ? activeLang === 'ru'
+            ? `Остановлено. Готово: ${completedCount}/${total}.`
+            : `Stopped. Completed: ${completedCount}/${total}.`
+          : activeLang === 'ru'
+            ? `Готово: ${completedCount} из ${total} сцен. Итого: ${accumulatedCostRub.toFixed(2)} ₽.`
+            : `Done: ${completedCount} of ${total} scenes. Total: ${accumulatedCostRub.toFixed(2)} ₽.`;
+        updateChatProgress(completedCount + failedCount, finalStatus, finalSummary, accumulatedCostRub);
+
+        if (accumulatedCostRub > 0) {
+          setChatSessions((prev) =>
+            prev.map((s) =>
+              s.id === targetChatId
+                ? {
+                    ...s,
+                    lastCostRub: accumulatedCostRub,
+                    sessionCostRub: (s.sessionCostRub || 0) + accumulatedCostRub,
+                  }
+                : s
+            )
           );
         }
+
+        if (!controller.signal.aborted) {
+          showToast(finalSummary);
+          // Auto-render downstream Sequence if enabled and any scene completed
+          if (promptCfg.autoRenderSequence && generatedMap.size > 0) {
+            const targetIdSet = new Set(targetScenes.map((s) => s.id));
+            const downstreamSeq = cardsSnapshot.find(
+              (c) =>
+                c.cardType === 'sequence' &&
+                connectionsSnapshot.some(
+                  (conn) =>
+                    conn.toCardId === c.id && targetIdSet.has(conn.fromCardId)
+                )
+            );
+            if (downstreamSeq) {
+              setTimeout(() => {
+                void executeRenderSequence(downstreamSeq);
+              }, 250);
+            }
+          }
+        }
       } finally {
-        delete chainAbortControllersRef.current[seqCard.id];
-        setSequenceChainProgressById((prev) => {
-          if (!prev[seqCard.id]) return prev;
+        delete promptAbortControllersRef.current[promptCard.id];
+        setPromptProgressById((prev) => {
+          if (!prev[promptCard.id]) return prev;
           const next = { ...prev };
-          delete next[seqCard.id];
+          delete next[promptCard.id];
           return next;
         });
       }
     },
     [
+      activeChatId,
       activeLang,
       cards,
       connections,
+      executeRenderSequence,
       saveFileToWorkspace,
       selectedModelId,
       serverConfig,
@@ -3538,7 +3754,7 @@ export default function App() {
   const handleSplitScriptWithAudio = useCallback(
     async (card: CanvasCard, chunks: ScriptSplitterConfig['chunks']) => {
       const linkedAudio = getSplitterInputAudio(card.id, cards, connections);
-      if (!linkedAudio || chunks.length === 0) return;
+      if (!linkedAudio) return;
       setSplittingAudioCardIds((prev) => ({ ...prev, [card.id]: true }));
       try {
         const resp = await fetch('/api/split-audio', {
@@ -3568,6 +3784,9 @@ export default function App() {
           chunks?: Array<{
             id: string;
             index: number;
+            label?: string;
+            timecode?: string;
+            text?: string;
             startSec: number;
             endSec: number;
             durationSec: number;
@@ -3586,22 +3805,46 @@ export default function App() {
                 : 'Failed to split audio at pauses.')
           );
         }
-        const byId = new Map(data.chunks.map((r) => [r.id, r]));
-        const byIndex = new Map(data.chunks.map((r) => [r.index, r]));
-        const mergedChunks = chunks.map((ch) => {
-          const hit = byId.get(ch.id) ?? byIndex.get(ch.index);
-          if (!hit) return ch;
-          return {
-            ...ch,
+        const fmtTc = (s: number) => {
+          const clamped = Math.max(0, Math.round(s));
+          return `${String(Math.floor(clamped / 60)).padStart(2, '0')}:${String(clamped % 60).padStart(2, '0')}`;
+        };
+        let mergedChunks: ScriptSplitterConfig['chunks'];
+        if (chunks.length === 0) {
+          // Autonomous audio-only split: build chunk entries straight from server output
+          mergedChunks = data.chunks.map((hit, idx) => ({
+            id: hit.id || `scene-${idx}-${Date.now()}`,
+            index: typeof hit.index === 'number' ? hit.index : idx,
+            label: hit.label || `Scene ${idx + 1}`,
             startSec: hit.startSec,
             endSec: hit.endSec,
+            timecode: hit.timecode || `${fmtTc(hit.startSec)}–${fmtTc(hit.endSec)}`,
+            text: hit.text ?? '',
             audioUrl: hit.audioUrl,
             audioFileName: hit.audioFileName,
             workspaceRelPath: hit.workspaceRelPath,
             diskPath: hit.diskPath,
             audioDurationSec: hit.durationSec,
-          };
-        });
+          }));
+        } else {
+          const byId = new Map(data.chunks.map((r) => [r.id, r]));
+          const byIndex = new Map(data.chunks.map((r) => [r.index, r]));
+          mergedChunks = chunks.map((ch) => {
+            const hit = byId.get(ch.id) ?? byIndex.get(ch.index);
+            if (!hit) return ch;
+            return {
+              ...ch,
+              startSec: hit.startSec,
+              endSec: hit.endSec,
+              timecode: hit.timecode || `${fmtTc(hit.startSec)}–${fmtTc(hit.endSec)}`,
+              audioUrl: hit.audioUrl,
+              audioFileName: hit.audioFileName,
+              workspaceRelPath: hit.workspaceRelPath,
+              diskPath: hit.diskPath,
+              audioDurationSec: hit.durationSec,
+            };
+          });
+        }
         setCards((prev) =>
           prev.map((c) =>
             c.id === card.id && c.cardType === 'splitter'
@@ -4986,6 +5229,45 @@ export default function App() {
         },
       ]);
 
+      // Auto-fill Script Splitter rawText when connecting a voiceover card with transcript
+      if (pinType === 'audio') {
+        const fromCard = cardMap.get(conn.fromCardId);
+        const toCard = cardMap.get(conn.toCardId);
+        const audioCard =
+          fromCard?.cardType === 'audio'
+            ? fromCard
+            : toCard?.cardType === 'audio'
+              ? toCard
+              : undefined;
+        const splitterCard =
+          toCard?.cardType === 'splitter'
+            ? toCard
+            : fromCard?.cardType === 'splitter'
+              ? fromCard
+              : undefined;
+        const transcript = audioCard?.audioText?.trim();
+        if (
+          audioCard &&
+          splitterCard &&
+          transcript &&
+          !(splitterCard.splitterConfig?.rawText || '').trim()
+        ) {
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === splitterCard.id && c.cardType === 'splitter'
+                ? {
+                    ...c,
+                    splitterConfig: {
+                      ...(c.splitterConfig ?? DEFAULT_SPLITTER_CONFIG),
+                      rawText: transcript,
+                    },
+                  }
+                : c
+            )
+          );
+        }
+      }
+
       // Live <img src> swap when wiring a purple image pin into an already-generated scene
       if (pinType === 'image') {
         const fromCard = cardMap.get(conn.fromCardId);
@@ -5266,6 +5548,61 @@ export default function App() {
     []
   );
 
+  const handleUpdatePromptConfig = useCallback(
+    (cardId: string, nextConfig: PromptNodeConfig) => {
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === cardId && c.cardType === 'prompt' ? { ...c, promptConfig: nextConfig } : c
+        )
+      );
+    },
+    []
+  );
+
+  const handleUpdateFileContent = useCallback(
+    (cardId: string, nextContent: string) => {
+      const target = cards.find((c) => c.id === cardId);
+      const sizeBytes = new TextEncoder().encode(nextContent).length;
+      setCards((prev) =>
+        prev.map((c) =>
+          c.id === cardId && c.cardType === 'file'
+            ? { ...c, fileContent: nextContent, fileSizeBytes: sizeBytes }
+            : c
+        )
+      );
+      if (target && (target.diskPath || (workspaceFolderPath && target.fileName))) {
+        void fetch('/api/workspace/save-file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            diskPath: target.diskPath,
+            folderPath: workspaceFolderPath || undefined,
+            fileName: target.fileName,
+            content: nextContent,
+            subDir: target.diskPath ? undefined : 'output',
+          }),
+        })
+          .then(async (resp) => {
+            if (!resp.ok) return;
+            const data = (await resp.json()) as { diskPath?: string; relPath?: string };
+            if (data.diskPath && !target.diskPath) {
+              setCards((prev) =>
+                prev.map((c) =>
+                  c.id === cardId
+                    ? { ...c, diskPath: data.diskPath, workspaceRelPath: data.relPath ?? c.workspaceRelPath }
+                    : c
+                )
+              );
+            }
+          })
+          .catch(() => {
+            // Silent background save error; content stays in studio state
+          });
+      }
+    },
+    [cards, workspaceFolderPath]
+  );
+
   const handleUpdateSubtitlesConfig = useCallback(
     (cardId: string, nextConfig: SubtitlesStyleConfig) => {
       setCards((prev) =>
@@ -5425,6 +5762,7 @@ export default function App() {
   const handleAddUtilityNode = useCallback(
     (
       kind:
+        | 'prompt'
         | 'sequence'
         | 'style'
         | 'splitter'
@@ -5442,6 +5780,7 @@ export default function App() {
       const totalH = 42 + box.height;
       const newCardId = `${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const titleMap = {
+        prompt: currT.nodeLibrary.presets.promptTitle,
         sequence: currT.nodeLibrary.presets.sequenceTitle,
         style: currT.nodeLibrary.presets.styleTitle,
         splitter: currT.nodeLibrary.presets.splitterTitle,
@@ -5469,6 +5808,7 @@ export default function App() {
         modelId: '',
         modelLabel: '',
         createdAt: formatTime(),
+        ...(kind === 'prompt' ? { promptConfig: { ...DEFAULT_PROMPT_CONFIG } } : {}),
         ...(kind === 'sequence' ? { sequenceConfig: { ...DEFAULT_SEQUENCE_CONFIG } } : {}),
         ...(kind === 'style' ? { styleConfig: { ...DEFAULT_STYLE_CONFIG } } : {}),
         ...(kind === 'splitter'
@@ -5507,10 +5847,6 @@ export default function App() {
         handleAddEmptyVideoNode(wx, wy);
       } else if (preset === 'filter') {
         handleAddFilterNode(wx, wy);
-      } else if (preset === 'text-note') {
-        handleAddTextSticker(wx - 120, wy - 20);
-      } else if (preset === 'group-frame') {
-        handleAddGroupFrame(wx - 260, wy - 190);
       } else {
         handleAddUtilityNode(preset, wx, wy);
       }
@@ -5522,8 +5858,6 @@ export default function App() {
       chatOverlayWidthPx,
       handleAddEmptyVideoNode,
       handleAddFilterNode,
-      handleAddGroupFrame,
-      handleAddTextSticker,
       handleAddUtilityNode,
       libraryOverlayWidthPx,
       windowWidth,
@@ -5587,6 +5921,60 @@ export default function App() {
       );
     },
     [pushUndoSnapshot]
+  );
+
+  const handleGroupSelectedCards = useCallback(
+    (cardIds: string[], stickerIds: string[]) => {
+      const cardIdSet = new Set(cardIds);
+      const stickerIdSet = new Set(stickerIds);
+      const pickedCards = cards.filter((c) => cardIdSet.has(c.id));
+      const pickedStickers = textStickers.filter((s) => stickerIdSet.has(s.id));
+      if (pickedCards.length + pickedStickers.length === 0) return;
+
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+
+      for (const c of pickedCards) {
+        const box = getCardPreviewBox(c.format, c.cardType, c.splitterConfig?.chunks);
+        const h = 42 + box.height + (c.cardType === 'video' ? 56 : 0);
+        minX = Math.min(minX, c.x);
+        minY = Math.min(minY, c.y);
+        maxX = Math.max(maxX, c.x + box.width);
+        maxY = Math.max(maxY, c.y + h);
+      }
+      for (const s of pickedStickers) {
+        minX = Math.min(minX, s.x);
+        minY = Math.min(minY, s.y);
+        maxX = Math.max(maxX, s.x + 220);
+        maxY = Math.max(maxY, s.y + 44);
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(minY)) return;
+
+      const pad = 36;
+      const frameId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const frame: CanvasGroupFrame = {
+        id: frameId,
+        x: Math.round(minX - pad),
+        y: Math.round(minY - pad - 24),
+        width: Math.max(280, Math.round(maxX - minX + pad * 2)),
+        height: Math.max(200, Math.round(maxY - minY + pad * 2 + 24)),
+        title: tRef.current.canvas.newGroupDefault,
+        color: 'slate',
+      };
+      pushUndoSnapshot();
+      setGroupFrames((prev) => [...prev, frame]);
+      if (cardIdSet.size > 0) {
+        setCards((prev) => prev.map((c) => (cardIdSet.has(c.id) ? { ...c, groupId: frameId } : c)));
+      }
+      if (stickerIdSet.size > 0) {
+        setTextStickers((prev) =>
+          prev.map((s) => (stickerIdSet.has(s.id) ? { ...s, groupId: frameId } : s))
+        );
+      }
+    },
+    [cards, pushUndoSnapshot, textStickers]
   );
 
   const handleFocusCard = useCallback(
@@ -6021,7 +6409,7 @@ export default function App() {
             tabIndex={isChatCollapsed ? 0 : -1}
             title={t.canvas.expandChatTooltip}
             aria-label={t.canvas.expandChatTooltip}
-            className={`absolute top-3.5 left-3.5 z-30 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/[0.1] bg-[#121216]/85 text-zinc-300 shadow-xl backdrop-blur-xl transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white ${
+            className={`crods-glass absolute top-3.5 left-3.5 z-30 inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-[#121215]/75 text-zinc-300 shadow-2xl backdrop-blur-md transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-white/20 hover:bg-[#18181F]/90 hover:text-white ${
               isChatCollapsed
                 ? 'opacity-100 scale-100 translate-x-0 pointer-events-auto delay-75'
                 : 'opacity-0 scale-90 -translate-x-3 pointer-events-none'
@@ -6045,7 +6433,7 @@ export default function App() {
                     e.currentTarget.scrollLeft += e.deltaY;
                   }
                 }}
-                className="pointer-events-auto inline-flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/[0.1] bg-[#121216]/85 p-1 shadow-xl backdrop-blur-xl"
+                className="crods-glass pointer-events-auto inline-flex max-w-full items-center gap-1 overflow-x-auto no-scrollbar rounded-xl border border-white/10 bg-[#121215]/75 p-1 shadow-2xl backdrop-blur-md"
               >
                 {canvases.map((tab) => {
                   const isActive = tab.id === activeCanvasId;
@@ -6150,7 +6538,7 @@ export default function App() {
                 tabIndex={isLibraryOpen ? -1 : 0}
                 title={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
                 aria-label={activeLang === 'ru' ? 'Быстрый старт и диагностика' : 'Quick Start & Diagnostics'}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/[0.1] bg-[#121216]/85 text-zinc-300 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
+                className="crods-glass inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#121215]/75 text-zinc-300 shadow-2xl backdrop-blur-md transition-colors hover:border-white/20 hover:bg-[#18181F]/90 hover:text-white"
               >
                 <HelpCircle className="h-4 w-4" />
               </button>
@@ -6161,7 +6549,7 @@ export default function App() {
                 tabIndex={isLibraryOpen ? -1 : 0}
                 title={t.canvas.libraryOpenTooltip}
                 aria-label={t.canvas.libraryOpenTooltip}
-                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.1] bg-[#121216]/85 px-2.5 text-xs font-medium text-zinc-200 shadow-xl backdrop-blur-xl transition-colors hover:border-white/[0.2] hover:bg-[#18181F] hover:text-white"
+                className="crods-glass inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl border border-white/10 bg-[#121215]/75 px-2.5 text-xs font-medium text-zinc-200 shadow-2xl backdrop-blur-md transition-colors hover:border-white/20 hover:bg-[#18181F]/90 hover:text-white"
               >
                 <Layers className="h-3.5 w-3.5 shrink-0 text-zinc-300" />
                 <span className="whitespace-nowrap">{t.canvas.libraryButton}</span>
@@ -6199,6 +6587,12 @@ export default function App() {
           onRenameCard={(cardId, customName) => void handleRenameCard(cardId, customName)}
           onChangeFormat={handleChangeCardFormat}
           onUpdateFilterConfig={handleUpdateFilterConfig}
+          onUpdatePromptConfig={handleUpdatePromptConfig}
+          onRunPromptGeneration={(card) => void handleRunPromptGeneration(card)}
+          onCancelPromptGeneration={handleCancelPromptGeneration}
+          promptProgressById={promptProgressById}
+          onUpdateFileContent={handleUpdateFileContent}
+          onGroupSelectedCards={handleGroupSelectedCards}
           onUpdateSequenceConfig={handleUpdateSequenceConfig}
           onUpdateStyleConfig={handleUpdateStyleConfig}
           onUpdateSplitterConfig={handleUpdateSplitterConfig}
@@ -6210,9 +6604,6 @@ export default function App() {
           onUpdatePremiereXmlConfig={handleUpdatePremiereXmlConfig}
           onGeneratePremiereXml={(card) => void handleGeneratePremiereXml(card)}
           onRenderSequence={(card) => void handleRenderSequence(card)}
-          sequenceChainProgressById={sequenceChainProgressById}
-          onGenerateChain={(card) => void handleGenerateChain(card)}
-          onCancelChain={handleCancelChain}
           splittingAudioCardIds={splittingAudioCardIds}
           onSplitScriptWithAudio={(card, chunks) => void handleSplitScriptWithAudio(card, chunks)}
           onRenderVideo={(card) => void handleRenderVideo(card)}
@@ -6243,7 +6634,7 @@ export default function App() {
             style={{
               left: `calc(${chatOverlayWidthPx}px + (100% - ${chatOverlayWidthPx + libraryOverlayWidthPx}px) / 2)`,
             }}
-            className="pointer-events-none absolute top-4 z-40 -translate-x-1/2 rounded-xl border border-white/[0.12] bg-[#141419]/90 px-4 py-2 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur-xl transition-[left] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+            className="crods-glass pointer-events-none absolute top-4 z-40 -translate-x-1/2 rounded-xl border border-white/10 bg-[#121215]/75 px-4 py-2 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur-md transition-[left] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
           >
             {toastMsg}
           </div>

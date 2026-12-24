@@ -4,6 +4,28 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-24
+
+Starting `Prompt (Director)` node with sequential/parallel orchestration, autonomous audio slicing in `Script Splitter`, `Prompt / Script (.txt)` generator mode, inline file preview/editing, automatic music ducking in `Sequence`, Glassmorphism UI with Maximum Performance mode, and fail-safe canvas panning.
+
+### Added
+
+- **New `Prompt (Director)` Starting Node:** Moved multi-scene chain generation out of `Sequence` into a dedicated starting `Prompt` node supporting **Sequential** (`1→2→3` with scene-to-scene context) and **Parallel** (concurrency `3`) modes, optional **Auto-Render Sequence**, and a live progress/elapsed/cost log message inside the left chat.
+- **Autonomous Audio-Only Slicing (`Script Splitter`):** `Split Script` now slices connected audio at natural pauses even without text, generating `Scene 1..N` chunks with exact timecodes, full-text multi-line preview, and inline mini audio players (`▶`/`■`). Auto-fills `rawText` when connecting an audio card that has a transcript.
+- **`Prompt / Script (.txt)` Mode in `Generator`:** Added plain-text `.txt` output mode with a toggleable **CRODS STUDIO Node Architecture** rule so generated prompts and scripts are immediately structured for `Script Splitter`, `Style Variables`, `Subtitles`, and `Sequence` nodes.
+- **Expandable Inline `.txt` / `.md` Preview & Editor:** File cards on the canvas can now be expanded and edited directly with automatic in-place disk persistence via `POST /api/workspace/save-file`.
+- **RMB Context Menu & Multi-Select Auto-Grouping:** Short right-click (`< 5px`) opens a translucent animated context menu (`Group Selected (N)`, `Delete Selected (N)`, `Delete Node`, `Add Text`, `Create Group`), while dragging (`>= 5px`) continues panning seamlessly. Added `Shift+Click` multi-selection.
+- **Smooth Edge Auto-Pan While Wiring:** Dragging a wire within `50px` of any viewport edge smoothly pans the canvas automatically.
+- **Auto-Ducking Inside `Sequence`:** Background global audio tracks are now automatically sidechain-ducked against combined scene speech audio (`[0:a]`) during `Sequence` renders when no explicit `Audio Ducking` node is wired.
+- **Glassmorphism UI & Smooth Modal/Menu Animations:** Applied translucent frosted-glass styling (`backdrop-blur-md`) to the chat sidebar, `Library` drawer, top tab bar, bottom zoom HUD, node headers, toasts, and floating popovers. Added smooth `fade + scale (0.96 -> 1.0, 180ms cubic-bezier(0.16, 1, 0.3, 1))` enter/exit animations across all modals (including **`? Quick Start`**) and the RMB context menu.
+- **Visual Effects & Glass Toggle (Max Performance Mode):** Added a persisted **Visual Effects & Glass (Glass & Animations)** switch in **Settings** (saved in `localStorage` and `data/studio_state.json`). When turned off, `body.perf-mode` disables all `backdrop-filter` blurs, shadows, animations, and the rotating generation glow contour, replacing translucent panels with solid `#121215` surfaces for low-end PCs.
+
+### Changed & Fixed
+
+- **Rock-Solid RMB / MMB Panning Fix:** Added immediate `if (e.buttons === 0)` release checks on canvas `onMouseMove`/`onPointerMove` and global `mouseup`, `pointerup`, `pointercancel`, and `blur` listeners across panning, wire dragging, group dragging, and marquee selection so controls never stick after fast flicks or context menu transitions.
+- **Simplified `Sequence` Node:** Streamlined `Sequence` to pure timeline rendering and assembly (chain generation now lives in `Prompt`).
+- **Cleaner Cards, File Renaming & Wires:** Kept direct on-disk file renaming (`POST /api/rename-file`) integrated with live scene reference updates; upgraded `.rendering-glow-border` to a rotating animated perimeter glow; minimized audio cards to a sleek `328×152` waveform player; removed `Folder not connected` notices from image/file cards; left user-drawn wires clean without auto-labels (keeping Quick Start example labels); locked the `9:16 ⌄` header format selector position against hover shifts; moved the `1 audio` badge into the video card footer; removed `Text Note` and `Group Frame` from `Library` (moved to RMB context menu) and pinned `Prompt (Director)` first.
+
 ## [1.2.1] - 2026-12-23
 
 One-click FFmpeg auto-installation, visual wire distinction, compact preset tutorials, resilient asset recovery, 60 FPS waveforms, and direct file/format controls.

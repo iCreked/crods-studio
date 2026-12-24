@@ -295,8 +295,9 @@ interface GenerateRequestBody {
   premiereSource?: PremiereSourceInput;
   premiereMeta?: ProbedMediaMetadata;
   scriptChunks?: ScriptChunkInput[];
-  outputMode?: 'video' | 'markdown' | 'premiere-xml';
+  outputMode?: 'video' | 'markdown' | 'txt' | 'premiere-xml';
   outputName?: string;
+  useStudioArchitecture?: boolean;
   workspaceFolderPath?: string;
   workspaceRules?: Array<{ name: string; content: string }>;
   history?: HistoryTurn[];
@@ -1397,7 +1398,7 @@ function sanitizeAssetStem(raw: string | undefined, fallback: string): string {
 function saveFileConfined(
   dir: string,
   stem: string,
-  ext: 'png' | 'jpg' | 'jpeg' | 'webp' | 'svg' | 'md' | 'xml',
+  ext: 'png' | 'jpg' | 'jpeg' | 'webp' | 'svg' | 'md' | 'txt' | 'xml',
   data: Buffer | string
 ): { fileName: string; fullPath: string } {
   if (!fs.existsSync(dir)) {
@@ -1473,6 +1474,64 @@ function buildMarkdownResultFromText(
     fileName: saved.fileName,
     fileExt: 'md',
     fileContent: md,
+    workspaceRelPath: `files/${saved.fileName}`,
+    diskPath: saved.fullPath,
+    durationLabel: '',
+    cutsCount: 0,
+  };
+}
+
+function buildTxtSystemInstruction(useStudioArchitecture?: boolean): string {
+  const studioRule = useStudioArchitecture
+    ? `
+IMPORTANT — CRODS STUDIO Node Pipeline Architecture:
+When writing prompts, scripts, or scene breakdowns, structure them specifically for CRODS STUDIO's node-based workflow:
+- Keep every scene visually distinct, self-contained, and 4–10 seconds long (ideal for Script Splitter & Scene nodes).
+- Clearly label each block with scene number and short descriptive title (e.g. "Сцена 1 — Хук (00:00–00:06)" / "Scene 1 — Hook (00:00–00:06)").
+- Separate narration / voiceover lines from visual direction so the text splits cleanly into Script Splitter chunks.
+- Specify pacing, key typography/accents, and transition cues compatible with Style Variables, Subtitles Style, and Sequence rendering.
+- Assume audio assets and images can be wired separately via pins; avoid asking the user to manually assemble timelines in external editors.`
+    : '';
+  return `You are a senior creative director, scriptwriter, and prompt engineer for CRODS STUDIO.
+Write clean, ready-to-use plain text (.txt) prompts, scripts, or scene briefs directly matching the user's request.
+Strict rules:
+- Output PURE plain text (.txt) ONLY.
+- Do NOT wrap the document in JSON.
+- Do NOT wrap the document in HTML tags.
+- Do NOT wrap the whole answer in triple-backtick code fences.
+- Avoid heavy Markdown syntax (prefer clean spacing, plain numbering, and crisp line breaks).
+- Respect all connected context files, style variables, audio scripts, and workspace rules provided in the user prompt.
+- Write in the same language as the user's prompt.${studioRule}`;
+}
+
+function buildTxtResultFromText(
+  rawText: string,
+  prompt: string,
+  outputName?: string
+): GeneratedResult {
+  const { content: withoutThink } = stripThinkTags(rawText);
+  let txt = withoutThink.trim();
+  const outerFence = /^```(?:txt|text|plain|md|markdown)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(txt);
+  if (outerFence) {
+    txt = outerFence[1].trim();
+  }
+  const firstLine = txt
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  const title =
+    (outputName || '').trim().replace(/\.(txt|md)$/i, '') ||
+    firstLine?.replace(/^#+\s*/, '').slice(0, 48) ||
+    prompt.trim().slice(0, 40) ||
+    'Prompt';
+  const saved = saveFileConfined(FILES_DIR, outputName || title, 'txt', txt);
+  return {
+    cardType: 'file',
+    title,
+    summary: `Текстовый файл сохранён: data/files/${saved.fileName}`,
+    fileName: saved.fileName,
+    fileExt: 'txt',
+    fileContent: txt,
     workspaceRelPath: `files/${saved.fileName}`,
     diskPath: saved.fullPath,
     durationLabel: '',
@@ -2680,13 +2739,16 @@ async function generateTextWithStream(
 }> {
   const startTime = Date.now();
   const isMarkdownMode = body.outputMode === 'markdown';
+  const isTxtMode = body.outputMode === 'txt';
   const isPremiereXmlMode = body.outputMode === 'premiere-xml';
-  const isPlainFileOutput = isMarkdownMode || isPremiereXmlMode;
+  const isPlainFileOutput = isMarkdownMode || isTxtMode || isPremiereXmlMode;
   const systemInstruction = isPremiereXmlMode
     ? buildPremiereXmlSystemInstruction()
-    : isMarkdownMode
-      ? buildMarkdownSystemInstruction()
-      : buildSystemInstruction(body.format, body);
+    : isTxtMode
+      ? buildTxtSystemInstruction(body.useStudioArchitecture)
+      : isMarkdownMode
+        ? buildMarkdownSystemInstruction()
+        : buildSystemInstruction(body.format, body);
   const textContext = buildTextContext(body);
 
   const imageAttachments = (body.attachments ?? []).filter(
@@ -2863,9 +2925,11 @@ async function generateTextWithStream(
 
     const result = isPremiereXmlMode
       ? buildPremiereXmlResultFromText(contentBuffer, body.prompt, body.outputName)
-      : isMarkdownMode
-        ? buildMarkdownResultFromText(contentBuffer, body.prompt, body.outputName)
-        : extractGeneratedResult(contentBuffer, {
+      : isTxtMode
+        ? buildTxtResultFromText(contentBuffer, body.prompt, body.outputName)
+        : isMarkdownMode
+          ? buildMarkdownResultFromText(contentBuffer, body.prompt, body.outputName)
+          : extractGeneratedResult(contentBuffer, {
             prompt: body.prompt,
             linkedAudio: body.linkedAudio,
             scriptChunks: body.scriptChunks,
@@ -2951,9 +3015,11 @@ async function generateTextWithStream(
 
       const result = isPremiereXmlMode
         ? buildPremiereXmlResultFromText(stripped.content, body.prompt, body.outputName)
-        : isMarkdownMode
-          ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
-          : extractGeneratedResult(stripped.content, {
+        : isTxtMode
+          ? buildTxtResultFromText(stripped.content, body.prompt, body.outputName)
+          : isMarkdownMode
+            ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
+            : extractGeneratedResult(stripped.content, {
               prompt: body.prompt,
               linkedAudio: body.linkedAudio,
               scriptChunks: body.scriptChunks,
@@ -3191,9 +3257,11 @@ async function generateTextWithStream(
 
     const result = isPremiereXmlMode
       ? buildPremiereXmlResultFromText(stripped.content, body.prompt, body.outputName)
-      : isMarkdownMode
-        ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
-        : extractGeneratedResult(stripped.content, {
+      : isTxtMode
+        ? buildTxtResultFromText(stripped.content, body.prompt, body.outputName)
+        : isMarkdownMode
+          ? buildMarkdownResultFromText(stripped.content, body.prompt, body.outputName)
+          : extractGeneratedResult(stripped.content, {
             prompt: body.prompt,
             linkedAudio: body.linkedAudio,
             scriptChunks: body.scriptChunks,
@@ -5707,14 +5775,55 @@ async function startServer() {
 
   app.post('/api/workspace/save-file', async (req, res) => {
     try {
-      const { folderPath, fileName, content, isBase64, remoteUrl, subDir } = (req.body || {}) as {
+      const { folderPath, fileName, content, isBase64, remoteUrl, subDir, diskPath } = (req.body || {}) as {
         folderPath?: string;
         fileName?: string;
         content?: string;
         isBase64?: boolean;
         remoteUrl?: string;
         subDir?: string;
+        diskPath?: string;
       };
+
+      // In-place update for existing text/markdown files on disk (used by inline canvas editor)
+      if (diskPath?.trim() && typeof content === 'string' && !isBase64 && !remoteUrl) {
+        const resolvedDisk = path.resolve(diskPath.trim());
+        const resolvedDataRoot = path.resolve(DATA_DIR);
+        const resolvedWsRoot = folderPath?.trim() ? path.resolve(folderPath.trim()) : '';
+        const isAllowedTarget =
+          registeredMediaPaths.has(resolvedDisk) ||
+          resolvedDisk.startsWith(resolvedDataRoot + path.sep) ||
+          (resolvedWsRoot !== '' && resolvedDisk.startsWith(resolvedWsRoot + path.sep));
+        if (!isAllowedTarget) {
+          res.status(403).json({ error: 'Путь файла вне разрешённых директорий.' });
+          return;
+        }
+        const ext = path.extname(resolvedDisk).toLowerCase();
+        if (!['.txt', '.md', '.json', '.csv', '.srt', '.xml'].includes(ext)) {
+          res.status(400).json({ error: 'Прямое редактирование доступно только для текстовых файлов.' });
+          return;
+        }
+        const parentDir = path.dirname(resolvedDisk);
+        if (!fs.existsSync(parentDir)) {
+          fs.mkdirSync(parentDir, { recursive: true });
+        }
+        fs.writeFileSync(resolvedDisk, content, 'utf-8');
+        registeredMediaPaths.add(resolvedDisk);
+        const safeBase = path.basename(resolvedDisk);
+        const rel =
+          resolvedWsRoot && resolvedDisk.startsWith(resolvedWsRoot + path.sep)
+            ? path.relative(resolvedWsRoot, resolvedDisk).replace(/\\/g, '/')
+            : path.relative(resolvedDataRoot, resolvedDisk).replace(/\\/g, '/');
+        res.json({
+          ok: true,
+          savedPath: resolvedDisk,
+          diskPath: resolvedDisk,
+          fileName: safeBase,
+          relPath: rel,
+        });
+        return;
+      }
+
       if (!folderPath?.trim() || !fileName?.trim()) {
         res.status(400).json({ error: 'Некорректные параметры сохранения файла.' });
         return;
@@ -5761,6 +5870,7 @@ async function startServer() {
         return;
       }
 
+      registeredMediaPaths.add(outPath);
       const relPath = cleanSub ? `${cleanSub}/${safeName}` : safeName;
       res.json({
         ok: true,
@@ -7545,11 +7655,7 @@ async function startServer() {
         res.status(400).json({ error: 'Не подключён аудиофайл.' });
         return;
       }
-      const chunks = Array.isArray(body.chunks) ? body.chunks : [];
-      if (chunks.length === 0) {
-        res.status(400).json({ error: 'Нет фрагментов сценария для нарезки аудио.' });
-        return;
-      }
+      const inputChunks = Array.isArray(body.chunks) ? body.chunks : [];
       const filePath = resolveConfinedMediaPath(body.source);
       if (!filePath) {
         res.status(404).json({ error: 'Аудиофайл не найден на диске или вне разрешённых папок.' });
@@ -7566,6 +7672,26 @@ async function startServer() {
         res.status(422).json({ error: 'Не удалось определить длительность аудиофайла.' });
         return;
       }
+
+      // Autonomous audio-only split when no text chunks were supplied.
+      const requestedStep =
+        Number.isFinite(Number(body.targetDurationSec)) && Number(body.targetDurationSec) >= 3
+          ? Number(body.targetDurationSec)
+          : 8;
+      const chunks =
+        inputChunks.length > 0
+          ? inputChunks
+          : (() => {
+              const count = Math.max(1, Math.round(totalDur / requestedStep));
+              const step = totalDur / count;
+              return Array.from({ length: count }, (_, idx) => ({
+                id: `scene-${idx}-${Date.now()}`,
+                index: idx,
+                label: `Scene ${idx + 1}`,
+                startSec: Number((idx * step).toFixed(2)),
+                endSec: Number(Math.min(totalDur, (idx + 1) * step).toFixed(2)),
+              }));
+            })();
 
       // Detect silences locally so split cuts snap to natural pauses between phrases.
       const speechSegs = await detectSpeechSegments(filePath, totalDur, -30, 0.28);
@@ -7619,6 +7745,9 @@ async function startServer() {
       const results: Array<{
         id: string;
         index: number;
+        label: string;
+        timecode: string;
+        text: string;
         startSec: number;
         endSec: number;
         durationSec: number;
@@ -7696,9 +7825,18 @@ async function startServer() {
         }
         await sliceOne(outPath, startSec, endSec);
         registeredMediaPaths.add(outPath);
+        const fmtTc = (s: number) => {
+          const clamped = Math.max(0, Math.round(s));
+          const mm = Math.floor(clamped / 60);
+          const ss = clamped % 60;
+          return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+        };
         results.push({
           id: ch.id || `scene-${i}`,
           index: typeof ch.index === 'number' ? ch.index : i,
+          label: ch.label || `Scene ${i + 1}`,
+          timecode: `${fmtTc(startSec)}–${fmtTc(endSec)}`,
+          text: '',
           startSec: Number(startSec.toFixed(2)),
           endSec: Number(endSec.toFixed(2)),
           durationSec: Number(Math.max(0.15, endSec - startSec).toFixed(2)),
@@ -8138,10 +8276,6 @@ async function startServer() {
 
         const fcParts: string[] = [];
         const allMixLabels: string[] = [];
-        if (anyClipHasAudio) {
-          fcParts.push(`[0:a]aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${concatDur.toFixed(3)}[base_a]`);
-          allMixLabels.push('[base_a]');
-        }
 
         const gDuckRules: AudioDuckingRuleInput[] = Array.isArray(body.globalDuckingRules)
           ? body.globalDuckingRules
@@ -8168,6 +8302,37 @@ async function startServer() {
             voiceCounts.set(r.voiceId, (voiceCounts.get(r.voiceId) ?? 0) + 1);
           }
         }
+
+        // Auto-duck global music tracks against scene audio ([0:a]) inside Sequence
+        // when no explicit Audio Ducking rule is already wired for them.
+        const autoDuckTracks = anyClipHasAudio
+          ? globalTracks.filter((tr) => {
+              if (musicRules.has(tr.id)) return false;
+              if ((voiceCounts.get(tr.id) ?? 0) > 0) return false;
+              return true;
+            })
+          : [];
+        const baseScPools: string[] = [];
+        if (anyClipHasAudio) {
+          if (autoDuckTracks.length > 0) {
+            const outs = ['[base_a]'];
+            for (let s = 0; s < autoDuckTracks.length; s++) {
+              const lbl = `[base_sc${s}]`;
+              outs.push(lbl);
+              baseScPools.push(lbl);
+            }
+            fcParts.push(
+              `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${concatDur.toFixed(3)},asplit=${outs.length}${outs.join('')}`
+            );
+          } else {
+            fcParts.push(
+              `[0:a]aformat=sample_rates=44100:channel_layouts=stereo,apad=whole_dur=${concatDur.toFixed(3)}[base_a]`
+            );
+          }
+          allMixLabels.push('[base_a]');
+        }
+        const autoDuckIds = new Set(autoDuckTracks.map((t) => t.id));
+
         const scPools = new Map<string, string[]>();
         const gBase = new Map<string, string>();
         globalTracks.forEach((tr, idx) => {
@@ -8206,6 +8371,16 @@ async function startServer() {
                 `${rawLbl}${scIn}sidechaincompress=threshold=0.04:ratio=${ratio}:attack=40:release=320:level_sc=1.0:mix=${(1 - lvl * 0.5).toFixed(2)}[g${idx}_duck]`
               );
               allMixLabels.push(`[g${idx}_duck]`);
+              return;
+            }
+          } else if (autoDuckIds.has(tr.id)) {
+            const scIn = baseScPools.pop();
+            if (scIn) {
+              // Gentle auto-ducking of global background audio against [0:a] speech.
+              fcParts.push(
+                `${rawLbl}${scIn}sidechaincompress=threshold=0.035:ratio=4:attack=45:release=380:level_sc=1.0:mix=0.82[g${idx}_autoduck]`
+              );
+              allMixLabels.push(`[g${idx}_autoduck]`);
               return;
             }
           }

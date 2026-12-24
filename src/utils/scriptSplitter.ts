@@ -3,6 +3,7 @@ import type {
   GeneratorConfig,
   ImagePrepConfig,
   PremiereXmlConfig,
+  PromptNodeConfig,
   ScriptChunk,
   ScriptChunkDurationSec,
   ScriptSplitterConfig,
@@ -13,6 +14,15 @@ import type {
 } from '../types/studio';
 
 export const WORDS_PER_SEC = 2.2;
+export const SPLITTER_DURATION_OPTIONS: ScriptChunkDurationSec[] = [4, 6, 8, 10];
+export const SPLITTER_CHUNK_GAP_PX = 6;
+export const SPLITTER_CHUNKS_TOP_Y = 188;
+
+export const DEFAULT_PROMPT_CONFIG: PromptNodeConfig = {
+  promptText: '',
+  mode: 'sequential',
+  autoRenderSequence: false,
+};
 
 export const DEFAULT_SEQUENCE_CONFIG: SequenceConfig = {
   transition: 'cut',
@@ -39,6 +49,7 @@ export const DEFAULT_DUCKING_CONFIG: AudioDuckingConfig = {
 export const DEFAULT_GENERATOR_CONFIG: GeneratorConfig = {
   mode: 'video',
   outputName: '',
+  useStudioArchitecture: true,
 };
 
 export const DEFAULT_SUBTITLES_CONFIG: SubtitlesStyleConfig = {
@@ -93,11 +104,45 @@ export function buildImagePrepCssSummary(cfg: ImagePrepConfig | undefined): {
   };
 }
 
-function formatTimecode(totalSec: number): string {
+export function formatTimecode(totalSec: number): string {
   const clamped = Math.max(0, Math.round(totalSec));
   const mm = Math.floor(clamped / 60);
   const ss = clamped % 60;
   return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+export function getSplitterChunkRowHeight(chunk: ScriptChunk): number {
+  const txt = (chunk.text || '').trim();
+  if (!txt) return 32;
+  const lines = txt
+    .split('\n')
+    .reduce((sum, part) => sum + Math.max(1, Math.ceil(part.length / 36)), 0);
+  const clampedLines = Math.max(1, Math.min(6, lines));
+  const textBoxH = clampedLines * 15 + 6;
+  return 26 + textBoxH;
+}
+
+export function getSplitterChunkCenterY(chunks: ScriptChunk[], chunkIdx: number): number {
+  let y = SPLITTER_CHUNKS_TOP_Y;
+  for (let i = 0; i < chunks.length; i++) {
+    const h = getSplitterChunkRowHeight(chunks[i]);
+    if (i === chunkIdx) {
+      return Math.round(y + h / 2);
+    }
+    y += h + SPLITTER_CHUNK_GAP_PX;
+  }
+  return Math.round(SPLITTER_CHUNKS_TOP_Y + 16 + chunkIdx * 38);
+}
+
+export function getSplitterBodyHeight(chunks: ScriptChunk[]): number {
+  // Base height above chunks inside body: 188 - 42 (headerH) = 146px + bottom 12px padding = 158px when empty (~204px min)
+  if (chunks.length === 0) return 204;
+  let totalChunksH = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    totalChunksH += getSplitterChunkRowHeight(chunks[i]);
+    if (i < chunks.length - 1) totalChunksH += SPLITTER_CHUNK_GAP_PX;
+  }
+  return Math.max(204, 146 + totalChunksH + 12);
 }
 
 function countWords(text: string): number {

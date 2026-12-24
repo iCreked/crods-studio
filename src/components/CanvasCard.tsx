@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   FileCode2,
   FileText,
   FolderOpen,
@@ -28,6 +29,7 @@ import {
   normalizeFilterConfig,
   type FilterUpstreamAssets,
 } from '../utils/linkedAudio';
+import { getSplitterBodyHeight, getSplitterChunkCenterY } from '../utils/scriptSplitter';
 import { estimateSceneDurationSec } from '../utils/sceneDuration';
 import { useSyncedAudioTracks, type SyncedAudioTrackItem } from '../hooks/useSyncedAudioTracks';
 import { AudioCardPlayer } from './AudioCardPlayer';
@@ -37,6 +39,7 @@ import {
   GeneratorNodeBody,
   ImagePrepNodeBody,
   PremiereXmlNodeBody,
+  PromptNodeBody,
   ScriptSplitterNodeBody,
   SequenceNodeBody,
   StyleVariablesNodeBody,
@@ -54,7 +57,9 @@ import type {
   PinType,
   PortSide,
   PremiereXmlConfig,
+  PromptNodeConfig,
   SceneFormat,
+  ScriptChunk,
   ScriptSplitterConfig,
   SequenceConfig,
   StyleVariablesConfig,
@@ -138,7 +143,8 @@ interface CanvasCardProps {
   sequenceSlotCount?: number;
   sequenceConnectedScenes?: Array<{ slotIndex: number; pinId: string; card: CanvasCardType }>;
   sequenceGlobalAudioCount?: number;
-  sequenceChainProgress?: { current: number; total: number } | null;
+  promptLinks?: { targetScenes: CanvasCardType[]; inputCount: number };
+  promptProgress?: { current: number; total: number } | null;
   duckingVoiceCard?: CanvasCardType;
   duckingMusicCard?: CanvasCardType;
   splitterLinkedFileText?: string;
@@ -155,6 +161,10 @@ interface CanvasCardProps {
   imagePrepInputCard?: CanvasCardType;
   xmlMediaCard?: CanvasCardType;
   xmlScriptCard?: CanvasCardType;
+  onUpdatePromptConfig?: (cardId: string, config: PromptNodeConfig) => void;
+  onRunPromptGeneration?: (card: CanvasCardType) => void;
+  onCancelPromptGeneration?: (cardId: string) => void;
+  onUpdateFileContent?: (cardId: string, content: string) => void;
   onUpdateSequenceConfig?: (cardId: string, config: SequenceConfig) => void;
   onUpdateStyleConfig?: (cardId: string, config: StyleVariablesConfig) => void;
   onUpdateSplitterConfig?: (cardId: string, config: ScriptSplitterConfig) => void;
@@ -167,8 +177,6 @@ interface CanvasCardProps {
   onUpdatePremiereXmlConfig?: (cardId: string, config: PremiereXmlConfig) => void;
   onGeneratePremiereXml?: (card: CanvasCardType) => void;
   onRenderSequence?: (card: CanvasCardType) => void;
-  onGenerateChain?: (card: CanvasCardType) => void;
-  onCancelChain?: (cardId: string) => void;
   onStartConnection: (
     cardId: string,
     side: PortSide,
@@ -182,7 +190,8 @@ interface CanvasCardProps {
 
 export function getCardPreviewBox(
   format: CanvasCardType['format'],
-  cardType: CanvasCardType['cardType']
+  cardType: CanvasCardType['cardType'],
+  splitterChunks?: ScriptChunk[]
 ): { width: number; height: number } {
   if (cardType === 'audio') {
     return { width: 328, height: 152 };
@@ -193,6 +202,9 @@ export function getCardPreviewBox(
   if (cardType === 'filter') {
     return { width: 296, height: 224 };
   }
+  if (cardType === 'prompt') {
+    return { width: 320, height: 268 };
+  }
   if (cardType === 'sequence') {
     return { width: 288, height: 220 };
   }
@@ -200,7 +212,7 @@ export function getCardPreviewBox(
     return { width: 292, height: 222 };
   }
   if (cardType === 'splitter') {
-    return { width: 316, height: 204 };
+    return { width: 316, height: getSplitterBodyHeight(splitterChunks ?? []) };
   }
   if (cardType === 'ducking') {
     return { width: 296, height: 186 };
@@ -230,6 +242,7 @@ function getCardFooterHeight(cardType: CanvasCardType['cardType']): number {
   if (
     cardType === 'audio' ||
     cardType === 'filter' ||
+    cardType === 'prompt' ||
     cardType === 'sequence' ||
     cardType === 'style' ||
     cardType === 'splitter' ||
@@ -260,7 +273,7 @@ export function getCardPinPosition(
   pinId?: string,
   allConnections?: CanvasConnection[]
 ): { x: number; y: number } {
-  const box = getCardPreviewBox(card.format, card.cardType);
+  const box = getCardPreviewBox(card.format, card.cardType, card.splitterConfig?.chunks);
   const headerH = 42;
   const footerH = getCardFooterHeight(card.cardType);
   const totalH = headerH + box.height + footerH;
@@ -270,6 +283,10 @@ export function getCardPinPosition(
     const center = Math.round(totalH * 0.44);
     const offset = VIDEO_PIN_OFFSETS[pinType] ?? 0;
     return { x, y: card.y + center + offset };
+  }
+
+  if (card.cardType === 'prompt') {
+    return { x, y: card.y + Math.round(totalH / 2) };
   }
 
   if (card.cardType === 'generator') {
@@ -307,14 +324,15 @@ export function getCardPinPosition(
       }
       return { x, y: card.y + 88 };
     }
+    const chunks = card.splitterConfig?.chunks ?? [];
     const cleanId = (pinId || '').replace(/^audio-/, '');
     const m = /^scene-(\d+)$/.exec(cleanId);
     const chunkIdx = m ? Number(m[1]) : 0;
-    const baseY = card.y + 204 + chunkIdx * 36;
+    const baseY = card.y + getSplitterChunkCenterY(chunks, chunkIdx);
     if (pinType === 'audio' || (pinId || '').startsWith('audio-')) {
-      return { x, y: baseY + 7 };
+      return { x, y: baseY + 8 };
     }
-    return { x, y: baseY - 7 };
+    return { x, y: baseY - 8 };
   }
 
   if (card.cardType === 'ducking') {
@@ -393,7 +411,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   sequenceSlotCount = 2,
   sequenceConnectedScenes = [],
   sequenceGlobalAudioCount = 0,
-  sequenceChainProgress,
+  promptLinks,
+  promptProgress,
   duckingVoiceCard,
   duckingMusicCard,
   splitterLinkedFileText,
@@ -404,6 +423,10 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   imagePrepInputCard,
   xmlMediaCard,
   xmlScriptCard,
+  onUpdatePromptConfig,
+  onRunPromptGeneration,
+  onCancelPromptGeneration,
+  onUpdateFileContent,
   onUpdateSequenceConfig,
   onUpdateStyleConfig,
   onUpdateSplitterConfig,
@@ -416,8 +439,6 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   onUpdatePremiereXmlConfig,
   onGeneratePremiereXml,
   onRenderSequence,
-  onGenerateChain,
-  onCancelChain,
   onStartConnection,
   onCompleteConnection,
 }) => {
@@ -435,6 +456,12 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   const [isRenaming, setIsRenaming] = useState(false);
   const [draftName, setDraftName] = useState('');
   const [isFormatMenuOpen, setIsFormatMenuOpen] = useState(false);
+  const [isFileExpanded, setIsFileExpanded] = useState(false);
+  const [fileDraft, setFileDraft] = useState(card.fileContent ?? '');
+  const [fileSavedBadge, setFileSavedBadge] = useState(false);
+  const fileSaveTimerRef = useRef<number | null>(null);
+  const fileSavedBadgeTimerRef = useRef<number | null>(null);
+  const fileTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [formatMenuPos, setFormatMenuPos] = useState<{
     top: number;
     left: number;
@@ -453,6 +480,38 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   const lastToggleSignalRef = useRef(playToggleSignal);
 
   useNodeScrollGuard(filterScrollRef, isMultiSelected, card.cardType);
+  useNodeScrollGuard(fileTextareaRef, isFileExpanded && (isMultiSelected || isSelectedForEdit), `${fileDraft.length}`);
+
+  useEffect(() => {
+    setFileDraft(card.fileContent ?? '');
+  }, [card.fileContent, card.id]);
+
+  useEffect(() => {
+    return () => {
+      if (fileSaveTimerRef.current) window.clearTimeout(fileSaveTimerRef.current);
+      if (fileSavedBadgeTimerRef.current) window.clearTimeout(fileSavedBadgeTimerRef.current);
+    };
+  }, []);
+
+  const isEditableTextFile =
+    card.cardType === 'file' &&
+    ['txt', 'md'].includes((card.fileExt || card.fileName?.split('.').pop() || '').toLowerCase());
+
+  const flushFileSave = useCallback(
+    (nextVal: string) => {
+      if (fileSaveTimerRef.current) {
+        window.clearTimeout(fileSaveTimerRef.current);
+        fileSaveTimerRef.current = null;
+      }
+      if (!onUpdateFileContent) return;
+      if (nextVal === (card.fileContent ?? '')) return;
+      onUpdateFileContent(card.id, nextVal);
+      setFileSavedBadge(true);
+      if (fileSavedBadgeTimerRef.current) window.clearTimeout(fileSavedBadgeTimerRef.current);
+      fileSavedBadgeTimerRef.current = window.setTimeout(() => setFileSavedBadge(false), 1800);
+    },
+    [card.fileContent, card.id, onUpdateFileContent]
+  );
 
   useEffect(() => {
     if (isRenaming && renameInputRef.current) {
@@ -467,7 +526,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       ((card.cardType === 'video' && !isMediaVideo) ||
         (card.cardType === 'generator' &&
           card.generatorConfig?.mode !== 'image' &&
-          card.generatorConfig?.mode !== 'markdown'))
+          card.generatorConfig?.mode !== 'markdown' &&
+          card.generatorConfig?.mode !== 'txt'))
   );
 
   const updateFormatMenuPosition = useCallback(() => {
@@ -566,8 +626,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
   const nativeDims = useMemo(() => getFormatDimensions(card.format), [card.format]);
   const previewBox = useMemo(
-    () => getCardPreviewBox(card.format, card.cardType),
-    [card.cardType, card.format]
+    () => getCardPreviewBox(card.format, card.cardType, card.splitterConfig?.chunks),
+    [card.cardType, card.format, card.splitterConfig?.chunks]
   );
   const iframeScale = previewBox.width / nativeDims.width;
 
@@ -800,11 +860,11 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   };
 
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || e.shiftKey) return;
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button, input')) return;
     e.stopPropagation();
     onBringToFront?.(card.id);
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) {
       onToggleMultiSelect?.(card.id);
       return;
     }
@@ -906,7 +966,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       onPointerDown={(e) => {
         onBringToFront?.(card.id);
         if (e.button === 0) e.stopPropagation();
-        if (e.button === 0 && (e.ctrlKey || e.metaKey)) {
+        if (e.button === 0 && (e.ctrlKey || e.metaKey || e.shiftKey)) {
           onToggleMultiSelect?.(card.id);
         }
       }}
@@ -914,7 +974,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       {/* Minimalist Single-Row Draggable Header */}
       <div
         onPointerDown={handleHeaderPointerDown}
-        className="flex h-[42px] cursor-grab items-center justify-between gap-2 border-b border-white/[0.06] bg-[#101014] px-3 active:cursor-grabbing select-none"
+        className="crods-glass-header flex h-[42px] cursor-grab items-center justify-between gap-2 border-b border-white/10 bg-[#121215]/75 px-3 backdrop-blur-md active:cursor-grabbing select-none"
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {card.cardType === 'audio' && isRenaming ? (
@@ -982,7 +1042,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
                 {card.title || t.cards.filterTitle}
               </span>
             </div>
-          ) : card.cardType === 'sequence' ||
+          ) : card.cardType === 'prompt' ||
+            card.cardType === 'sequence' ||
             card.cardType === 'style' ||
             card.cardType === 'splitter' ||
             card.cardType === 'ducking' ||
@@ -1060,7 +1121,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
                       onClick={startRename}
                       title={t.cards.renameFileBtn}
                       aria-label={t.cards.renameFileBtn}
-                      className="hidden h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-200 group-hover:inline-flex"
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-500 opacity-0 pointer-events-none transition-opacity hover:bg-white/[0.08] hover:text-zinc-200 group-hover:opacity-100 group-hover:pointer-events-auto"
                     >
                       <Pencil className="h-2.5 w-2.5" />
                     </button>
@@ -1072,19 +1133,52 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {(card.cardType === 'video' || card.cardType === 'file') && !isRenaming && (
-            <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-zinc-500">
-              v{card.version}
-              {card.cardType === 'file'
-                ? ` · .${card.fileExt ?? 'file'}`
-                : showHeaderFormatDropdown
-                  ? ''
-                  : ` · ${card.format}`}
-              {card.costRub > 0 ? ` · ${formatRub(card.costRub)}` : ''}
-            </span>
-          )}
-          {showHeaderFormatDropdown && onChangeFormat && (
+          {showHeaderFormatDropdown && onChangeFormat ? (
             <>
+              {/* Metadata slot replaced in-place by hover icons so 9:16 ⌄ never shifts horizontally */}
+              <div className="relative flex shrink-0 items-center justify-end">
+                {(card.cardType === 'video' || card.cardType === 'file') && !isRenaming && (
+                  <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-zinc-500 transition-opacity group-hover:opacity-0">
+                    v{card.version}
+                    {card.cardType === 'file' ? ` · .${card.fileExt ?? 'file'}` : ''}
+                    {card.costRub > 0 ? ` · ${formatRub(card.costRub)}` : ''}
+                  </span>
+                )}
+                {isRendering && (
+                  <span className="ml-1 inline-flex items-center gap-1 font-mono text-[10px] tabular-nums text-blue-400 transition-opacity group-hover:opacity-0">
+                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    <span>{progressPct}%</span>
+                  </span>
+                )}
+                <div className="pointer-events-none absolute right-0 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded bg-[#101014]/95 pl-1 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                  {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenFolder(card);
+                      }}
+                      title={t.common.openFolderTooltip}
+                      aria-label={t.common.openFolder}
+                      className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRequestDelete(card);
+                    }}
+                    title={t.cards.removeFromCanvasTitle}
+                    className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-rose-300"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
               <button
                 ref={formatTriggerRef}
                 type="button"
@@ -1096,7 +1190,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
                   setIsFormatMenuOpen((prev) => !prev);
                 }}
                 title={t.cards.changeFormatTitle}
-                className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-medium tabular-nums transition-colors ${
+                className={`inline-flex w-[48px] shrink-0 items-center justify-center gap-0.5 rounded border px-1 py-0.5 font-mono text-[9.5px] font-medium tabular-nums transition-colors ${
                   isFormatMenuOpen
                     ? 'border-blue-400/60 bg-blue-500/15 text-blue-200'
                     : 'border-white/[0.1] bg-white/[0.05] text-zinc-300 hover:border-blue-400/50 hover:bg-blue-500/15 hover:text-blue-200'
@@ -1104,7 +1198,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
               >
                 <span>{card.format}</span>
                 <ChevronDown
-                  className={`h-2.5 w-2.5 text-zinc-400 transition-transform duration-150 ${
+                  className={`h-2.5 w-2.5 shrink-0 text-zinc-400 transition-transform duration-150 ${
                     isFormatMenuOpen ? 'rotate-180 text-blue-200' : ''
                   }`}
                 />
@@ -1158,100 +1252,110 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
                   document.body
                 )}
             </>
+          ) : (
+            <>
+              {(card.cardType === 'video' || card.cardType === 'file') && !isRenaming && (
+                <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
+                  v{card.version}
+                  {card.cardType === 'file' ? ` · .${card.fileExt ?? 'file'}` : ` · ${card.format}`}
+                  {card.costRub > 0 ? ` · ${formatRub(card.costRub)}` : ''}
+                </span>
+              )}
+              {card.cardType === 'audio' && (
+                <span className="font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
+                  .{card.fileExt ?? 'mp3'}
+                </span>
+              )}
+              {card.cardType === 'filter' && (
+                <span className="font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
+                  {t.cards.filterBadge}
+                </span>
+              )}
+              {card.cardType === 'prompt' && (
+                <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.promptBadge}
+                </span>
+              )}
+              {card.cardType === 'sequence' && (
+                <span className="font-mono text-[10px] text-zinc-500 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.sequenceBadge}
+                </span>
+              )}
+              {card.cardType === 'style' && (
+                <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.styleBadge}
+                </span>
+              )}
+              {card.cardType === 'splitter' && (
+                <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.splitterBadge}
+                </span>
+              )}
+              {card.cardType === 'ducking' && (
+                <span className="font-mono text-[10px] text-orange-300/80 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.duckingBadge}
+                </span>
+              )}
+              {card.cardType === 'generator' && (
+                <span className="font-mono text-[10px] text-blue-300/85 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.generatorBadge}
+                </span>
+              )}
+              {card.cardType === 'subtitles' && (
+                <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.subtitlesBadge}
+                </span>
+              )}
+              {card.cardType === 'trim' && (
+                <span className="font-mono text-[10px] text-zinc-400 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.trimBadge}
+                </span>
+              )}
+              {card.cardType === 'image-prep' && (
+                <span className="font-mono text-[10px] text-purple-300/85 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.imagePrepBadge}
+                </span>
+              )}
+              {card.cardType === 'premiere-xml' && (
+                <span className="font-mono text-[10px] text-amber-300/85 group-hover:hidden">
+                  {t.nodeLibrary.extraNodes.xmlBadge}
+                </span>
+              )}
+              {isRendering && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10px] tabular-nums text-blue-400">
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                  <span>{progressPct}%</span>
+                </span>
+              )}
+              <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
+                {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenFolder(card);
+                    }}
+                    title={t.common.openFolderTooltip}
+                    aria-label={t.common.openFolder}
+                    className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRequestDelete(card);
+                  }}
+                  title={t.cards.removeFromCanvasTitle}
+                  className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-rose-300"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </>
           )}
-          {card.cardType === 'audio' && (
-            <span className="font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
-              .{card.fileExt ?? 'mp3'}
-            </span>
-          )}
-          {card.cardType === 'video' && linkedAudioCount > 0 && !isRendering && (
-            <span className="font-mono text-[10px] text-orange-300/90 group-hover:hidden">
-              {linkedAudioCount} {t.cards.audioCountSuffix}
-            </span>
-          )}
-          {card.cardType === 'filter' && (
-            <span className="font-mono text-[10px] tabular-nums text-zinc-500 group-hover:hidden">
-              {t.cards.filterBadge}
-            </span>
-          )}
-          {card.cardType === 'sequence' && (
-            <span className="font-mono text-[10px] text-zinc-500 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.sequenceBadge}
-            </span>
-          )}
-          {card.cardType === 'style' && (
-            <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.styleBadge}
-            </span>
-          )}
-          {card.cardType === 'splitter' && (
-            <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.splitterBadge}
-            </span>
-          )}
-          {card.cardType === 'ducking' && (
-            <span className="font-mono text-[10px] text-orange-300/80 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.duckingBadge}
-            </span>
-          )}
-          {card.cardType === 'generator' && (
-            <span className="font-mono text-[10px] text-blue-300/85 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.generatorBadge}
-            </span>
-          )}
-          {card.cardType === 'subtitles' && (
-            <span className="font-mono text-[10px] text-amber-300/80 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.subtitlesBadge}
-            </span>
-          )}
-          {card.cardType === 'trim' && (
-            <span className="font-mono text-[10px] text-zinc-400 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.trimBadge}
-            </span>
-          )}
-          {card.cardType === 'image-prep' && (
-            <span className="font-mono text-[10px] text-purple-300/85 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.imagePrepBadge}
-            </span>
-          )}
-          {card.cardType === 'premiere-xml' && (
-            <span className="font-mono text-[10px] text-amber-300/85 group-hover:hidden">
-              {t.nodeLibrary.extraNodes.xmlBadge}
-            </span>
-          )}
-          {isRendering && (
-            <span className="inline-flex items-center gap-1 font-mono text-[10px] tabular-nums text-blue-400">
-              <Loader2 className="h-2.5 w-2.5 animate-spin" />
-              <span>{progressPct}%</span>
-            </span>
-          )}
-          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex">
-            {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenFolder(card);
-                }}
-                title={t.common.openFolderTooltip}
-                aria-label={t.common.openFolder}
-                className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-zinc-100"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRequestDelete(card);
-              }}
-              title={t.cards.removeFromCanvasTitle}
-              className="rounded p-1 text-zinc-500 transition-colors hover:bg-white/[0.08] hover:text-rose-300"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
         </div>
       </div>
 
@@ -1303,52 +1407,89 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           </div>
         ) : (
           <div
-            className="flex items-center gap-3.5 bg-[#0E0F14] px-3.5"
-            style={{ width: `${previewBox.width}px`, height: `${previewBox.height}px` }}
+            className="flex flex-col bg-[#0E0F14]"
+            style={{ width: `${previewBox.width}px`, minHeight: `${previewBox.height}px` }}
           >
-            {renderFileTypeIcon()}
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="truncate font-mono text-xs font-semibold text-zinc-100">
-                {card.fileName || card.title}
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-zinc-400">
-                <span>{formatBytes(card.fileSizeBytes ?? card.fileContent?.length)}</span>
-                {typeof card.cutsCount === 'number' && card.cutsCount > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1">
-                      <Scissors className="h-3 w-3 text-indigo-400" />
-                      {card.cutsCount} {t.cards.cutSuffix}
+            <div
+              className="flex items-center gap-3.5 px-3.5"
+              style={{ height: `${previewBox.height}px` }}
+            >
+              {renderFileTypeIcon()}
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="truncate font-mono text-xs font-semibold text-zinc-100">
+                  {card.fileName || card.title}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums text-zinc-400">
+                  <span>{formatBytes(card.fileSizeBytes ?? fileDraft.length)}</span>
+                  {typeof card.cutsCount === 'number' && card.cutsCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1">
+                        <Scissors className="h-3 w-3 text-indigo-400" />
+                        {card.cutsCount} {t.cards.cutSuffix}
+                      </span>
+                    </>
+                  )}
+                  {card.durationLabel && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{card.durationLabel}</span>
+                    </>
+                  )}
+                </div>
+                {(card.workspaceRelPath || (onOpenFolder && card.diskPath)) && (
+                  <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-zinc-500 min-w-0">
+                    <span className="truncate" title={card.workspaceRelPath || undefined}>
+                      {card.workspaceRelPath || ''}
                     </span>
-                  </>
-                )}
-                {card.durationLabel && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{card.durationLabel}</span>
-                  </>
-                )}
-              </div>
-              <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-zinc-500 min-w-0">
-                <span className="truncate" title={card.workspaceRelPath || undefined}>
-                  {card.workspaceRelPath || t.common.folderNotConnected}
-                </span>
-                {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenFolder(card);
-                    }}
-                    title={t.common.openFolderTooltip}
-                    aria-label={t.common.openFolder}
-                    className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
-                  >
-                    <FolderOpen className="h-3 w-3" />
-                  </button>
+                    {onOpenFolder && (card.workspaceRelPath || card.diskPath) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenFolder(card);
+                        }}
+                        title={t.common.openFolderTooltip}
+                        aria-label={t.common.openFolder}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100"
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             </div>
+
+            {isEditableTextFile && isFileExpanded && (
+              <div
+                className="border-t border-white/[0.06] bg-[#0B0C10] px-3 py-2.5 space-y-1.5"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <textarea
+                  ref={fileTextareaRef}
+                  value={fileDraft}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFileDraft(nextVal);
+                    if (fileSaveTimerRef.current) window.clearTimeout(fileSaveTimerRef.current);
+                    fileSaveTimerRef.current = window.setTimeout(() => {
+                      flushFileSave(nextVal);
+                    }, 700);
+                  }}
+                  onBlur={() => flushFileSave(fileDraft)}
+                  placeholder={t.cards.emptyFilePlaceholder}
+                  rows={8}
+                  className="min-h-[140px] max-h-[260px] w-full resize-y overflow-y-auto rounded-lg border border-white/[0.1] bg-[#0F1016] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/60 focus:outline-none select-text"
+                />
+                {fileSavedBadge && (
+                  <div className="flex items-center justify-end gap-1 font-mono text-[9.5px] text-emerald-400">
+                    <Check className="h-2.5 w-2.5" />
+                    <span>{t.cards.savedToDisk}</span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )
       ) : card.cardType === 'filter' ? (
@@ -1549,6 +1690,19 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             </div>
           );
         })()
+      ) : card.cardType === 'prompt' ? (
+        <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
+          <PromptNodeBody
+            card={card}
+            isSelected={isMultiSelected || isSelectedForEdit}
+            targetScenes={promptLinks?.targetScenes ?? []}
+            inputCount={promptLinks?.inputCount ?? 0}
+            progress={promptProgress}
+            onUpdatePromptConfig={onUpdatePromptConfig}
+            onRunPromptGeneration={onRunPromptGeneration}
+            onCancelPromptGeneration={onCancelPromptGeneration}
+          />
+        </div>
       ) : card.cardType === 'sequence' ? (
         <div className="bg-[#0D0E13]" style={{ width: `${previewBox.width}px` }}>
           <SequenceNodeBody
@@ -1556,11 +1710,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             slotCount={sequenceSlotCount}
             connectedScenes={sequenceConnectedScenes}
             globalAudioCount={sequenceGlobalAudioCount}
-            chainProgress={sequenceChainProgress}
             onUpdateSequenceConfig={onUpdateSequenceConfig}
             onRenderSequence={onRenderSequence}
-            onGenerateChain={onGenerateChain}
-            onCancelChain={onCancelChain}
             onCancelRender={onCancelRender}
           />
         </div>
@@ -1849,7 +2000,14 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
               <span className="truncate">
                 {card.status === 'error' ? t.cards.generationError : t.cards.awaitingGeneration}
               </span>
-              <span className="shrink-0 tabular-nums">{card.format}</span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {linkedAudioCount > 0 && (
+                  <span className="rounded bg-orange-500/15 px-1.5 py-0.5 text-[9.5px] font-medium tabular-nums text-orange-300">
+                    {linkedAudioCount} {t.cards.audioCountSuffix}
+                  </span>
+                )}
+                <span className="tabular-nums">{card.format}</span>
+              </div>
             </div>
             <button
               type="button"
@@ -1883,6 +2041,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             compact={card.format === '9:16'}
             isRendering={isRendering}
             canRenderVideo={Boolean(card.code && !isMediaVideo)}
+            linkedAudioCount={linkedAudioCount}
             workspaceRelPath={card.workspaceRelPath}
             onTogglePlay={handleTogglePlay}
             onSeek={handleSeek}
@@ -1902,13 +2061,33 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
         )
       ) : card.cardType === 'file' ? (
         <div
-          className="flex h-[44px] items-center justify-end border-t border-white/[0.06] bg-[#101014] px-3"
+          className="flex h-[44px] items-center justify-between gap-2 border-t border-white/[0.06] bg-[#101014] px-3"
           onPointerDown={(e) => e.stopPropagation()}
         >
+          {isEditableTextFile && (
+            <button
+              type="button"
+              onClick={() => setIsFileExpanded((prev) => !prev)}
+              title={isFileExpanded ? t.cards.collapseFilePreview : t.cards.expandFilePreview}
+              aria-label={isFileExpanded ? t.cards.collapseFilePreview : t.cards.expandFilePreview}
+              className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[10.5px] font-medium transition-colors ${
+                isFileExpanded
+                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
+                  : 'border-white/[0.1] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.09] hover:text-white'
+              }`}
+            >
+              {isFileExpanded ? (
+                <ChevronUp className="h-3 w-3" />
+              ) : (
+                <ChevronDown className="h-3 w-3" />
+              )}
+              <span>{isFileExpanded ? t.cards.collapseFilePreview : t.cards.expandFilePreview}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onSelectForEdit(card.id)}
-            className={`inline-flex h-6 w-full items-center justify-center gap-1.5 rounded-full text-[11px] font-medium transition-colors ${
+            className={`inline-flex h-6 flex-1 min-w-0 items-center justify-center gap-1.5 rounded-full text-[11px] font-medium transition-colors ${
               isSelectedForEdit
                 ? 'bg-blue-500 text-white'
                 : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.15] hover:text-white'
@@ -2101,6 +2280,16 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       return renderTypedPin('exec', side, pinCenterY);
     }
 
+    if (card.cardType === 'prompt') {
+      return renderTypedPin(
+        'data',
+        side,
+        pinCenterY,
+        side === 'left' ? 'prompt-in' : 'prompt-out',
+        side === 'left' ? 'Context Data' : 'Prompt Output'
+      );
+    }
+
     if (card.cardType === 'sequence') {
       if (side === 'left') {
         return (
@@ -2138,24 +2327,27 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
       const chunks = card.splitterConfig?.chunks ?? [];
       return (
         <>
-          {chunks.map((ch, idx) => (
-            <React.Fragment key={ch.id}>
-              {renderTypedPin(
-                'data',
-                'right',
-                204 + idx * 36 - 7,
-                ch.id,
-                `${ch.label} Text (${ch.timecode})`
-              )}
-              {renderTypedPin(
-                'audio',
-                'right',
-                204 + idx * 36 + 7,
-                `audio-${ch.id}`,
-                `${ch.label} Audio (${ch.timecode})`
-              )}
-            </React.Fragment>
-          ))}
+          {chunks.map((ch, idx) => {
+            const cy = getSplitterChunkCenterY(chunks, idx);
+            return (
+              <React.Fragment key={ch.id}>
+                {renderTypedPin(
+                  'data',
+                  'right',
+                  cy - 8,
+                  ch.id,
+                  `${ch.label} Text (${ch.timecode})`
+                )}
+                {renderTypedPin(
+                  'audio',
+                  'right',
+                  cy + 8,
+                  `audio-${ch.id}`,
+                  `${ch.label} Audio (${ch.timecode})`
+                )}
+              </React.Fragment>
+            );
+          })}
         </>
       );
     }
@@ -2229,6 +2421,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
 
   return (
     <div
+      data-card-id={card.id}
       style={{
         position: 'absolute',
         left: `${card.x}px`,

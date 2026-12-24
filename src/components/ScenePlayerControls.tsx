@@ -29,6 +29,7 @@ interface ScenePlayerControlsProps {
   compact?: boolean;
   isRendering?: boolean;
   canRenderVideo?: boolean;
+  linkedAudioCount?: number;
   workspaceRelPath?: string;
   onTogglePlay: () => void;
   onSeek: (timeSec: number) => void;
@@ -63,6 +64,7 @@ export const ScenePlayerControls: React.FC<ScenePlayerControlsProps> = ({
   compact = false,
   isRendering = false,
   canRenderVideo = false,
+  linkedAudioCount = 0,
   workspaceRelPath,
   onTogglePlay,
   onSeek,
@@ -111,6 +113,12 @@ export const ScenePlayerControls: React.FC<ScenePlayerControlsProps> = ({
             background: `linear-gradient(to right, #60a5fa ${progressPct}%, rgba(255,255,255,0.12) ${progressPct}%)`,
           }}
         />
+
+        {linkedAudioCount > 0 && (
+          <span className="inline-flex shrink-0 items-center rounded bg-orange-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-medium tabular-nums text-orange-300">
+            {linkedAudioCount} {t.cards.audioCountSuffix}
+          </span>
+        )}
 
         <span className="shrink-0 font-mono text-[10px] tabular-nums text-zinc-500">
           {formatTimecode(currentTime)}/{formatTimecode(safeDuration)}

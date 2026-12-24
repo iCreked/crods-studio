@@ -41,19 +41,20 @@ export const AnimatedModal: React.FC<AnimatedModalProps> = ({
 
   return (
     <div
+      data-modal-backdrop="true"
       onClick={onClose}
       style={{ transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)' }}
-      className={`fixed inset-0 z-50 transition-all duration-200 ${containerClassName} ${
+      className={`fixed inset-0 z-50 transition-all duration-[180ms] ${containerClassName} ${
         visible
-          ? 'bg-black/75 backdrop-blur-md opacity-100'
+          ? 'bg-black/68 backdrop-blur-md opacity-100'
           : 'bg-black/0 backdrop-blur-none opacity-0 pointer-events-none'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
         style={{ transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)' }}
-        className={`w-full transition-all duration-200 ${
-          visible ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-[0.96] translate-y-2'
+        className={`w-full transition-all duration-[180ms] ${
+          visible ? 'opacity-100 scale-100 translate-y-0' : 'opacity-0 scale-[0.96] translate-y-1.5'
         }`}
       >
         {children}

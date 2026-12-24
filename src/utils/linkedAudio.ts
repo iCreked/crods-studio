@@ -71,7 +71,8 @@ export function getCardSourcePinType(card: CanvasCard | undefined): PinType {
     card.cardType === 'style' ||
     card.cardType === 'splitter' ||
     card.cardType === 'subtitles' ||
-    card.cardType === 'premiere-xml'
+    card.cardType === 'premiere-xml' ||
+    card.cardType === 'prompt'
   ) {
     return 'data';
   }
@@ -200,6 +201,9 @@ export function cardSupportsSidePin(
     if (side === 'left') return pinType === 'exec' || pinType === 'audio' || pinType === 'data';
     return pinType === 'data';
   }
+  if (card.cardType === 'prompt') {
+    return pinType === 'data';
+  }
   // Source cards (audio / image / file) expose Output pin strictly on the right side
   return side === 'right' && getCardSourcePinType(card) === pinType;
 }
@@ -275,6 +279,15 @@ export function isCompatiblePinConnection(
       if (inCard.cardType === 'splitter') {
         return outCard.cardType === 'file' && !isImageCard(outCard);
       }
+      if (inCard.cardType === 'prompt') {
+        return (
+          (outCard.cardType === 'file' && !isImageCard(outCard)) ||
+          outCard.cardType === 'splitter' ||
+          outCard.cardType === 'style' ||
+          outCard.cardType === 'subtitles' ||
+          outCard.cardType === 'premiere-xml'
+        );
+      }
       if (inCard.cardType === 'premiere-xml') {
         return (
           (outCard.cardType === 'file' && !isImageCard(outCard)) ||
@@ -287,7 +300,8 @@ export function isCompatiblePinConnection(
           outCard.cardType === 'style' ||
           outCard.cardType === 'subtitles' ||
           outCard.cardType === 'splitter' ||
-          outCard.cardType === 'premiere-xml'
+          outCard.cardType === 'premiere-xml' ||
+          outCard.cardType === 'prompt'
         );
       }
       return false;
@@ -753,6 +767,43 @@ function resolveExecBranchStream(
           });
         }
       }
+    } else if (pinType === 'data' && peer.cardType === 'prompt') {
+      // Forward upstream Style / Subtitles / Script files wired into Prompt's left Data pin.
+      for (const pConn of connections) {
+        if (pConn.toCardId !== peer.id) continue;
+        if (resolveConnectionPinType(pConn, cardMap) !== 'data') continue;
+        const pSrc = cardMap.get(pConn.fromCardId);
+        if (!pSrc) continue;
+        if (pSrc.cardType === 'style' && !merged.styleConfig) {
+          merged.styleConfig = pSrc.styleConfig ?? DEFAULT_STYLE_CONFIG;
+          merged.styleNodeId = pSrc.id;
+        } else if (pSrc.cardType === 'subtitles' && !merged.subtitlesConfig) {
+          merged.subtitlesConfig = pSrc.subtitlesConfig ?? DEFAULT_SUBTITLES_CONFIG;
+          merged.subtitlesNodeId = pSrc.id;
+        } else if (pSrc.cardType === 'file' && !isImageCard(pSrc) && !seen.file.has(pSrc.id)) {
+          seen.file.add(pSrc.id);
+          merged.files.push(pSrc);
+        } else if (pSrc.cardType === 'splitter') {
+          const pPinId = pConn.fromPinId;
+          const pChunks = pSrc.splitterConfig?.chunks ?? [];
+          const pMatched = pPinId ? pChunks.find((ch) => ch.id === pPinId) : pChunks[0];
+          if (pMatched) {
+            const refId = `${pSrc.id}:${pMatched.id}`;
+            if (!seen.chunk.has(refId)) {
+              seen.chunk.add(refId);
+              merged.scriptChunks.push({
+                id: refId,
+                splitterId: pSrc.id,
+                chunkId: pMatched.id,
+                label: pMatched.label,
+                timecode: pMatched.timecode,
+                text: pMatched.text,
+                targetDurationSec: pSrc.splitterConfig?.targetDurationSec,
+              });
+            }
+          }
+        }
+      }
     } else if (
       pinType === 'data' &&
       ((peer.cardType === 'file' && !isImageCard(peer)) ||
@@ -966,6 +1017,38 @@ export function getPremiereXmlInputs(
     }
   }
   return { mediaCard, scriptCard };
+}
+
+/** Resolves downstream target scenes (`video` / `generator`) and upstream data inputs wired to a Prompt node. */
+export function getPromptNodeLinks(
+  promptCardId: string | null | undefined,
+  cards: CanvasCard[],
+  connections: CanvasConnection[]
+): {
+  targetScenes: CanvasCard[];
+  inputCount: number;
+} {
+  if (!promptCardId) return { targetScenes: [], inputCount: 0 };
+  const cardMap = new Map(cards.map((c) => [c.id, c]));
+  const targets: CanvasCard[] = [];
+  const seenTargets = new Set<string>();
+  let inputCount = 0;
+
+  for (const conn of connections) {
+    if (resolveConnectionPinType(conn, cardMap) !== 'data') continue;
+    if (conn.fromCardId === promptCardId) {
+      const target = cardMap.get(conn.toCardId);
+      if (target && (target.cardType === 'video' || target.cardType === 'generator') && !seenTargets.has(target.id)) {
+        seenTargets.add(target.id);
+        targets.push(target);
+      }
+    } else if (conn.toCardId === promptCardId) {
+      inputCount++;
+    }
+  }
+
+  targets.sort((a, b) => (a.y !== b.y ? a.y - b.y : a.x - b.x));
+  return { targetScenes: targets, inputCount };
 }
 
 /** Resolves the optional Audio Track wired into a Script Splitter node's left orange pin. */

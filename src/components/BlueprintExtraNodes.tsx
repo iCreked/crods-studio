@@ -20,7 +20,9 @@ import {
   Sparkles,
   Square,
   VolumeX,
+  Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useNodeScrollGuard } from '../hooks/useNodeScrollGuard';
@@ -33,6 +35,8 @@ import type {
   PremiereMinPauseSec,
   PremiereSilenceThresholdDb,
   PremiereXmlConfig,
+  PromptGenerationMode,
+  PromptNodeConfig,
   ScriptChunkDurationSec,
   ScriptSplitterConfig,
   SequenceConfig,
@@ -52,17 +56,19 @@ import {
   DEFAULT_GENERATOR_CONFIG,
   DEFAULT_IMAGE_PREP_CONFIG,
   DEFAULT_PREMIERE_XML_CONFIG,
+  DEFAULT_PROMPT_CONFIG,
   DEFAULT_SEQUENCE_CONFIG,
   DEFAULT_SPLITTER_CONFIG,
   DEFAULT_STYLE_CONFIG,
   DEFAULT_SUBTITLES_CONFIG,
   DEFAULT_TRIM_CONFIG,
+  SPLITTER_CHUNK_GAP_PX,
+  SPLITTER_DURATION_OPTIONS,
   buildImagePrepCssSummary,
+  getSplitterChunkRowHeight,
   normalizeHexColor,
   splitScriptLocally,
 } from '../utils/scriptSplitter';
-
-const DURATION_OPTIONS: ScriptChunkDurationSec[] = [6, 8, 10, 12];
 
 interface CustomSelectOption<T extends string | number> {
   value: T;
@@ -239,16 +245,168 @@ function CustomSelect<T extends string | number>({
   );
 }
 
+export interface PromptBodyProps {
+  card: CanvasCard;
+  isSelected: boolean;
+  targetScenes: CanvasCard[];
+  inputCount: number;
+  progress?: { current: number; total: number } | null;
+  onUpdatePromptConfig?: (cardId: string, next: PromptNodeConfig) => void;
+  onRunPromptGeneration?: (card: CanvasCard) => void;
+  onCancelPromptGeneration?: (cardId: string) => void;
+}
+
+export const PromptNodeBody: React.FC<PromptBodyProps> = ({
+  card,
+  isSelected,
+  targetScenes,
+  inputCount,
+  progress,
+  onUpdatePromptConfig,
+  onRunPromptGeneration,
+  onCancelPromptGeneration,
+}) => {
+  const { t } = useI18n();
+  const cfg = card.promptConfig ?? DEFAULT_PROMPT_CONFIG;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useNodeScrollGuard(textareaRef, isSelected, `${cfg.promptText.length}`);
+  const isRunning = Boolean(progress);
+
+  const patch = (next: Partial<PromptNodeConfig>) =>
+    onUpdatePromptConfig?.(card.id, { ...cfg, ...next });
+
+  const canRun = targetScenes.length > 0 && !isRunning;
+
+  return (
+    <div className="space-y-2.5 p-3">
+      <textarea
+        ref={textareaRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        value={cfg.promptText}
+        onChange={(e) => patch({ promptText: e.target.value })}
+        placeholder={t.nodeLibrary.extraNodes.promptPlaceholder}
+        rows={4}
+        className={`h-[88px] w-full resize-none rounded-lg border border-white/[0.1] bg-[#0C0C10] px-2.5 py-2 text-[11px] leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:border-amber-400/60 focus:outline-none select-text ${
+          isSelected ? 'overflow-y-auto' : 'overflow-y-hidden'
+        }`}
+      />
+
+      {/* Mode toggle: Sequential vs Parallel */}
+      <div
+        className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#0C0C10] p-0.5"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {(
+          [
+            { value: 'sequential', label: t.nodeLibrary.extraNodes.promptModeSequential },
+            { value: 'parallel', label: t.nodeLibrary.extraNodes.promptModeParallel },
+          ] as Array<{ value: PromptGenerationMode; label: string }>
+        ).map((opt) => {
+          const active = cfg.mode === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => patch({ mode: opt.value })}
+              className={`h-6 rounded-md px-1.5 text-[10px] font-medium transition-colors truncate ${
+                active
+                  ? 'bg-amber-500/90 text-zinc-950 font-semibold'
+                  : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Auto-Render Sequence Checkbox */}
+      <button
+        type="button"
+        onPointerDown={(e) => e.stopPropagation()}
+        onClick={() => patch({ autoRenderSequence: !cfg.autoRenderSequence })}
+        className={`flex h-7 w-full items-center gap-2 rounded-lg border px-2 text-[10.5px] transition-colors ${
+          cfg.autoRenderSequence
+            ? 'border-amber-400/40 bg-amber-500/12 text-amber-100'
+            : 'border-white/[0.08] bg-white/[0.02] text-zinc-300 hover:bg-white/[0.06]'
+        }`}
+      >
+        <span
+          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+            cfg.autoRenderSequence
+              ? 'border-amber-400 bg-amber-500 text-zinc-950'
+              : 'border-white/20 bg-[#0B0C10] text-transparent'
+          }`}
+        >
+          <Check className="h-2.5 w-2.5" />
+        </span>
+        <span className="truncate">{t.nodeLibrary.extraNodes.promptAutoRender}</span>
+      </button>
+
+      {/* Targets & Inputs count */}
+      <div className="flex items-center justify-between gap-2 font-mono text-[9.5px] text-zinc-500">
+        <span className={targetScenes.length > 0 ? 'text-amber-300/90' : ''}>
+          {targetScenes.length > 0
+            ? t.nodeLibrary.extraNodes.promptTargetsLabel(targetScenes.length)
+            : t.nodeLibrary.extraNodes.promptNoTargets}
+        </span>
+        {inputCount > 0 && (
+          <span className="shrink-0 text-zinc-400">
+            in: {inputCount}
+          </span>
+        )}
+      </div>
+
+      {/* Generate All / Stop Button */}
+      {isRunning && progress ? (
+        <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+            <div
+              className="h-full bg-amber-400 transition-all duration-200"
+              style={{
+                width: `${Math.max(
+                  6,
+                  Math.round((progress.current / Math.max(1, progress.total)) * 100)
+                )}%`,
+              }}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => onCancelPromptGeneration?.(card.id)}
+            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>
+              {t.nodeLibrary.extraNodes.promptStopProgress(progress.current, progress.total)}
+            </span>
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={!canRun}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => onRunPromptGeneration?.(card)}
+          className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500"
+        >
+          <Zap className="h-3.5 w-3.5 shrink-0 fill-current" />
+          <span className="truncate">
+            {t.nodeLibrary.extraNodes.promptGenerateBtn(targetScenes.length)}
+          </span>
+        </button>
+      )}
+    </div>
+  );
+};
+
 export interface SequenceBodyProps {
   card: CanvasCard;
   slotCount: number;
   connectedScenes: Array<{ slotIndex: number; pinId: string; card: CanvasCard }>;
   globalAudioCount: number;
-  chainProgress?: { current: number; total: number } | null;
   onUpdateSequenceConfig?: (cardId: string, next: SequenceConfig) => void;
   onRenderSequence?: (card: CanvasCard) => void;
-  onGenerateChain?: (card: CanvasCard) => void;
-  onCancelChain?: (cardId: string) => void;
   onCancelRender?: (cardId: string) => void;
 }
 
@@ -257,20 +415,13 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
   slotCount,
   connectedScenes,
   globalAudioCount,
-  chainProgress,
   onUpdateSequenceConfig,
   onRenderSequence,
-  onGenerateChain,
-  onCancelChain,
   onCancelRender,
 }) => {
   const { t } = useI18n();
   const cfg = card.sequenceConfig ?? DEFAULT_SEQUENCE_CONFIG;
   const isRendering = card.status === 'rendering';
-  const isChainRunning = Boolean(chainProgress);
-  const emptyScenesCount = connectedScenes.filter(
-    (s) => s.card.cardType === 'video' && !s.card.code && !s.card.mediaUrl
-  ).length;
   const pct = Math.max(0, Math.min(100, Math.round(card.progressPercent ?? 0)));
   const slotMap = new Map(connectedScenes.map((s) => [s.slotIndex, s.card]));
 
@@ -339,31 +490,7 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
           </span>
         </div>
 
-        {isChainRunning && chainProgress ? (
-          <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
-              <div
-                className="h-full bg-amber-400 transition-all duration-200"
-                style={{
-                  width: `${Math.max(
-                    6,
-                    Math.round((chainProgress.current / Math.max(1, chainProgress.total)) * 100)
-                  )}%`,
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              onClick={() => onCancelChain?.(card.id)}
-              className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] font-medium text-rose-200 hover:bg-rose-500/25"
-            >
-              <X className="h-3.5 w-3.5" />
-              <span>
-                Stop · Generating {chainProgress.current} / {chainProgress.total}...
-              </span>
-            </button>
-          </div>
-        ) : isRendering ? (
+        {isRendering ? (
           <div className="space-y-1.5" onPointerDown={(e) => e.stopPropagation()}>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
               <div
@@ -381,33 +508,17 @@ export const SequenceNodeBody: React.FC<SequenceBodyProps> = ({
             </button>
           </div>
         ) : (
-          <div className="flex w-full min-w-0 items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              disabled={emptyScenesCount === 0}
-              onClick={() => onGenerateChain?.(card)}
-              title={
-                emptyScenesCount > 0
-                  ? `Generate ${emptyScenesCount} empty scene(s) sequentially`
-                  : 'Connect empty scene nodes to Then slots first'
-              }
-              className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 overflow-hidden rounded-lg border border-amber-400/35 bg-amber-500/15 px-1.5 text-[10px] font-semibold text-amber-200 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:border-white/[0.08] disabled:bg-white/[0.04] disabled:text-zinc-500"
-            >
-              <span className="truncate whitespace-nowrap">
-                ⚡ Generate{emptyScenesCount > 0 ? ` (${emptyScenesCount})` : ''}
-              </span>
-            </button>
-            <button
-              type="button"
-              disabled={connectedScenes.length === 0}
-              onClick={() => onRenderSequence?.(card)}
-              title={t.nodeLibrary.extraNodes.sequenceRenderBtn}
-              className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 overflow-hidden rounded-lg bg-zinc-100 px-1.5 text-[10.5px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
-            >
-              <Film className="h-3 w-3 shrink-0" />
-              <span className="truncate whitespace-nowrap">{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            disabled={connectedScenes.length === 0}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => onRenderSequence?.(card)}
+            title={t.nodeLibrary.extraNodes.sequenceRenderBtn}
+            className="flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-zinc-100 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-white disabled:cursor-not-allowed disabled:bg-white/[0.08] disabled:text-zinc-500"
+          >
+            <Film className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate whitespace-nowrap">{t.nodeLibrary.extraNodes.sequenceRenderBtn}</span>
+          </button>
         )}
       </div>
     </div>
@@ -573,12 +684,60 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
   const { t } = useI18n();
   const cfg = card.splitterConfig ?? DEFAULT_SPLITTER_CONFIG;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const chunksRef = useRef<HTMLDivElement>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingChunkId, setPlayingChunkId] = useState<string | null>(null);
   useNodeScrollGuard(textareaRef, isSelected, `${cfg.rawText.length}`);
-  useNodeScrollGuard(chunksRef, isSelected, `${cfg.chunks.length}`);
+
+  useEffect(() => {
+    return () => {
+      if (previewAudioRef.current) {
+        previewAudioRef.current.pause();
+        previewAudioRef.current.src = '';
+        previewAudioRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopChunkPreview = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.currentTime = 0;
+    }
+    setPlayingChunkId(null);
+  }, []);
+
+  const toggleChunkAudio = useCallback(
+    (e: React.MouseEvent, chunkId: string, audioUrl?: string) => {
+      e.stopPropagation();
+      if (!audioUrl) return;
+      if (playingChunkId === chunkId) {
+        stopChunkPreview();
+        return;
+      }
+      if (!previewAudioRef.current) {
+        previewAudioRef.current = new Audio();
+        previewAudioRef.current.onended = () => setPlayingChunkId(null);
+        previewAudioRef.current.onerror = () => setPlayingChunkId(null);
+      } else {
+        previewAudioRef.current.pause();
+      }
+      previewAudioRef.current.src = audioUrl;
+      setPlayingChunkId(chunkId);
+      void previewAudioRef.current.play().catch(() => setPlayingChunkId(null));
+    },
+    [playingChunkId, stopChunkPreview]
+  );
+
+  const sourceText = (cfg.rawText || linkedFileText || '').trim();
+  const canSplit = Boolean(sourceText || linkedAudioCard) && !isSplittingAudio;
 
   const handleSplit = () => {
-    const sourceText = (cfg.rawText || linkedFileText || '').trim();
+    if (!canSplit) return;
+    stopChunkPreview();
+    if (!sourceText && linkedAudioCard && onSplitScriptWithAudio) {
+      onSplitScriptWithAudio(card, []);
+      return;
+    }
     const chunks = splitScriptLocally(sourceText, cfg.targetDurationSec);
     onUpdateSplitterConfig?.(card.id, {
       ...cfg,
@@ -591,7 +750,7 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
   };
 
   return (
-    <div className="space-y-2 p-3">
+    <div className="p-3">
       <textarea
         ref={textareaRef}
         onPointerDown={(e) => e.stopPropagation()}
@@ -613,14 +772,14 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
         }`}
       />
 
-      <div className="flex items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="mt-2 flex items-center gap-1.5" onPointerDown={(e) => e.stopPropagation()}>
         <CustomSelect<ScriptChunkDurationSec>
           value={cfg.targetDurationSec}
           accent="amber"
           className="w-[74px] shrink-0 font-mono"
           menuMinWidth={136}
           ariaLabel={t.nodeLibrary.extraNodes.splitterDurationLabel}
-          options={DURATION_OPTIONS.map((sec) => ({
+          options={SPLITTER_DURATION_OPTIONS.map((sec) => ({
             value: sec,
             triggerLabel: `${sec}s`,
             label: `${t.nodeLibrary.extraNodes.splitterDurationLabel}: ${sec}s`,
@@ -635,46 +794,79 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
 
         <button
           type="button"
-          disabled={isSplittingAudio}
+          disabled={!canSplit}
           onClick={handleSplit}
-          className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-wait disabled:opacity-70"
+          className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500"
         >
-          <Scissors className="h-3 w-3" />
-          <span>{isSplittingAudio ? 'Splitting audio...' : t.nodeLibrary.extraNodes.splitterSplitBtn}</span>
+          {isSplittingAudio ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Scissors className="h-3 w-3" />
+          )}
+          <span className="truncate">
+            {isSplittingAudio ? 'Splitting...' : t.nodeLibrary.extraNodes.splitterSplitBtn}
+          </span>
         </button>
       </div>
 
-      <div className="flex h-[14px] items-center justify-between font-mono text-[9.5px] text-zinc-500">
+      <div className="mt-2 flex h-[16px] items-center justify-between font-mono text-[9.5px] text-zinc-500">
         <span>
           {cfg.chunks.length > 0
             ? t.nodeLibrary.extraNodes.splitterChunkCount(cfg.chunks.length)
             : t.nodeLibrary.extraNodes.splitterNoChunks}
         </span>
-        <span className={linkedAudioCard ? 'text-orange-300' : ''}>
+        <span className={linkedAudioCard ? 'text-orange-300 truncate max-w-[140px]' : ''}>
           {linkedAudioCard ? `♪ ${linkedAudioCard.title.slice(0, 14)}` : t.nodeLibrary.extraNodes.splitterWordsPerSec}
         </span>
       </div>
 
       {cfg.chunks.length > 0 && (
         <div
-          ref={chunksRef}
-          className={`space-y-1 ${
-            isSelected ? 'overflow-y-auto' : 'overflow-hidden'
-          }`}
+          className="mt-2 flex flex-col"
+          style={{ gap: `${SPLITTER_CHUNK_GAP_PX}px` }}
         >
-          {cfg.chunks.map((chunk) => (
-            <div
-              key={chunk.id}
-              className="flex h-[32px] items-center justify-between gap-2 rounded-md border border-amber-500/20 bg-amber-500/[0.05] px-2"
-              title={chunk.text}
-            >
-              <span className="truncate text-[10px] text-zinc-200">{chunk.text}</span>
-              <span className="shrink-0 font-mono text-[9px] text-amber-300/90">
-                {chunk.audioUrl ? '♪ ' : ''}
-                {chunk.label} · {chunk.timecode}
-              </span>
-            </div>
-          ))}
+          {cfg.chunks.map((chunk) => {
+            const rowH = getSplitterChunkRowHeight(chunk);
+            const isChunkPlaying = playingChunkId === chunk.id;
+            return (
+              <div
+                key={chunk.id}
+                style={{ height: `${rowH}px` }}
+                className="flex flex-col justify-between overflow-hidden rounded-md border border-amber-500/20 bg-amber-500/[0.05] px-2 py-1"
+              >
+                <div className="flex h-[18px] shrink-0 items-center justify-between gap-1.5">
+                  <span className="truncate font-mono text-[9.5px] font-medium text-amber-300/95">
+                    {chunk.label} · {chunk.timecode}
+                  </span>
+                  {chunk.audioUrl && (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => toggleChunkAudio(e, chunk.id, chunk.audioUrl)}
+                      aria-label={isChunkPlaying ? t.cards.pause : t.cards.play}
+                      title={isChunkPlaying ? t.cards.pause : t.cards.play}
+                      className={`inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded transition-colors ${
+                        isChunkPlaying
+                          ? 'bg-orange-500 text-zinc-950'
+                          : 'bg-orange-500/20 text-orange-200 hover:bg-orange-500/35'
+                      }`}
+                    >
+                      {isChunkPlaying ? (
+                        <Square className="h-2 w-2 fill-current" />
+                      ) : (
+                        <Play className="h-2 w-2 translate-x-[0.5px] fill-current" />
+                      )}
+                    </button>
+                  )}
+                </div>
+                {chunk.text ? (
+                  <p className="flex-1 overflow-hidden whitespace-pre-wrap break-words text-[10px] leading-[15px] text-zinc-200">
+                    {chunk.text}
+                  </p>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
@@ -928,9 +1120,10 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
   const modeDotColor =
     cfg.mode === 'image'
       ? 'bg-purple-400'
-      : cfg.mode === 'markdown'
+      : cfg.mode === 'markdown' || cfg.mode === 'txt'
         ? 'bg-yellow-400'
         : 'bg-zinc-100';
+  const useStudioArch = cfg.useStudioArchitecture !== false;
 
   return (
     <div className="space-y-2.5 p-3">
@@ -943,16 +1136,49 @@ export const GeneratorNodeBody: React.FC<GeneratorBodyProps> = ({
         </div>
         <CustomSelect<GeneratorOutputMode>
           value={cfg.mode}
-          accent={cfg.mode === 'markdown' ? 'amber' : 'blue'}
+          accent={cfg.mode === 'markdown' || cfg.mode === 'txt' ? 'amber' : 'blue'}
           ariaLabel={t.nodeLibrary.extraNodes.generatorModeLabel}
           options={[
             { value: 'video', label: t.nodeLibrary.extraNodes.generatorModeVideo },
             { value: 'image', label: t.nodeLibrary.extraNodes.generatorModeImage },
             { value: 'markdown', label: t.nodeLibrary.extraNodes.generatorModeMarkdown },
+            { value: 'txt', label: t.nodeLibrary.extraNodes.generatorModeTxt },
           ]}
           onChange={(mode) => patch({ mode })}
         />
       </div>
+
+      {cfg.mode === 'txt' && (
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => patch({ useStudioArchitecture: !useStudioArch })}
+          title={t.nodeLibrary.extraNodes.generatorStudioArchHint}
+          className={`flex min-h-[30px] w-full items-center justify-between gap-2 rounded-lg border px-2 py-1 text-left text-[10px] transition-colors ${
+            useStudioArch
+              ? 'border-amber-400/40 bg-amber-500/12 text-amber-100'
+              : 'border-white/[0.08] bg-white/[0.02] text-zinc-400 hover:bg-white/[0.06]'
+          }`}
+        >
+          <span className="min-w-0 truncate font-medium">
+            {t.nodeLibrary.extraNodes.generatorStudioArchLabel}
+          </span>
+          <span
+            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors ${
+              useStudioArch
+                ? 'border-amber-400/60 bg-amber-500/85'
+                : 'border-white/[0.12] bg-white/[0.08]'
+            }`}
+          >
+            <span
+              style={{
+                transform: useStudioArch ? 'translateX(13px)' : 'translateX(2px)',
+              }}
+              className="inline-block h-2.5 w-2.5 rounded-full bg-white shadow transition-transform duration-150"
+            />
+          </span>
+        </button>
+      )}
 
       <div className="space-y-1" onPointerDown={(e) => e.stopPropagation()}>
         <input
@@ -1532,6 +1758,7 @@ export const PremiereXmlNodeBody: React.FC<PremiereXmlBodyProps> = ({
 
 // Lightweight static Blueprint card icons exported for header reuse
 export const EXTRA_NODE_ICONS = {
+  prompt: Wand2,
   sequence: Layers,
   style: Palette,
   splitter: Scissors,

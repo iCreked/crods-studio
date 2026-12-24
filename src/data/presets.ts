@@ -315,6 +315,7 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   tts: { ...DEFAULT_TTS_SETTINGS },
   currency: { code: 'RUB', label: '₽' },
   language: 'en',
+  uiEffectsEnabled: true,
 };
 
 export function ensureProvidersInSettings(
@@ -366,6 +367,7 @@ export function ensureProvidersInSettings(
     },
     currency: first?.currency ?? currency,
     language,
+    uiEffectsEnabled: raw?.uiEffectsEnabled !== false,
   };
 }
 

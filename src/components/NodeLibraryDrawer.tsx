@@ -7,7 +7,6 @@ import {
   ChevronRight,
   FileCode2,
   Film,
-  Frame,
   GripVertical,
   Image as ImageIcon,
   Layers,
@@ -20,15 +19,17 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
-  Type,
   Video,
+  Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { getCardPreviewBox } from './CanvasCard';
 import type { SceneFormat } from '../types/studio';
 
 export type NodeLibraryPresetKind =
+  | 'prompt'
   | 'empty-video'
   | 'generator'
   | 'sequence'
@@ -39,16 +40,13 @@ export type NodeLibraryPresetKind =
   | 'image-prep'
   | 'splitter'
   | 'ducking'
-  | 'premiere-xml'
-  | 'text-note'
-  | 'group-frame';
+  | 'premiere-xml';
 export type NodeLibraryCategory =
   | 'favorites'
   | 'all'
   | 'scenes'
   | 'inheritance'
-  | 'data-audio'
-  | 'layout';
+  | 'data-audio';
 export type NodeLibrarySortMode = 'default' | 'alpha' | 'favorites';
 
 export const NODE_PRESET_DRAG_MIME = 'application/x-crods-node-preset';
@@ -95,6 +93,49 @@ const NodeVisualBody: React.FC<{
   fullSize?: boolean;
 }> = ({ kind, format, fullSize = false }) => {
   const { t } = useI18n();
+  if (kind === 'prompt') {
+    const box = getCardPreviewBox(format, 'prompt');
+    return (
+      <div
+        className="relative rounded-[14px] border border-white/[0.11] bg-[#121217] shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
+        style={{ width: `${box.width}px` }}
+      >
+        <span className="absolute -left-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
+        <span className="absolute -right-[6px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-[3px] border border-[#0B0B0F] bg-[#EAB308]" />
+
+        <div className="flex h-[42px] items-center justify-between border-b border-white/[0.06] px-3.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <Wand2 className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span className="truncate text-[12px] font-medium text-zinc-100">
+              {t.nodeLibrary.presets.promptTitle}
+            </span>
+          </div>
+          <span className="font-mono text-[10px] text-amber-300/80">
+            {t.nodeLibrary.extraNodes.promptBadge}
+          </span>
+        </div>
+
+        <div className="space-y-2 bg-[#0D0E13] p-3">
+          <div className="h-14 rounded-lg border border-white/[0.08] bg-[#0C0C10] px-2.5 py-2 text-[10px] text-zinc-500 line-clamp-2">
+            {t.nodeLibrary.extraNodes.promptPlaceholder}
+          </div>
+          <div className="grid grid-cols-2 gap-1 rounded-lg border border-white/[0.08] bg-[#0C0C10] p-0.5 text-[9.5px]">
+            <div className="flex h-5 items-center justify-center rounded bg-amber-500/90 font-semibold text-zinc-950 truncate px-1">
+              {t.nodeLibrary.extraNodes.promptModeSequential}
+            </div>
+            <div className="flex h-5 items-center justify-center rounded text-zinc-400 truncate px-1">
+              {t.nodeLibrary.extraNodes.promptModeParallel}
+            </div>
+          </div>
+          <div className="flex h-7 items-center justify-center gap-1 rounded-lg bg-amber-500/90 text-[10.5px] font-semibold text-zinc-950">
+            <Zap className="h-3 w-3 fill-current" />
+            <span>{t.nodeLibrary.extraNodes.promptGenerateBtn(3)}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (kind === 'empty-video') {
     const box = getCardPreviewBox(format, 'video');
     const width = fullSize ? box.width : 280;
@@ -583,47 +624,6 @@ const NodeVisualBody: React.FC<{
     );
   }
 
-  if (kind === 'text-note') {
-    const width = fullSize ? 280 : 256;
-    return (
-      <div
-        className="relative rounded-xl border border-amber-400/30 bg-[#17161B]/95 p-3.5 shadow-[0_18px_46px_rgba(0,0,0,0.65)]"
-        style={{ width: `${width}px` }}
-      >
-        <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-amber-200">
-          <Type className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">{t.canvas.textBtn}</span>
-        </div>
-        <div className="space-y-1.5">
-          <div className="h-2.5 w-4/5 rounded bg-zinc-200/80" />
-          <div className="h-2 w-full rounded bg-zinc-400/40" />
-          <div className="h-2 w-3/5 rounded bg-zinc-400/30" />
-        </div>
-      </div>
-    );
-  }
-
-  if (kind === 'group-frame') {
-    const width = fullSize ? 460 : 280;
-    const height = fullSize ? 300 : 176;
-    return (
-      <div
-        className="relative rounded-2xl border border-blue-400/35 bg-blue-500/[0.06] shadow-[0_18px_46px_rgba(0,0,0,0.45)]"
-        style={{ width: `${width}px`, height: `${height}px` }}
-      >
-        <div className="absolute -top-3.5 left-3 inline-flex h-7 items-center gap-1.5 rounded-lg border border-blue-400/40 bg-[#101C36]/95 px-2.5 text-[11px] font-semibold text-blue-200">
-          <Frame className="h-3 w-3 shrink-0" />
-          <span>{t.canvas.groupBtn}</span>
-        </div>
-        <div className="flex h-full w-full items-center justify-center rounded-2xl border border-dashed border-blue-400/15">
-          <span className="font-mono text-[10px] text-blue-300/60">
-            {fullSize ? '460 × 300' : 'Frame Zone'}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
   // Filter Node Preview
   const box = getCardPreviewBox(format, 'filter');
   const rows = [
@@ -701,8 +701,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   onInsertPreset,
   onDropPresetAtClient,
 }) => {
-  const { t, lang } = useI18n();
-  const isRu = lang === 'ru';
+  const { t } = useI18n();
   const asideRef = useRef<HTMLElement>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<NodeLibraryCategory>('all');
@@ -737,24 +736,12 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
   const presetItems = useMemo<NodeLibraryPresetItem[]>(
     () => [
       {
-        kind: 'text-note',
-        category: 'layout',
-        title: isRu ? 'Текстовая заметка' : 'Text Note',
+        kind: 'prompt',
+        category: 'scenes',
+        title: t.nodeLibrary.presets.promptTitle,
         keywords:
-          'text note sticker comment label heading annotation заметка текст стикер подпись заголовок',
-        description: isRu
-          ? 'Свободная текстовая карточка для пояснений, заголовков и заметок на холсте.'
-          : 'Resizable text card for headings, annotations, and workflow notes on the canvas.',
-      },
-      {
-        kind: 'group-frame',
-        category: 'layout',
-        title: isRu ? 'Рамка-группа' : 'Group Frame',
-        keywords:
-          'group frame zone section container box рамка группа зона контейнер область',
-        description: isRu
-          ? 'Цветная рамка-зона для организации этапов проекта. Не захватывает чужие ноды при перетаскивании.'
-          : 'Color-coded zone frame for organizing project stages without grabbing unrelated nodes.',
+          'prompt batch generate sequential parallel start master run chain промпт запуск пакетная генерация сцены последовательно параллельно',
+        description: t.nodeLibrary.presets.promptDesc,
       },
       {
         kind: 'empty-video',
@@ -845,7 +832,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
         description: t.nodeLibrary.presets.premiereXmlDesc,
       },
     ],
-    [isRu, t]
+    [t]
   );
 
   const categoryTabs = useMemo<Array<{ id: NodeLibraryCategory; label: string }>>(
@@ -855,9 +842,8 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
       { id: 'scenes', label: t.nodeLibrary.tabScenes },
       { id: 'inheritance', label: t.nodeLibrary.tabInheritance },
       { id: 'data-audio', label: t.nodeLibrary.tabDataAudio },
-      { id: 'layout', label: isRu ? 'Заметки и рамки' : 'Layout & Notes' },
     ],
-    [isRu, t]
+    [t]
   );
 
   const filteredItems = useMemo(() => {
@@ -979,7 +965,7 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
           transform: isOpen ? 'translate3d(0, 0, 0)' : 'translate3d(100%, 0, 0)',
           transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease',
         }}
-        className={`absolute right-0 top-0 bottom-0 z-40 flex flex-col border-l border-white/[0.08] bg-[#0B0B0F]/96 text-[#F4F4F5] shadow-[-20px_0_56px_rgba(0,0,0,0.78)] backdrop-blur-xl will-change-transform select-none ${
+        className={`crods-glass absolute right-0 top-0 bottom-0 z-40 flex flex-col border-l border-white/10 bg-[#121215]/75 text-[#F4F4F5] shadow-2xl backdrop-blur-md will-change-transform select-none ${
           isOpen ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
         }`}
       >
@@ -1141,56 +1127,38 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2.5">
-              {filteredItems.map((item, idx) => {
-                const showSectionDividers =
-                  activeCategory === 'all' && sortMode === 'default' && !searchQuery.trim();
-                const showLayoutHeader =
-                  showSectionDividers && idx === 0 && item.category === 'layout';
-                const showNodesDivider =
-                  showSectionDividers &&
-                  idx > 0 &&
-                  item.category !== 'layout' &&
-                  filteredItems[idx - 1]?.category === 'layout';
+              {filteredItems.map((item) => {
                 const isFav = favoriteSet.has(item.kind);
                 const isEmptyVideo = item.kind === 'empty-video';
-                const isLayoutPreset = item.kind === 'text-note' || item.kind === 'group-frame';
                 const previewNaturalW = isEmptyVideo
                   ? 280
-                  : item.kind === 'text-note'
-                    ? 256
-                    : item.kind === 'group-frame'
-                      ? 280
-                      : getCardPreviewBox(
-                          selectedFormat,
-                          item.kind as Exclude<NodeLibraryPresetKind, 'empty-video' | 'text-note' | 'group-frame'>
-                        ).width;
+                  : getCardPreviewBox(
+                      selectedFormat,
+                      item.kind as Exclude<NodeLibraryPresetKind, 'empty-video'>
+                    ).width;
                 const previewNaturalH = isEmptyVideo
                   ? 42 + (selectedFormat === '9:16' ? 230 : selectedFormat === '1:1' ? 210 : 168) + 58
-                  : item.kind === 'text-note'
-                    ? 104
-                    : item.kind === 'group-frame'
-                      ? 176
-                      : isLayoutPreset
-                        ? 140
-                        : item.kind === 'generator'
+                  : item.kind === 'prompt'
+                    ? 42 + 190
+                    : item.kind === 'generator'
+                      ? 42 + 150
+                      : item.kind === 'sequence'
+                        ? 42 + 188
+                        : item.kind === 'style'
                           ? 42 + 150
-                          : item.kind === 'sequence'
-                            ? 42 + 188
-                            : item.kind === 'style'
-                              ? 42 + 150
-                              : item.kind === 'subtitles'
-                                ? 42 + 168
-                                : item.kind === 'trim'
+                          : item.kind === 'subtitles'
+                            ? 42 + 168
+                            : item.kind === 'trim'
+                              ? 42 + 148
+                              : item.kind === 'image-prep'
+                                ? 42 + 156
+                                : item.kind === 'premiere-xml'
                                   ? 42 + 148
-                                  : item.kind === 'image-prep'
-                                    ? 42 + 156
-                                    : item.kind === 'premiere-xml'
-                                      ? 42 + 148
-                                      : item.kind === 'splitter'
-                                        ? 42 + 180
-                                        : item.kind === 'ducking'
-                                          ? 42 + 168
-                                          : 42 + 148;
+                                  : item.kind === 'splitter'
+                                    ? 42 + 180
+                                    : item.kind === 'ducking'
+                                      ? 42 + 168
+                                      : 42 + 148;
                 // Compute compact scale so both width (including protruding pins) and height fit cleanly in 2-col cell.
                 const colInnerW = Math.max(108, Math.floor((widthPx - 24 - 10) / 2) - 24);
                 const maxStageH = 112;
@@ -1204,19 +1172,6 @@ export const NodeLibraryDrawer: React.FC<NodeLibraryDrawerProps> = ({
 
                 return (
                   <React.Fragment key={item.kind}>
-                    {showLayoutHeader && (
-                      <div className="col-span-2 px-0.5 pt-0.5 text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                        {isRu ? 'Разметка и заметки' : 'Layout & Notes'}
-                      </div>
-                    )}
-                    {showNodesDivider && (
-                      <div className="col-span-2 flex items-center gap-2 pt-1.5 pb-0.5">
-                        <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                          {isRu ? 'Ноды' : 'Nodes'}
-                        </span>
-                        <div className="h-px flex-1 bg-white/[0.08]" />
-                      </div>
-                    )}
                     <div
                       role="button"
                       tabIndex={isOpen ? 0 : -1}

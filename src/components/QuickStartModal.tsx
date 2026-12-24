@@ -15,6 +15,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { AnimatedModal } from './AnimatedModal';
 import { useI18n } from '../i18n';
 
 interface SystemCheckResult {
@@ -81,8 +82,6 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
       void runCheck();
     }
   }, [isOpen, runCheck]);
-
-  if (!isOpen) return null;
 
   const copyInstallCmd = async () => {
     const cmd = status?.installCmd || 'winget install Gyan.FFmpeg';
@@ -237,13 +236,8 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
   const missingFfmpeg = Boolean(status && (!status.ffmpeg || !status.ffprobe));
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="flex max-h-[88vh] w-full max-w-[92vw] sm:max-w-2xl flex-col overflow-y-auto rounded-2xl border border-white/[0.12] bg-[#121216] shadow-2xl">
+    <AnimatedModal isOpen={isOpen} onClose={onClose}>
+      <div className="mx-auto flex max-h-[88vh] w-full max-w-[92vw] sm:max-w-2xl flex-col overflow-y-auto rounded-2xl border border-white/10 bg-[#121215]/88 shadow-2xl backdrop-blur-md">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-5 py-4">
           <div className="flex items-center gap-2.5">
@@ -252,7 +246,7 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                {isRu ? 'Быстрый старт · CRODS STUDIO v1.2.1' : 'Quick Start · CRODS STUDIO v1.2.1'}
+                {isRu ? 'Быстрый старт · CRODS STUDIO v1.2.2' : 'Quick Start · CRODS STUDIO v1.2.2'}
               </h2>
               <p className="text-[11px] text-zinc-500">
                 {isRu
@@ -503,6 +497,6 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </AnimatedModal>
   );
 };

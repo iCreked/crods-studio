@@ -81,6 +81,8 @@ export interface StudioSettings {
   currency?: { code: string; label: string };
   /** Interface language ('en' by default). */
   language?: StudioLanguage;
+  /** Glassmorphism & UI animations toggle (true by default; false enables .perf-mode). */
+  uiEffectsEnabled?: boolean;
 }
 
 export interface AttachmentItem {
@@ -115,8 +117,17 @@ export type CardType =
   | 'subtitles'
   | 'trim'
   | 'image-prep'
-  | 'premiere-xml';
+  | 'premiere-xml'
+  | 'prompt';
 export type CardStatus = 'rendering' | 'ready' | 'error';
+
+export type PromptGenerationMode = 'sequential' | 'parallel';
+
+export interface PromptNodeConfig {
+  promptText: string;
+  mode: PromptGenerationMode;
+  autoRenderSequence: boolean;
+}
 
 export interface InheritanceFilterConfig {
   allowImages: boolean;
@@ -160,7 +171,7 @@ export interface ScriptChunk {
   audioDurationSec?: number;
 }
 
-export type ScriptChunkDurationSec = 6 | 8 | 10 | 12;
+export type ScriptChunkDurationSec = 4 | 6 | 8 | 10 | 12;
 
 export interface ScriptSplitterConfig {
   rawText: string;
@@ -179,11 +190,12 @@ export interface AudioDuckingRule {
   level: number; // 0.10 to 0.50
 }
 
-export type GeneratorOutputMode = 'video' | 'image' | 'markdown';
+export type GeneratorOutputMode = 'video' | 'image' | 'markdown' | 'txt';
 
 export interface GeneratorConfig {
   mode: GeneratorOutputMode;
   outputName: string;
+  useStudioArchitecture?: boolean;
 }
 
 export type SubtitleStyleMode = 'karaoke' | 'classic' | 'headline' | 'none';
@@ -308,6 +320,7 @@ export interface CanvasCard {
   trimConfig?: VideoTrimConfig;
   imagePrepConfig?: ImagePrepConfig;
   premiereXmlConfig?: PremiereXmlConfig;
+  promptConfig?: PromptNodeConfig;
 }
 
 export type GroupColor = 'blue' | 'emerald' | 'amber' | 'violet' | 'rose' | 'slate';

@@ -63,6 +63,11 @@ export interface StudioTranslations {
     groupResizeTitle: string;
     stickerResizeAria: string;
     stickerDeleteAria: string;
+    ctxAddText: string;
+    ctxCreateGroup: string;
+    ctxGroupSelected: (count: number) => string;
+    ctxDeleteNode: string;
+    ctxDeleteSelected: (count: number) => string;
   };
   nodeLibrary: {
     title: string;
@@ -87,6 +92,8 @@ export interface StudioTranslations {
     emptyHint: string;
     footerHint: string;
     presets: {
+      promptTitle: string;
+      promptDesc: string;
       emptyVideoTitle: string;
       emptyVideoDesc: string;
       filterTitle: string;
@@ -111,6 +118,15 @@ export interface StudioTranslations {
       premiereXmlDesc: string;
     };
     extraNodes: {
+      promptBadge: string;
+      promptPlaceholder: string;
+      promptModeSequential: string;
+      promptModeParallel: string;
+      promptAutoRender: string;
+      promptGenerateBtn: (count: number) => string;
+      promptNoTargets: string;
+      promptStopProgress: (current: number, total: number) => string;
+      promptTargetsLabel: (count: number) => string;
       sequenceBadge: string;
       sequenceTransition: string;
       transitionCut: string;
@@ -153,6 +169,9 @@ export interface StudioTranslations {
       generatorModeVideo: string;
       generatorModeImage: string;
       generatorModeMarkdown: string;
+      generatorModeTxt: string;
+      generatorStudioArchLabel: string;
+      generatorStudioArchHint: string;
       generatorNamePlaceholder: string;
       generatorContextLabel: string;
       generatorNoContext: string;
@@ -246,6 +265,10 @@ export interface StudioTranslations {
     timelineScrubAria: string;
     cutSuffix: string;
     savingToFolder: string;
+    expandFilePreview: string;
+    collapseFilePreview: string;
+    emptyFilePlaceholder: string;
+    savedToDisk: string;
   };
   chat: {
     formatAria: string;
@@ -317,6 +340,10 @@ export interface StudioTranslations {
     languageHint: string;
     langEnglish: string;
     langRussian: string;
+    uiEffectsLabel: string;
+    uiEffectsHint: string;
+    uiEffectsOn: string;
+    uiEffectsOff: string;
     providerDefault: string;
     addProvider: string;
     nameLabel: string;
@@ -589,6 +616,11 @@ const EN: StudioTranslations = {
     groupResizeTitle: 'Drag to resize',
     stickerResizeAria: 'Resize text width',
     stickerDeleteAria: 'Delete text',
+    ctxAddText: 'Add Text',
+    ctxCreateGroup: 'Create Group',
+    ctxGroupSelected: (count: number) => `Group Selected (${count})`,
+    ctxDeleteNode: 'Delete Node',
+    ctxDeleteSelected: (count: number) => `Delete Selected (${count})`,
   },
   nodeLibrary: {
     title: 'Library',
@@ -613,6 +645,9 @@ const EN: StudioTranslations = {
     emptyHint: 'Try a different query or switch category',
     footerHint: 'Click or drag a node onto the canvas',
     presets: {
+      promptTitle: 'Prompt (Director)',
+      promptDesc:
+        'Master prompt starter node. Wire yellow pin to 1 or more Empty Scene / Generator nodes and launch Sequential (Style 1→2→3) or Parallel (×3) generation with optional Auto-Render Sequence.',
       emptyVideoTitle: 'Empty Scene (+ Video)',
       emptyVideoDesc:
         'Blank video scene node for generating a new clip and wiring input pins (audio, images, files, exec).',
@@ -627,13 +662,13 @@ const EN: StudioTranslations = {
         'Defines global palette colors, font family, and animation tempo. Wired via yellow pin (or inherited) to lock visual rules across scenes.',
       splitterTitle: 'Script Splitter',
       splitterDesc:
-        'Splits a long 30–60s voiceover script locally into balanced scene chunks with timecodes and individual yellow output pins.',
+        'Splits a long 30–60s voiceover script (or audio track alone) into balanced scene chunks with timecodes and individual yellow/orange output pins.',
       duckingTitle: 'Audio Ducking',
       duckingDesc:
         'Automatically lowers background music volume whenever voiceover plays in both live preview and FFmpeg sidechain render.',
       generatorTitle: 'Generator',
       generatorDesc:
-        'Universal Blueprint generator node. Wire context pins on the left, pick Video, Image, or Markdown (.md), select for chat, and spawn the result directly to the right.',
+        'Universal Blueprint generator node. Wire context pins on the left, pick Video, Image, Markdown (.md), or Prompt/Script (.txt), select for chat, and spawn the result directly to the right.',
       subtitlesTitle: 'Subtitles Style',
       subtitlesDesc:
         'Defines unified subtitle rules (Active Word karaoke, Classic phrases, Headline, or None), vertical position, accent color, and size across wired scenes.',
@@ -648,6 +683,15 @@ const EN: StudioTranslations = {
         'Local zero-token silence detector (ffmpeg silencedetect) OR chat-driven timecode cutter producing Final Cut Pro 7 XML (.xml) for Adobe Premiere Pro.',
     },
     extraNodes: {
+      promptBadge: 'Prompt',
+      promptPlaceholder: 'Describe overall mood, pacing, hooks, or scene direction...',
+      promptModeSequential: 'Sequential (Style 1→2→3)',
+      promptModeParallel: 'Parallel (3 streams)',
+      promptAutoRender: 'Auto-Render Sequence when done',
+      promptGenerateBtn: (count) => `⚡ Generate All${count > 0 ? ` (${count})` : ''}`,
+      promptNoTargets: 'Wire yellow pin to Scene nodes on the right',
+      promptStopProgress: (current, total) => `Stop · ${current} / ${total}`,
+      promptTargetsLabel: (count) => `${count} scene${count === 1 ? '' : 's'} linked`,
       sequenceBadge: 'Sequence',
       sequenceTransition: 'Transition',
       transitionCut: 'Cut',
@@ -690,6 +734,9 @@ const EN: StudioTranslations = {
       generatorModeVideo: 'Video',
       generatorModeImage: 'Image',
       generatorModeMarkdown: 'File / Rule (.md)',
+      generatorModeTxt: 'Prompt / Script (.txt)',
+      generatorStudioArchLabel: '🎯 CRODS STUDIO Node Architecture',
+      generatorStudioArchHint: 'Omits hardcoded CSS colors/subtitles (delegated to Style & Subtitles nodes)',
       generatorNamePlaceholder: 'File name (optional)...',
       generatorContextLabel: 'Context',
       generatorNoContext: 'No wired context',
@@ -787,6 +834,10 @@ const EN: StudioTranslations = {
     timelineScrubAria: 'Scrub timeline',
     cutSuffix: 'cuts',
     savingToFolder: 'Saving to workspace...',
+    expandFilePreview: 'Expand',
+    collapseFilePreview: 'Collapse',
+    emptyFilePlaceholder: 'Enter or edit text...',
+    savedToDisk: 'Saved',
   },
   chat: {
     formatAria: 'Select format',
@@ -858,6 +909,10 @@ const EN: StudioTranslations = {
     languageHint: 'Applies to menus, panels, nodes, and dialogs',
     langEnglish: 'English',
     langRussian: 'Русский',
+    uiEffectsLabel: 'Visual Effects & Glass (Glass & Animations)',
+    uiEffectsHint: 'Disable for maximum performance on low-end PCs',
+    uiEffectsOn: 'On',
+    uiEffectsOff: 'Max Perf',
     providerDefault: 'Provider',
     addProvider: 'Add provider',
     nameLabel: 'Name',
@@ -1135,6 +1190,11 @@ const RU: StudioTranslations = {
     groupResizeTitle: 'Потяните, чтобы изменить размер',
     stickerResizeAria: 'Изменить ширину текста',
     stickerDeleteAria: 'Удалить текст',
+    ctxAddText: 'Добавить текст',
+    ctxCreateGroup: 'Создать группу',
+    ctxGroupSelected: (count) => `Сгруппировать выбранные (${count})`,
+    ctxDeleteNode: 'Удалить ноду',
+    ctxDeleteSelected: (count) => `Удалить выбранные (${count})`,
   },
   nodeLibrary: {
     title: 'Библиотека',
@@ -1159,6 +1219,9 @@ const RU: StudioTranslations = {
     emptyHint: 'Попробуйте другой запрос или переключите категорию',
     footerHint: 'Кликните или перетащите ноду на холст',
     presets: {
+      promptTitle: 'Промпт (Режиссёр)',
+      promptDesc:
+        'Стартовая нода генерации: протяните жёлтый пин к 1 или нескольким Пустым сценам / Генераторам и запустите последовательную (стиль 1→2→3) или параллельную (×3) генерацию с авто-рендером.',
       emptyVideoTitle: 'Пустая сцена (+ Видео)',
       emptyVideoDesc:
         'Заготовка видео-ноды для генерации новой сцены и подключения входящих пинов (аудио, картинки, файлы, exec).',
@@ -1173,13 +1236,13 @@ const RU: StudioTranslations = {
         'Задаёт глобальные цвета, шрифт и темп анимации. Передаётся жёлтым пином (или по наследству) как жёсткие правила визуального стиля.',
       splitterTitle: 'Нарезчик сценария',
       splitterDesc:
-        'Локально разбивает длинный текст диктора (30–60с) на сбалансированные части с таймкодами и отдельными жёлтыми выходами Scene 1, 2...',
+        'Разбивает длинный текст диктора (30–60с) или чистое аудио на сбалансированные части с таймкодами и отдельными жёлтыми/оранжевыми выходами Scene 1, 2...',
       duckingTitle: 'Приглушение музыки',
       duckingDesc:
         'Автоматически приглушает фоновую музыку во время голоса диктора и в живом предпросмотре, и при FFmpeg-рендере через sidechaincompress.',
       generatorTitle: 'Генератор (Generator)',
       generatorDesc:
-        'Универсальная нода генерации: подключите контекст слева, выберите режим (Видео, Картинка или .md-файл), нажмите «Выбрать для чата» и результат появится справа с белой связью.',
+        'Универсальная нода генерации: подключите контекст слева, выберите режим (Видео, Картинка, .md-файл или Промпт/Сценарий .txt), нажмите «Выбрать» и результат появится справа.',
       subtitlesTitle: 'Стиль субтитров',
       subtitlesDesc:
         'Единые правила субтитров (пословный караоке, классические фразы, крупный заголовок или без субтитров), позиция, цвет акцента и размер шрифта для видео-сцен.',
@@ -1194,6 +1257,15 @@ const RU: StudioTranslations = {
         'Локальная автонарезка пауз через ffmpeg (0 ₽) ИЛИ нарезка через чат по таймкодам в валидный Final Cut Pro 7 XML (.xml) для Adobe Premiere Pro.',
     },
     extraNodes: {
+      promptBadge: 'Промпт',
+      promptPlaceholder: 'Общий режиссёрский промпт: темп, подача, переходы, стиль сцен...',
+      promptModeSequential: 'Последовательно (стиль 1→2→3)',
+      promptModeParallel: 'Параллельно (3 потока)',
+      promptAutoRender: 'Auto-Render Sequence по завершении',
+      promptGenerateBtn: (count) => `⚡ Сгенерировать все${count > 0 ? ` (${count})` : ''}`,
+      promptNoTargets: 'Протяните жёлтый пин к сценам справа',
+      promptStopProgress: (current, total) => `Стоп · ${current} / ${total}`,
+      promptTargetsLabel: (count) => `Сцен подключено: ${count}`,
       sequenceBadge: 'Склейка',
       sequenceTransition: 'Переход',
       transitionCut: 'Cut',
@@ -1236,6 +1308,9 @@ const RU: StudioTranslations = {
       generatorModeVideo: 'Видео',
       generatorModeImage: 'Картинка',
       generatorModeMarkdown: 'Файл / Правило (.md)',
+      generatorModeTxt: 'Промпт / Сценарий (.txt)',
+      generatorStudioArchLabel: '🎯 Под архитектуру нод CRODS STUDIO',
+      generatorStudioArchHint: 'Без лишних цветов/шрифтов — фокус на сюжете, таймингах и привязке медиа',
       generatorNamePlaceholder: 'Имя файла (необязательно)...',
       generatorContextLabel: 'Контекст',
       generatorNoContext: 'Контекст не подключён',
@@ -1333,6 +1408,10 @@ const RU: StudioTranslations = {
     timelineScrubAria: 'Перемотка таймлайна',
     cutSuffix: 'склеек',
     savingToFolder: 'Сохранение в рабочую папку...',
+    expandFilePreview: 'Развернуть',
+    collapseFilePreview: 'Свернуть',
+    emptyFilePlaceholder: 'Введите или отредактируйте текст...',
+    savedToDisk: 'Сохранено',
   },
   chat: {
     formatAria: 'Выбор формата',
@@ -1404,6 +1483,10 @@ const RU: StudioTranslations = {
     languageHint: 'Применяется ко всем панелям, нодам и модальным окнам',
     langEnglish: 'English',
     langRussian: 'Русский',
+    uiEffectsLabel: 'Визуальные эффекты и стекло (Glass & Animations)',
+    uiEffectsHint: 'Отключите для максимальной производительности на слабых ПК',
+    uiEffectsOn: 'Вкл',
+    uiEffectsOff: 'Макс. скорость',
     providerDefault: 'Провайдер',
     addProvider: 'Добавить поставщика',
     nameLabel: 'Название',

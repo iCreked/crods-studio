@@ -61,6 +61,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [languageDraft, setLanguageDraft] = useState<StudioLanguage>(
     () => (settings.language === 'ru' ? 'ru' : 'en')
   );
+  const [uiEffectsDraft, setUiEffectsDraft] = useState<boolean>(
+    () => settings.uiEffectsEnabled !== false
+  );
   const t = useMemo(() => getTranslations(languageDraft), [languageDraft]);
   const [showKey, setShowKey] = useState(false);
   const [showTtsKey, setShowTtsKey] = useState(false);
@@ -92,6 +95,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ...(settings.tts ?? {}),
       });
       setLanguageDraft(settings.language === 'ru' ? 'ru' : 'en');
+      setUiEffectsDraft(settings.uiEffectsEnabled !== false);
       setSearchQuery('');
       setVisibleLimit(50);
       setShowKey(false);
@@ -354,6 +358,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       models: flattenProvidersModels(cleanedProviders),
       tts: ttsDraft,
       language: languageDraft,
+      uiEffectsEnabled: uiEffectsDraft,
     });
     onClose();
   };
@@ -438,6 +443,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 );
               })}
             </div>
+          </div>
+
+          {/* Visual Effects & Glass (Performance Mode) Toggle */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.07] bg-white/[0.015] px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-zinc-200">{t.settings.uiEffectsLabel}</div>
+              <div className="text-[11px] text-zinc-500">{t.settings.uiEffectsHint}</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={uiEffectsDraft}
+              aria-label={t.settings.uiEffectsLabel}
+              onClick={() => setUiEffectsDraft((prev) => !prev)}
+              className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-white/[0.08] bg-[#0B0C10] px-2.5 py-1.5 text-[11.5px] font-medium transition-colors hover:border-white/[0.16]"
+            >
+              <span className={uiEffectsDraft ? 'text-sky-300' : 'text-zinc-400'}>
+                {uiEffectsDraft ? t.settings.uiEffectsOn : t.settings.uiEffectsOff}
+              </span>
+              <span
+                className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors ${
+                  uiEffectsDraft ? 'bg-sky-500/80' : 'bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3 w-3 rounded-full bg-white transition-transform ${
+                    uiEffectsDraft ? 'translate-x-3.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </span>
+            </button>
           </div>
 
           {/* Provider Tabs Bar */}

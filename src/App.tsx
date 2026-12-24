@@ -697,12 +697,12 @@ export default function App() {
       textStickers: [],
       groupFrames: [],
     };
-    setCanvases([initialTab]);
-    setActiveCanvasId(initialTab.id);
-    setCards(initialTab.cards);
-    setConnections(initialTab.connections);
-    setTextStickers(initialTab.textStickers);
-    setGroupFrames(initialTab.groupFrames);
+    setCanvases((prev) => (prev.length > 0 ? prev : [initialTab]));
+    setActiveCanvasId((prev) => prev || initialTab.id);
+    setCards((prev) => (prev.length > 0 ? prev : initialTab.cards));
+    setConnections((prev) => (prev.length > 0 ? prev : initialTab.connections));
+    setTextStickers((prev) => (prev.length > 0 ? prev : initialTab.textStickers));
+    setGroupFrames((prev) => (prev.length > 0 ? prev : initialTab.groupFrames));
     setCamera(initialTab.camera);
   }, []);
 

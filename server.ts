@@ -5771,6 +5771,7 @@ async function startServer() {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const hasValidSchema = parsed.schemaVersion === 4;
           const hasKnownData =
+            Array.isArray(parsed.canvases) ||
             Array.isArray(parsed.cards) ||
             Array.isArray(parsed.chatSessions) ||
             Array.isArray(parsed.messages) ||
@@ -8055,7 +8056,11 @@ async function startServer() {
   });
 
   app.post('/api/transcribe', async (req, res) => {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-stt-'));
+    const sttTempBase = path.join(DATA_DIR, 'temp_stt');
+    if (!fs.existsSync(sttTempBase)) {
+      fs.mkdirSync(sttTempBase, { recursive: true });
+    }
+    const tempRoot = fs.mkdtempSync(path.join(sttTempBase, 'stt-'));
     try {
       const body = (req.body || {}) as {
         source?: PremiereSourceInput;

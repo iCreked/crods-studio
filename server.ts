@@ -8106,19 +8106,114 @@ async function startServer() {
           localWhisper.modelPath
         ) {
           const outBase = path.join(tempRoot, 'transcript');
+          const srtPath = `${outBase}.srt`;
+          const jsonPath = `${outBase}.json`;
+          const txtPath = `${outBase}.txt`;
+          const wavSrtPath = `${wavPath}.srt`;
+          const wavJsonPath = `${wavPath}.json`;
+          const wavTxtPath = `${wavPath}.txt`;
+          const hasOutputFile = () =>
+            [srtPath, jsonPath, txtPath, wavSrtPath, wavJsonPath, wavTxtPath].some((p) => {
+              try {
+                return fs.existsSync(p) && fs.statSync(p).size > 0;
+              } catch {
+                return false;
+              }
+            });
+
+          const parseSrtTimeToSec = (raw: string): number => {
+            const m = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(raw.trim());
+            if (!m) return 0;
+            const hh = Number(m[1]) || 0;
+            const mm = Number(m[2]) || 0;
+            const ss = Number(m[3]) || 0;
+            const ms = Number((m[4] || '0').padEnd(3, '0')) || 0;
+            return Number((hh * 3600 + mm * 60 + ss + ms / 1000).toFixed(2));
+          };
+
+          const parseSrtToSegments = (rawSrt: string) => {
+            const cleaned = rawSrt.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+            const blocks = cleaned.split(/\n{2,}/);
+            const result: Array<{ startSec: number; endSec: number; text: string }> = [];
+            for (const block of blocks) {
+              const lines = block
+                .split('\n')
+                .map((l) => l.trim())
+                .filter(Boolean);
+              if (lines.length === 0) continue;
+              const tcIdx = lines.findIndex((l) => l.includes('-->'));
+              if (tcIdx === -1) continue;
+              const [startRaw, endRaw] = lines[tcIdx].split('-->');
+              const text = lines
+                .slice(tcIdx + 1)
+                .join(' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+              if (!text) continue;
+              result.push({
+                startSec: parseSrtTimeToSec(startRaw || ''),
+                endSec: parseSrtTimeToSec(endRaw || ''),
+                text,
+              });
+            }
+            return result;
+          };
+
+          const parseWhisperStdout = (rawOut: string) => {
+            const lines = rawOut
+              .replace(/^\uFEFF/, '')
+              .replace(/\r\n/g, '\n')
+              .split('\n');
+            const segments: Array<{ startSec: number; endSec: number; text: string }> = [];
+            const looseLines: string[] = [];
+            const sysLogPrefix =
+              /^(ggml_|whisper_|main:|system_info:|load_backend:|register_|output_|read_wav:|error:|warning:|usage:|cuda\b|cublas\b|metal\b|vulkan\b|opencl\b|avx\b|sse\b|f16c\b|fma\b|blas\b)/i;
+            const tsLineRe =
+              /^\[\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*\]\s*(.+)$/;
+
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line) continue;
+              const tsMatch = tsLineRe.exec(line);
+              if (tsMatch) {
+                const text = tsMatch[3].trim();
+                if (text) {
+                  segments.push({
+                    startSec: parseSrtTimeToSec(tsMatch[1]),
+                    endSec: parseSrtTimeToSec(tsMatch[2]),
+                    text,
+                  });
+                }
+                continue;
+              }
+              if (sysLogPrefix.test(line)) continue;
+              looseLines.push(line);
+            }
+            return {
+              segments,
+              text:
+                segments.length > 0
+                  ? segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim()
+                  : looseLines.join(' ').replace(/\s+/g, ' ').trim(),
+            };
+          };
+
           const args = [
             '-m',
             localWhisper.modelPath,
             '-f',
             wavPath,
-            '-oj',
-            '-of',
-            outBase,
             '-l',
             body.language?.trim() || 'auto',
+            '-osrt',
+            '-of',
+            outBase,
           ];
           const isCmdScript = process.platform === 'win32' && /\.(cmd|bat)$/i.test(localWhisper.binPath);
-          await new Promise<void>((resolve, reject) => {
+          const { stdoutText, stderrText } = await new Promise<{
+            stdoutText: string;
+            stderrText: string;
+          }>((resolve, reject) => {
             const quoteWin = (val: string) => `"${val.replace(/"/g, '\\"')}"`;
             const proc = isCmdScript
               ? spawn(quoteWin(localWhisper.binPath), args.map(quoteWin), {
@@ -8132,35 +8227,116 @@ async function startServer() {
                   stdio: ['ignore', 'pipe', 'pipe'],
                   windowsHide: true,
                 });
-            let errOut = '';
-            proc.stderr?.on('data', (c: Buffer) => {
-              if (errOut.length < 2000) errOut += c.toString('utf8');
+
+            const stdoutChunks: Buffer[] = [];
+            let stdoutBytes = 0;
+            const maxStdoutBytes = 2 * 1024 * 1024;
+            const stderrChunks: Buffer[] = [];
+            let stderrBytes = 0;
+            const maxStderrBytes = 64 * 1024;
+
+            proc.stdout?.on('data', (c: Buffer) => {
+              if (stdoutBytes < maxStdoutBytes) {
+                stdoutChunks.push(c);
+                stdoutBytes += c.length;
+              }
             });
-            proc.on('error', reject);
+            proc.stderr?.on('data', (c: Buffer) => {
+              stderrChunks.push(c);
+              stderrBytes += c.length;
+              while (stderrBytes > maxStderrBytes && stderrChunks.length > 1) {
+                const dropped = stderrChunks.shift();
+                if (dropped) stderrBytes -= dropped.length;
+              }
+            });
+            proc.on('error', (err) => {
+              if (hasOutputFile()) {
+                resolve({
+                  stdoutText: Buffer.concat(stdoutChunks).toString('utf8'),
+                  stderrText: Buffer.concat(stderrChunks).toString('utf8'),
+                });
+              } else {
+                reject(err);
+              }
+            });
             proc.on('close', (code) => {
-              if (code === 0) resolve();
-              else reject(new Error(errOut.trim() || `whisper.cpp exited with code ${code}`));
+              const out = Buffer.concat(stdoutChunks).toString('utf8');
+              const err = Buffer.concat(stderrChunks).toString('utf8');
+              // whisper-cli.exe writes GPU/model init logs to stderr even on success.
+              // Never treat stderr as an error if exit code is 0 or an output file was generated.
+              if (code === 0 || hasOutputFile()) {
+                resolve({ stdoutText: out, stderrText: err });
+                return;
+              }
+              const tailErr = err.trim().slice(-1500);
+              reject(new Error(tailErr || `whisper.cpp exited with code ${code}`));
             });
           });
 
-          const jsonPath = `${outBase}.json`;
-          if (!fs.existsSync(jsonPath)) {
-            throw new Error('whisper.cpp не создал JSON-файл транскрипции.');
+          let segments: Array<{ startSec: number; endSec: number; text: string }> = [];
+          let fullText = '';
+
+          // 1) Primary: generated .srt file (-osrt -of <outBase>)
+          const existingSrt = [srtPath, wavSrtPath].find((p) => fs.existsSync(p));
+          if (existingSrt) {
+            const rawSrt = fs.readFileSync(existingSrt, 'utf8');
+            segments = parseSrtToSegments(rawSrt);
+            fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
           }
-          const rawJson = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
-            transcription?: Array<{
-              offsets?: { from?: number; to?: number };
-              text?: string;
-            }>;
-          };
-          const segments = (rawJson.transcription ?? [])
-            .map((seg) => ({
-              startSec: Number(((seg.offsets?.from ?? 0) / 1000).toFixed(2)),
-              endSec: Number(((seg.offsets?.to ?? 0) / 1000).toFixed(2)),
-              text: String(seg.text ?? '').trim(),
-            }))
-            .filter((s) => s.text.length > 0);
-          const fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
+
+          // 2) Secondary: .json file (e.g. if a custom whisper.cmd wrapper emits JSON)
+          if (!fullText) {
+            const existingJson = [jsonPath, wavJsonPath].find((p) => fs.existsSync(p));
+            if (existingJson) {
+              try {
+                const rawJson = JSON.parse(fs.readFileSync(existingJson, 'utf8')) as {
+                  transcription?: Array<{
+                    offsets?: { from?: number; to?: number };
+                    text?: string;
+                  }>;
+                };
+                segments = (rawJson.transcription ?? [])
+                  .map((seg) => ({
+                    startSec: Number(((seg.offsets?.from ?? 0) / 1000).toFixed(2)),
+                    endSec: Number(((seg.offsets?.to ?? 0) / 1000).toFixed(2)),
+                    text: String(seg.text ?? '').trim(),
+                  }))
+                  .filter((s) => s.text.length > 0);
+                fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
+              } catch {
+                // fall through to .txt / stdout
+              }
+            }
+          }
+
+          // 3) Tertiary: .txt file
+          if (!fullText) {
+            const existingTxt = [txtPath, wavTxtPath].find((p) => fs.existsSync(p));
+            if (existingTxt) {
+              fullText = fs
+                .readFileSync(existingTxt, 'utf8')
+                .replace(/^\uFEFF/, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+            }
+          }
+
+          // 4) Fallback: parse cleaned stdout (strip ggml_/whisper_/main: system logs)
+          if (!fullText && stdoutText.trim()) {
+            const parsedOut = parseWhisperStdout(stdoutText);
+            segments = parsedOut.segments;
+            fullText = parsedOut.text;
+          }
+
+          if (!fullText && segments.length === 0) {
+            const hint = stderrText.trim().slice(-600);
+            throw new Error(
+              hint
+                ? `whisper.cpp не вернул распознанный текст. Лог: ${hint}`
+                : 'whisper.cpp завершился, но не создал файл транскрипции (.srt/.txt/.json).'
+            );
+          }
+
           res.json({
             ok: true,
             engine: localWhisper.engine,

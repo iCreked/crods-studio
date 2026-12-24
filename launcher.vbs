@@ -71,6 +71,7 @@ procEnv("CRODS_ENV_FILE") = envFile
 procEnv("CRODS_DIST_DIR") = appDir & "\dist"
 
 Dim serverCmd
+shell.Run "cmd.exe /c for /f ""tokens=5"" %a in ('netstat -aon ^| find "":3005""') do taskkill /F /PID %a", 0, True
 serverCmd = """" & nodeExe & """ """ & serverEntry & """"
 shell.Run serverCmd, 0, False
 

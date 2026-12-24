@@ -42,8 +42,16 @@ const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const VIDEOS_DIR = path.join(DATA_DIR, 'videos');
 const IMAGES_DIR = path.join(DATA_DIR, 'images');
 const FILES_DIR = path.join(DATA_DIR, 'files');
+const TEMP_WORK_DIR = path.join(DATA_DIR, 'temp_work');
 const STATE_FILE = path.join(DATA_DIR, 'studio_state.json');
 const LEGACY_PROJECT_FILE = path.join(DATA_DIR, 'studio-project.json');
+
+function createAppTempDir(prefix: string): string {
+  if (!fs.existsSync(TEMP_WORK_DIR)) {
+    fs.mkdirSync(TEMP_WORK_DIR, { recursive: true });
+  }
+  return fs.mkdtempSync(path.join(TEMP_WORK_DIR, prefix));
+}
 
 let activeListenPort = Number(process.env.PORT) || 3000;
 const registeredMediaPaths = new Set<string>();
@@ -4865,8 +4873,8 @@ async function renderHtmlSceneToMp4(
     );
   }
 
-  // ---- scene file + isolated browser profile in a temp dir ----
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-render-'));
+  // ---- scene file + isolated browser profile in app temp dir ----
+  const tempDir = createAppTempDir('crods-render-');
   const scenePath = path.join(tempDir, 'scene.html');
   const profileDir = path.join(tempDir, 'profile');
   fs.mkdirSync(profileDir, { recursive: true });
@@ -7032,7 +7040,6 @@ async function startServer() {
   //  a browser-launch failure debuggable without starting a real render.
   // ---------------------------------------------------------------------------
   app.get('/api/render-video/browser-check', async (_req, res) => {
-    const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-browser-check-'));
     const candidates = resolveBrowserCandidates();
     const driverBrowser = await resolveDriverBrowserPath();
     if (driverBrowser) candidates.unshift(driverBrowser);
@@ -7043,6 +7050,7 @@ async function startServer() {
       });
       return;
     }
+    const profileDir = createAppTempDir('crods-browser-check-');
     let launched: Awaited<ReturnType<typeof launchHeadlessBrowser>> | null = null;
     try {
       launched = await launchHeadlessBrowser(candidates, profileDir);
@@ -7241,24 +7249,53 @@ async function startServer() {
         audioUrl?: string;
         audioDataUrl?: string;
       }): string | null => {
-        if (src.audioUrl?.startsWith('/api/audio/')) {
-          const audioName = path.basename(src.audioUrl.slice('/api/audio/'.length));
-          const candidate = path.resolve(AUDIO_DIR, audioName);
-          if (candidate.startsWith(AUDIO_DIR + path.sep) && fs.existsSync(candidate)) {
-            return candidate;
+        if (src.audioUrl) {
+          const rawUrl = src.audioUrl.trim();
+          const urlMounts: Array<[string, string]> = [
+            ['/api/audio/', AUDIO_DIR],
+            ['/audio/', AUDIO_DIR],
+            ['/api/media/', MEDIA_DIR],
+            ['/media/', MEDIA_DIR],
+          ];
+          let urlPathname = rawUrl;
+          try {
+            urlPathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
+          } catch {
+            // keep raw
+          }
+          for (const [prefix, dir] of urlMounts) {
+            if (urlPathname.startsWith(prefix)) {
+              let subPath = urlPathname.slice(prefix.length);
+              try {
+                subPath = decodeURIComponent(subPath);
+              } catch {
+                // keep raw
+              }
+              const candidate = path.resolve(dir, subPath.replace(/^[/\\]+/, ''));
+              if (candidate.startsWith(path.resolve(dir) + path.sep) && fs.existsSync(candidate)) {
+                return candidate;
+              }
+            }
           }
         }
         if (src.diskPath) {
           const candidate = path.resolve(src.diskPath);
           const allowed =
-            candidate.startsWith(AUDIO_DIR + path.sep) ||
+            candidate.startsWith(DATA_DIR + path.sep) ||
             (customDir !== null && candidate.startsWith(customDir + path.sep));
           if (allowed && fs.existsSync(candidate)) return candidate;
         }
-        if (src.workspaceRelPath && customDir) {
-          const candidate = path.resolve(customDir, src.workspaceRelPath);
-          if (candidate.startsWith(customDir + path.sep) && fs.existsSync(candidate)) {
-            return candidate;
+        if (src.workspaceRelPath) {
+          const rel = src.workspaceRelPath.replace(/^[/\\]+/, '');
+          if (customDir) {
+            const candidate = path.resolve(customDir, rel);
+            if (candidate.startsWith(customDir + path.sep) && fs.existsSync(candidate)) {
+              return candidate;
+            }
+          }
+          const dataCand = path.resolve(DATA_DIR, rel);
+          if (dataCand.startsWith(DATA_DIR + path.sep) && fs.existsSync(dataCand)) {
+            return dataCand;
           }
         }
         if (typeof src.audioDataUrl === 'string') {
@@ -7281,7 +7318,7 @@ async function startServer() {
                         : 'webm';
             const buffer = Buffer.from(match[2], 'base64');
             if (buffer.length > 0 && buffer.length <= 30 * 1024 * 1024) {
-              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-audio-'));
+              const dir = createAppTempDir('crods-audio-');
               tempAudioDirs.push(dir);
               const tmpPath = path.join(dir, `track.${ext}`);
               fs.writeFileSync(tmpPath, buffer);
@@ -7708,7 +7745,7 @@ async function startServer() {
         activeFfmpegInstallPromise = (async () => {
           const binDir = path.join(APP_ROOT, 'bin');
           fs.mkdirSync(binDir, { recursive: true });
-          const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-ffmpeg-'));
+          const tempRoot = createAppTempDir('crods-ffmpeg-');
           const zipPath = path.join(tempRoot, 'ffmpeg-release-essentials.zip');
           const extractDir = path.join(tempRoot, 'extracted');
 
@@ -7858,7 +7895,7 @@ async function startServer() {
         activeWhisperInstallPromise = (async () => {
           const whisperDir = path.join(APP_ROOT, 'bin', 'whisper');
           fs.mkdirSync(whisperDir, { recursive: true });
-          const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-whisper-'));
+          const tempRoot = createAppTempDir('crods-whisper-');
           const zipPath = path.join(tempRoot, 'whisper-bin-x64.zip');
           const extractDir = path.join(tempRoot, 'extracted');
 
@@ -8909,7 +8946,7 @@ async function startServer() {
     } catch {}
 
     const tempDirs: string[] = [];
-    const seqWorkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-seq-'));
+    const seqWorkDir = createAppTempDir('crods-seq-');
     tempDirs.push(seqWorkDir);
 
     try {
@@ -8943,24 +8980,53 @@ async function startServer() {
         audioUrl?: string;
         audioDataUrl?: string;
       }): string | null => {
-        if (src.audioUrl?.startsWith('/api/audio/')) {
-          const audioName = path.basename(src.audioUrl.slice('/api/audio/'.length));
-          const candidate = path.resolve(AUDIO_DIR, audioName);
-          if (candidate.startsWith(AUDIO_DIR + path.sep) && fs.existsSync(candidate)) {
-            return candidate;
+        if (src.audioUrl) {
+          const rawUrl = src.audioUrl.trim();
+          const urlMounts: Array<[string, string]> = [
+            ['/api/audio/', AUDIO_DIR],
+            ['/audio/', AUDIO_DIR],
+            ['/api/media/', MEDIA_DIR],
+            ['/media/', MEDIA_DIR],
+          ];
+          let urlPathname = rawUrl;
+          try {
+            urlPathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
+          } catch {
+            // keep raw
+          }
+          for (const [prefix, dir] of urlMounts) {
+            if (urlPathname.startsWith(prefix)) {
+              let subPath = urlPathname.slice(prefix.length);
+              try {
+                subPath = decodeURIComponent(subPath);
+              } catch {
+                // keep raw
+              }
+              const candidate = path.resolve(dir, subPath.replace(/^[/\\]+/, ''));
+              if (candidate.startsWith(path.resolve(dir) + path.sep) && fs.existsSync(candidate)) {
+                return candidate;
+              }
+            }
           }
         }
         if (src.diskPath) {
           const candidate = path.resolve(src.diskPath);
           const allowed =
-            candidate.startsWith(AUDIO_DIR + path.sep) ||
+            candidate.startsWith(DATA_DIR + path.sep) ||
             (customDir !== null && candidate.startsWith(customDir + path.sep));
           if (allowed && fs.existsSync(candidate)) return candidate;
         }
-        if (src.workspaceRelPath && customDir) {
-          const candidate = path.resolve(customDir, src.workspaceRelPath);
-          if (candidate.startsWith(customDir + path.sep) && fs.existsSync(candidate)) {
-            return candidate;
+        if (src.workspaceRelPath) {
+          const rel = src.workspaceRelPath.replace(/^[/\\]+/, '');
+          if (customDir) {
+            const candidate = path.resolve(customDir, rel);
+            if (candidate.startsWith(customDir + path.sep) && fs.existsSync(candidate)) {
+              return candidate;
+            }
+          }
+          const dataCand = path.resolve(DATA_DIR, rel);
+          if (dataCand.startsWith(DATA_DIR + path.sep) && fs.existsSync(dataCand)) {
+            return dataCand;
           }
         }
         if (typeof src.audioDataUrl === 'string') {
@@ -8983,7 +9049,7 @@ async function startServer() {
                         : 'webm';
             const buffer = Buffer.from(match[2], 'base64');
             if (buffer.length > 0 && buffer.length <= 30 * 1024 * 1024) {
-              const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-seq-aud-'));
+              const dir = createAppTempDir('crods-seq-aud-');
               tempDirs.push(dir);
               const tmpPath = path.join(dir, `track.${ext}`);
               fs.writeFileSync(tmpPath, buffer);

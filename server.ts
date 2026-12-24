@@ -7386,14 +7386,86 @@ async function startServer() {
       });
     });
 
+  interface LocalWhisperInfo {
+    engine: 'whisper.cpp' | 'faster-whisper' | 'whisper CLI';
+    binPath: string;
+    modelPath?: string;
+    modelName?: string;
+  }
+
+  const resolveLocalWhisper = async (): Promise<LocalWhisperInfo | null> => {
+    const searchDirs = [
+      path.join(APP_ROOT, 'bin', 'whisper'),
+      path.join(process.cwd(), 'bin', 'whisper'),
+    ];
+    const binCandidates =
+      process.platform === 'win32'
+        ? ['whisper-cli.exe', 'main.exe', 'whisper.exe']
+        : ['whisper-cli', 'main', 'whisper'];
+
+    for (const dir of searchDirs) {
+      try {
+        if (!fs.existsSync(dir)) continue;
+        const files = fs.readdirSync(dir);
+        let foundBin = '';
+        for (const name of binCandidates) {
+          const hit = files.find((f) => f.toLowerCase() === name.toLowerCase());
+          if (hit) {
+            foundBin = path.join(dir, hit);
+            break;
+          }
+        }
+        const preferredModels = ['ggml-base.bin', 'ggml-small.bin', 'ggml-medium.bin', 'ggml-tiny.bin'];
+        let foundModel = '';
+        let foundModelName = '';
+        for (const m of preferredModels) {
+          const hit = files.find((f) => f.toLowerCase() === m.toLowerCase());
+          if (hit) {
+            foundModel = path.join(dir, hit);
+            foundModelName = hit;
+            break;
+          }
+        }
+        if (!foundModel) {
+          const anyGgml = files.find((f) => /^ggml-.*\.bin$/i.test(f));
+          if (anyGgml) {
+            foundModel = path.join(dir, anyGgml);
+            foundModelName = anyGgml;
+          }
+        }
+        if (foundBin && foundModel) {
+          return {
+            engine: 'whisper.cpp',
+            binPath: foundBin,
+            modelPath: foundModel,
+            modelName: foundModelName,
+          };
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+
+    const fasterCheck = await checkCliBinary('faster-whisper', ['--help']).catch(() => ({ ok: false }));
+    if (fasterCheck.ok) {
+      return { engine: 'faster-whisper', binPath: 'faster-whisper' };
+    }
+    const whisperCliCheck = await checkCliBinary('whisper', ['--help']).catch(() => ({ ok: false }));
+    if (whisperCliCheck.ok) {
+      return { engine: 'whisper CLI', binPath: 'whisper' };
+    }
+    return null;
+  };
+
   app.get('/api/system-check', async (_req, res) => {
     try {
       const ffmpegBin = resolveFfmpegExecutable();
       const ffprobeBin = resolveFfprobeExecutable();
-      const [ffmpegCheck, ffprobeCheck, driverBrowser] = await Promise.all([
+      const [ffmpegCheck, ffprobeCheck, driverBrowser, localWhisper] = await Promise.all([
         checkCliBinary(ffmpegBin, ['-version']),
         checkCliBinary(ffprobeBin, ['-version']),
         resolveDriverBrowserPath().catch(() => null),
+        resolveLocalWhisper(),
       ]);
       const browserCandidates = resolveBrowserCandidates();
       const matchedCandidate = browserCandidates.find((b) => {
@@ -7413,6 +7485,10 @@ async function startServer() {
         ffprobePath: ffprobeCheck.ok ? ffprobeBin : '',
         browser: Boolean(resolvedBrowser),
         browserLabel: resolvedBrowser?.label || '',
+        whisper: Boolean(localWhisper),
+        whisperEngine: localWhisper?.engine || '',
+        whisperModel: localWhisper?.modelName || '',
+        whisperPath: localWhisper?.binPath || '',
         installCmd: 'winget install Gyan.FFmpeg',
         routerAiUrl: 'https://routerai.ru/p/66FSDES3',
       });
@@ -7572,6 +7648,404 @@ async function startServer() {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Ошибка установки FFmpeg.',
       });
+    }
+  });
+
+  let activeWhisperInstallPromise: Promise<{
+    ok: boolean;
+    whisper: boolean;
+    whisperEngine: string;
+    whisperModel: string;
+    whisperPath: string;
+  }> | null = null;
+
+  app.post('/api/install-whisper', async (_req, res) => {
+    try {
+      if (process.platform !== 'win32') {
+        res.status(400).json({
+          error:
+            'Автоустановка Whisper рассчитана на Windows. На Linux/macOS установите whisper.cpp или faster-whisper вручную.',
+        });
+        return;
+      }
+
+      if (!activeWhisperInstallPromise) {
+        activeWhisperInstallPromise = (async () => {
+          const whisperDir = path.join(APP_ROOT, 'bin', 'whisper');
+          fs.mkdirSync(whisperDir, { recursive: true });
+          const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-whisper-'));
+          const zipPath = path.join(tempRoot, 'whisper-bin-x64.zip');
+          const extractDir = path.join(tempRoot, 'extracted');
+
+          try {
+            const downloadFile = async (urls: string[], destPath: string, timeoutMs: number) => {
+              let lastErr: Error | null = null;
+              for (const url of urls) {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
+                try {
+                  const resp = await providerFetch(url, {
+                    method: 'GET',
+                    redirect: 'follow',
+                    signal: controller.signal,
+                  });
+                  if (!resp.ok || !resp.body) {
+                    throw new Error(`HTTP ${resp.status} (${url})`);
+                  }
+                  const nodeStream = Readable.fromWeb(
+                    resp.body as unknown as import('stream/web').ReadableStream
+                  );
+                  await pipeline(nodeStream, fs.createWriteStream(destPath));
+                  return;
+                } catch (e) {
+                  lastErr = e instanceof Error ? e : new Error(String(e));
+                } finally {
+                  clearTimeout(timer);
+                }
+              }
+              throw lastErr || new Error('Не удалось скачать файл.');
+            };
+
+            // 1. Download Windows whisper.cpp x64 binary zip
+            await downloadFile(
+              [
+                'https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip',
+                'https://github.com/ggerganov/whisper.cpp/releases/latest/download/whisper-bin-x64.zip',
+              ],
+              zipPath,
+              240000
+            );
+
+            fs.mkdirSync(extractDir, { recursive: true });
+            await new Promise<void>((resolve, reject) => {
+              const escapedZip = zipPath.replace(/'/g, "''");
+              const escapedDest = extractDir.replace(/'/g, "''");
+              const ps = spawn(
+                'powershell.exe',
+                [
+                  '-NoProfile',
+                  '-NonInteractive',
+                  '-Command',
+                  `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`,
+                ],
+                { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }
+              );
+              let errOut = '';
+              ps.stderr?.on('data', (chunk: Buffer) => {
+                if (errOut.length < 1000) errOut += chunk.toString('utf8');
+              });
+              ps.on('error', (err) => reject(err));
+              ps.on('close', (code) => {
+                if (code === 0) resolve();
+                else reject(new Error(errOut.trim() || `Ошибка распаковки архива (код ${code})`));
+              });
+            });
+
+            // Copy whisper-cli.exe / main.exe and all runtime DLLs flat into bin/whisper/
+            let foundMainExe = '';
+            const walkWhisper = (dir: string) => {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  walkWhisper(full);
+                } else if (entry.isFile()) {
+                  const low = entry.name.toLowerCase();
+                  if (
+                    low === 'whisper-cli.exe' ||
+                    low === 'main.exe' ||
+                    low.endsWith('.dll')
+                  ) {
+                    const dst = path.join(whisperDir, entry.name);
+                    fs.copyFileSync(full, dst);
+                    if (low === 'whisper-cli.exe' || (low === 'main.exe' && !foundMainExe)) {
+                      foundMainExe = dst;
+                    }
+                  }
+                }
+              }
+            };
+            walkWhisper(extractDir);
+
+            if (!foundMainExe) {
+              throw new Error('В архиве whisper.cpp не найден whisper-cli.exe / main.exe.');
+            }
+
+            // 2. Download multilingual ggml-base.bin (~142 MB) if not already present
+            const modelPath = path.join(whisperDir, 'ggml-base.bin');
+            if (!fs.existsSync(modelPath) || fs.statSync(modelPath).size < 10 * 1024 * 1024) {
+              const tmpModel = `${modelPath}.download`;
+              await downloadFile(
+                ['https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin'],
+                tmpModel,
+                300000
+              );
+              if (fs.existsSync(modelPath)) {
+                try {
+                  fs.unlinkSync(modelPath);
+                } catch {
+                  // ignore
+                }
+              }
+              fs.renameSync(tmpModel, modelPath);
+            }
+
+            const detected = await resolveLocalWhisper();
+            if (!detected) {
+              throw new Error('Файлы Whisper скачаны, но проверка локального движка не прошла.');
+            }
+            return {
+              ok: true,
+              whisper: true,
+              whisperEngine: detected.engine,
+              whisperModel: detected.modelName || 'ggml-base.bin',
+              whisperPath: detected.binPath,
+            };
+          } finally {
+            try {
+              fs.rmSync(tempRoot, { recursive: true, force: true });
+            } catch {
+              // ignore cleanup errors
+            }
+          }
+        })().finally(() => {
+          activeWhisperInstallPromise = null;
+        });
+      }
+
+      const result = await activeWhisperInstallPromise;
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка установки Whisper.',
+      });
+    }
+  });
+
+  app.post('/api/transcribe', async (req, res) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'crods-stt-'));
+    try {
+      const body = (req.body || {}) as {
+        source?: PremiereSourceInput;
+        apiKey?: string;
+        apiBaseUrl?: string;
+        language?: string;
+      };
+      if (!body.source) {
+        res.status(400).json({ error: 'Не подключён аудио- или видеофайл.' });
+        return;
+      }
+      const filePath = resolveConfinedMediaPath(body.source);
+      if (!filePath) {
+        res.status(404).json({ error: 'Файл не найден на диске или вне разрешённых папок.' });
+        return;
+      }
+
+      const meta = await probeMediaMetadata(filePath, body.source.fileName || body.source.title);
+      const durationSec = meta.durationSec > 0 ? meta.durationSec : Number(body.source.durationSec) || 0;
+      const wavPath = path.join(tempRoot, 'audio.wav');
+      const mp3Path = path.join(tempRoot, 'audio.mp3');
+
+      const runFf = (args: string[]): Promise<void> =>
+        new Promise((resolve, reject) => {
+          const proc = spawn(resolveFfmpegExecutable(), args, {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            windowsHide: true,
+          });
+          let errOut = '';
+          proc.stderr?.on('data', (c: Buffer) => {
+            if (errOut.length < 1000) errOut += c.toString('utf8');
+          });
+          proc.on('error', reject);
+          proc.on('close', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(errOut.trim() || `FFmpeg exited with code ${code}`));
+          });
+        });
+
+      const localWhisper = await resolveLocalWhisper();
+
+      // Priority 1: Local Whisper (0 ₽, offline)
+      if (localWhisper) {
+        await runFf(['-y', '-i', filePath, '-vn', '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavPath]);
+
+        if (localWhisper.engine === 'whisper.cpp' && localWhisper.modelPath) {
+          const outBase = path.join(tempRoot, 'transcript');
+          const args = [
+            '-m',
+            localWhisper.modelPath,
+            '-f',
+            wavPath,
+            '-oj',
+            '-of',
+            outBase,
+            '-l',
+            body.language?.trim() || 'auto',
+          ];
+          await new Promise<void>((resolve, reject) => {
+            const proc = spawn(localWhisper.binPath, args, {
+              cwd: path.dirname(localWhisper.binPath),
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            });
+            let errOut = '';
+            proc.stderr?.on('data', (c: Buffer) => {
+              if (errOut.length < 2000) errOut += c.toString('utf8');
+            });
+            proc.on('error', reject);
+            proc.on('close', (code) => {
+              if (code === 0) resolve();
+              else reject(new Error(errOut.trim() || `whisper.cpp exited with code ${code}`));
+            });
+          });
+
+          const jsonPath = `${outBase}.json`;
+          if (!fs.existsSync(jsonPath)) {
+            throw new Error('whisper.cpp не создал JSON-файл транскрипции.');
+          }
+          const rawJson = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as {
+            transcription?: Array<{
+              offsets?: { from?: number; to?: number };
+              text?: string;
+            }>;
+          };
+          const segments = (rawJson.transcription ?? [])
+            .map((seg) => ({
+              startSec: Number(((seg.offsets?.from ?? 0) / 1000).toFixed(2)),
+              endSec: Number(((seg.offsets?.to ?? 0) / 1000).toFixed(2)),
+              text: String(seg.text ?? '').trim(),
+            }))
+            .filter((s) => s.text.length > 0);
+          const fullText = segments.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
+          res.json({
+            ok: true,
+            engine: localWhisper.engine,
+            model: localWhisper.modelName || 'ggml-base.bin',
+            text: fullText,
+            segments,
+            durationSec,
+          });
+          return;
+        }
+
+        // System CLI whisper / faster-whisper
+        await new Promise<void>((resolve, reject) => {
+          const cliArgs = [
+            wavPath,
+            '--output_format',
+            'json',
+            '--output_dir',
+            tempRoot,
+            ...(body.language?.trim() ? ['--language', body.language.trim()] : []),
+          ];
+          const proc = spawn(localWhisper.binPath, cliArgs, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+          });
+          let errOut = '';
+          proc.stderr?.on('data', (c: Buffer) => {
+            if (errOut.length < 2000) errOut += c.toString('utf8');
+          });
+          proc.on('error', reject);
+          proc.on('close', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(errOut.trim() || `${localWhisper.engine} exited with code ${code}`));
+          });
+        });
+
+        const jsonOut = path.join(tempRoot, 'audio.json');
+        if (!fs.existsSync(jsonOut)) {
+          throw new Error(`${localWhisper.engine} не создал файл audio.json.`);
+        }
+        const parsed = JSON.parse(fs.readFileSync(jsonOut, 'utf8')) as {
+          text?: string;
+          segments?: Array<{ start?: number; end?: number; text?: string }>;
+        };
+        const segments = (parsed.segments ?? [])
+          .map((seg) => ({
+            startSec: Number((seg.start ?? 0).toFixed(2)),
+            endSec: Number((seg.end ?? 0).toFixed(2)),
+            text: String(seg.text ?? '').trim(),
+          }))
+          .filter((s) => s.text.length > 0);
+        res.json({
+          ok: true,
+          engine: localWhisper.engine,
+          text: String(parsed.text ?? '').trim() || segments.map((s) => s.text).join(' ').trim(),
+          segments,
+          durationSec,
+        });
+        return;
+      }
+
+      // Priority 2: Cloud fallback via RouterAI / OpenAI-compatible openai/whisper-1
+      const apiKey = (body.apiKey || resolveServerTtsKey() || resolveServerApiKey()).trim();
+      if (!apiKey) {
+        res.status(400).json({
+          error:
+            'Локальный Whisper не установлен и не задан API-ключ. Установите Whisper в окне «Быстрый старт (?)» или добавьте ROUTERAI_API_KEY в .env.',
+        });
+        return;
+      }
+
+      await runFf(['-y', '-i', filePath, '-vn', '-ar', '16000', '-ac', '1', '-b:a', '48k', mp3Path]);
+      const baseUrl = (body.apiBaseUrl?.trim() || resolveServerApiBaseUrl()).replace(/\/+$/, '');
+      const isRouterAi = baseUrl.toLowerCase().includes('routerai.ru');
+      const modelName = isRouterAi ? 'openai/whisper-1' : 'whisper-1';
+
+      const form = new FormData();
+      const audioBuf = fs.readFileSync(mp3Path);
+      form.append('file', new Blob([audioBuf], { type: 'audio/mpeg' }), 'audio.mp3');
+      form.append('model', modelName);
+      form.append('response_format', 'verbose_json');
+      if (body.language?.trim()) form.append('language', body.language.trim());
+
+      const resp = await providerFetch(`${baseUrl}/audio/transcriptions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: form,
+      });
+
+      const payload = (await resp.json().catch(() => ({}))) as {
+        text?: string;
+        duration?: number;
+        segments?: Array<{ start?: number; end?: number; text?: string }>;
+        error?: { message?: string } | string;
+      };
+      if (!resp.ok) {
+        const msg =
+          typeof payload.error === 'string'
+            ? payload.error
+            : payload.error?.message || `HTTP ${resp.status}`;
+        throw new Error(`Ошибка облачного Whisper: ${msg}`);
+      }
+
+      const segments = (payload.segments ?? [])
+        .map((seg) => ({
+          startSec: Number((seg.start ?? 0).toFixed(2)),
+          endSec: Number((seg.end ?? 0).toFixed(2)),
+          text: String(seg.text ?? '').trim(),
+        }))
+        .filter((s) => s.text.length > 0);
+      res.json({
+        ok: true,
+        engine: 'routerai-whisper',
+        model: modelName,
+        text: String(payload.text ?? '').trim() || segments.map((s) => s.text).join(' ').trim(),
+        segments,
+        durationSec: Number(payload.duration) > 0 ? Number(payload.duration) : durationSec,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Ошибка распознавания речи.',
+      });
+    } finally {
+      try {
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup errors
+      }
     }
   });
 

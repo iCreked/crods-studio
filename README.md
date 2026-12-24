@@ -2,9 +2,9 @@
 
 # CRODS STUDIO
 
-**v1.2.3** · Local node-based production studio inspired by **Unreal Engine Blueprints** for generating interactive motion scenes, TTS voiceovers, and frame-accurate MP4 renders with real-time token cost tracking.
+**v1.2.4** · Local node-based production studio inspired by **Unreal Engine Blueprints** for generating interactive motion scenes, TTS voiceovers, and frame-accurate MP4 renders with real-time token cost tracking.
 
-[![Release](https://img.shields.io/badge/Release-v1.2.3-38BDF8?style=flat-square)](https://github.com/iCreked/crods-studio/releases)
+[![Release](https://img.shields.io/badge/Release-v1.2.4-38BDF8?style=flat-square)](https://github.com/iCreked/crods-studio/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-zinc?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-22%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/)

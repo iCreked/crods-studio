@@ -2,7 +2,7 @@
 ; Built by GitHub Actions (.github/workflows/build-windows.yml) after "npm run build:bundle".
 
 #define MyAppName "CRODS STUDIO"
-#define MyAppVersion "1.2.3"
+#define MyAppVersion "1.2.4"
 #define MyAppPublisher "CRODS STUDIO"
 #define MyAppURL "https://github.com/iCreked/crods-studio"
 

@@ -189,6 +189,7 @@ export function cardSupportsSidePin(
     return side === 'right' && pinType === 'data';
   }
   if (card.cardType === 'splitter') {
+    if (side === 'left') return pinType === 'data' || pinType === 'audio' || pinType === 'exec';
     return pinType === 'data' || pinType === 'audio';
   }
   if (card.cardType === 'ducking') {
@@ -349,7 +350,9 @@ export function isCompatiblePinConnection(
   const outCard = fromSide === 'right' ? fromCard : toCard;
   const inCard = fromSide === 'left' ? fromCard : toCard;
   if (!isExecFlowNode(outCard)) return false;
-  if (!isExecFlowNode(inCard) && inCard.cardType !== 'premiere-xml') return false;
+  if (!isExecFlowNode(inCard) && inCard.cardType !== 'premiere-xml' && inCard.cardType !== 'splitter') {
+    return false;
+  }
 
   const outputCardId = outCard.id;
   const inputCardId = inCard.id;
@@ -1056,7 +1059,7 @@ export function getPromptNodeLinks(
   return { targetScenes: targets, inputCount };
 }
 
-/** Resolves the optional Audio Track wired into a Script Splitter node's left orange pin. */
+/** Resolves the optional Audio or Video card wired into a Script Splitter node's left orange/white pin. */
 export function getSplitterInputAudio(
   splitterCardId: string | null | undefined,
   cards: CanvasCard[],
@@ -1064,13 +1067,18 @@ export function getSplitterInputAudio(
 ): CanvasCard | undefined {
   if (!splitterCardId) return undefined;
   const cardMap = new Map(cards.map((c) => [c.id, c]));
+  let videoFallback: CanvasCard | undefined;
   for (const conn of connections) {
     if (conn.toCardId !== splitterCardId) continue;
-    if (resolveConnectionPinType(conn, cardMap) !== 'audio') continue;
+    const pinType = resolveConnectionPinType(conn, cardMap);
     const src = cardMap.get(conn.fromCardId);
-    if (src && src.cardType === 'audio') return src;
+    if (!src) continue;
+    if (pinType === 'audio' && src.cardType === 'audio') return src;
+    if (pinType === 'exec' && src.cardType === 'video' && !videoFallback) {
+      videoFallback = src;
+    }
   }
-  return undefined;
+  return videoFallback;
 }
 
 /**

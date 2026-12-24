@@ -107,7 +107,9 @@ interface InfiniteCanvasProps {
   onGeneratePremiereXml?: (card: CanvasCardType) => void;
   onRenderSequence?: (card: CanvasCardType) => void;
   splittingAudioCardIds?: Record<string, boolean>;
+  transcribingCardIds?: Record<string, boolean>;
   onSplitScriptWithAudio?: (card: CanvasCardType, chunks: ScriptSplitterConfig['chunks']) => void;
+  onTranscribeSplitter?: (card: CanvasCardType, autoSplitAfter?: boolean) => void;
   onAddConnection: (conn: Omit<CanvasConnection, 'id'>) => void;
   onUpdateConnection: (id: string, patch: Partial<CanvasConnection>) => void;
   onDeleteConnection: (id: string) => void;
@@ -273,7 +275,9 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   onGeneratePremiereXml,
   onRenderSequence,
   splittingAudioCardIds,
+  transcribingCardIds,
   onSplitScriptWithAudio,
+  onTranscribeSplitter,
   onAddConnection,
   onUpdateConnection,
   onDeleteConnection,
@@ -297,8 +301,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
   const [playToggleSignal, setPlayToggleSignal] = useState(0);
   const [viewportSize, setViewportSize] = useState({ width: 1200, height: 800 });
 
+  const worldLayerRef = useRef<HTMLDivElement>(null);
+  const wheelCommitTimerRef = useRef<number | null>(null);
+  const isWheelZoomingRef = useRef(false);
   const cameraRef = useRef<CanvasCamera>(camera);
   cameraRef.current = camera;
+  const liveCameraRef = useRef<CanvasCamera>(camera);
   const animRafRef = useRef<number | null>(null);
   const isPanningRef = useRef(false);
   const spaceDidPanRef = useRef(false);
@@ -821,13 +829,52 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     return () => window.clearTimeout(timer);
   }, [contextMenu]);
 
+  const applyCameraDom = useCallback((nextCam: CanvasCamera) => {
+    liveCameraRef.current = nextCam;
+    if (worldLayerRef.current) {
+      worldLayerRef.current.style.transform = `translate3d(${nextCam.x}px, ${nextCam.y}px, 0) scale(${nextCam.zoom})`;
+    }
+    if (viewportRef.current) {
+      const nextDotStep = Math.max(18, Math.round(28 * nextCam.zoom));
+      viewportRef.current.style.backgroundSize = `${nextDotStep}px ${nextDotStep}px`;
+      viewportRef.current.style.backgroundPosition = `${nextCam.x}px ${nextCam.y}px`;
+    }
+  }, []);
+
+  const commitLiveCamera = useCallback(() => {
+    if (wheelCommitTimerRef.current !== null) {
+      window.clearTimeout(wheelCommitTimerRef.current);
+      wheelCommitTimerRef.current = null;
+    }
+    isWheelZoomingRef.current = false;
+    onCameraChange(liveCameraRef.current);
+  }, [onCameraChange]);
+
+  useEffect(() => {
+    if (!isPanningRef.current && !isWheelZoomingRef.current) {
+      liveCameraRef.current = camera;
+    }
+  }, [camera.x, camera.y, camera.zoom]);
+
+  useEffect(() => {
+    return () => {
+      if (wheelCommitTimerRef.current !== null) {
+        window.clearTimeout(wheelCommitTimerRef.current);
+      }
+    };
+  }, []);
+
   // Global fail-safe reset so RMB/MMB panning never sticks under fast flicks or focus loss
   useEffect(() => {
     const forceReleasePan = () => {
       if (isPanningRef.current || panStartRef.current || rmbPendingRef.current) {
+        const wasPanning = isPanningRef.current;
         isPanningRef.current = false;
         panStartRef.current = null;
         setIsPanning(false);
+        if (wasPanning) {
+          onCameraChange(liveCameraRef.current);
+        }
       }
     };
     window.addEventListener('mouseup', forceReleasePan);
@@ -840,14 +887,15 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('pointercancel', forceReleasePan);
       window.removeEventListener('blur', forceReleasePan);
     };
-  }, []);
+  }, [onCameraChange]);
 
   useEffect(() => {
     if (!isPanning) return;
     const handleUp = () => {
       isPanningRef.current = false;
-      setIsPanning(false);
       panStartRef.current = null;
+      setIsPanning(false);
+      onCameraChange(liveCameraRef.current);
     };
     const handleMove = (e: PointerEvent | MouseEvent) => {
       if (isPanning && e.buttons === 0) {
@@ -857,13 +905,13 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       if (!panStartRef.current) return;
       const dx = e.clientX - panStartRef.current.clientX;
       const dy = e.clientY - panStartRef.current.clientY;
-      onCameraChange(
-        clampCamera({
-          ...cameraRef.current,
-          x: Math.round(panStartRef.current.camX + dx),
-          y: Math.round(panStartRef.current.camY + dy),
-        })
-      );
+      const nextCam = clampCamera({
+        ...liveCameraRef.current,
+        x: Math.round(panStartRef.current.camX + dx),
+        y: Math.round(panStartRef.current.camY + dy),
+      });
+      // Direct GPU transform update — zero React setState / re-renders per frame
+      applyCameraDom(nextCam);
     };
     const preventContextMenu = (e: MouseEvent) => {
       e.preventDefault();
@@ -884,7 +932,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
       window.removeEventListener('blur', handleUp);
       window.removeEventListener('contextmenu', preventContextMenu, true);
     };
-  }, [clampCamera, isPanning, onCameraChange]);
+  }, [applyCameraDom, clampCamera, isPanning, onCameraChange]);
 
   useEffect(() => {
     if (!draftWire) {
@@ -1306,21 +1354,30 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     const cursorY = e.clientY - rect.top;
 
     // 2.5x faster wheel zoom with smooth proportional curve (10% - 300%).
+    const currCam = liveCameraRef.current;
     const clampedDelta = Math.max(-180, Math.min(180, e.deltaY));
     const zoomFactor = Math.exp(-clampedDelta * 0.0022);
-    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number((camera.zoom * zoomFactor).toFixed(3))));
-    if (nextZoom === camera.zoom) return;
+    const nextZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number((currCam.zoom * zoomFactor).toFixed(3))));
+    if (nextZoom === currCam.zoom) return;
 
-    const worldX = (cursorX - camera.x) / camera.zoom;
-    const worldY = (cursorY - camera.y) / camera.zoom;
+    const worldX = (cursorX - currCam.x) / currCam.zoom;
+    const worldY = (cursorY - currCam.y) / currCam.zoom;
 
-    onCameraChange(
-      clampCamera({
-        zoom: nextZoom,
-        x: Math.round(cursorX - worldX * nextZoom),
-        y: Math.round(cursorY - worldY * nextZoom),
-      })
-    );
+    const nextCam = clampCamera({
+      zoom: nextZoom,
+      x: Math.round(cursorX - worldX * nextZoom),
+      y: Math.round(cursorY - worldY * nextZoom),
+    });
+
+    // Direct GPU transform update during wheel zooming; commit React state after 150ms settle
+    isWheelZoomingRef.current = true;
+    applyCameraDom(nextCam);
+    if (wheelCommitTimerRef.current !== null) {
+      window.clearTimeout(wheelCommitTimerRef.current);
+    }
+    wheelCommitTimerRef.current = window.setTimeout(() => {
+      commitLiveCamera();
+    }, 150);
   };
 
   const zoomToTarget = (nextZoomRaw: number) => {
@@ -1873,9 +1930,12 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
     >
       {/* Infinite World Layer */}
       <div
+        ref={worldLayerRef}
         className="pointer-events-none absolute left-0 top-0 origin-top-left"
         style={{
-          transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`,
+          transform: `translate3d(${camera.x}px, ${camera.y}px, 0) scale(${camera.zoom})`,
+          transformOrigin: '0 0',
+          willChange: 'transform',
           backfaceVisibility: 'visible',
         }}
       >
@@ -2151,6 +2211,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 splitterLinkedFileText={splitterLinkedFileText}
                 splitterLinkedAudioCard={splitterLinkedAudioCard}
                 isSplitterSplittingAudio={Boolean(splittingAudioCardIds?.[card.id])}
+                isSplitterTranscribing={Boolean(transcribingCardIds?.[card.id])}
                 generatorContextCounts={generatorContextCounts}
                 trimSourceCard={trimSourceCard}
                 imagePrepInputCard={imagePrepInputCard}
@@ -2164,6 +2225,7 @@ export const InfiniteCanvas: React.FC<InfiniteCanvasProps> = ({
                 onUpdateStyleConfig={onUpdateStyleConfig}
                 onUpdateSplitterConfig={onUpdateSplitterConfig}
                 onSplitScriptWithAudio={onSplitScriptWithAudio}
+                onTranscribeSplitter={onTranscribeSplitter}
                 onUpdateDuckingConfig={onUpdateDuckingConfig}
                 onUpdateGeneratorConfig={onUpdateGeneratorConfig}
                 onUpdateSubtitlesConfig={onUpdateSubtitlesConfig}

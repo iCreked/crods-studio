@@ -150,6 +150,7 @@ interface CanvasCardProps {
   splitterLinkedFileText?: string;
   splitterLinkedAudioCard?: CanvasCardType;
   isSplitterSplittingAudio?: boolean;
+  isSplitterTranscribing?: boolean;
   generatorContextCounts?: {
     audios: number;
     images: number;
@@ -169,6 +170,7 @@ interface CanvasCardProps {
   onUpdateStyleConfig?: (cardId: string, config: StyleVariablesConfig) => void;
   onUpdateSplitterConfig?: (cardId: string, config: ScriptSplitterConfig) => void;
   onSplitScriptWithAudio?: (card: CanvasCardType, chunks: ScriptSplitterConfig['chunks']) => void;
+  onTranscribeSplitter?: (card: CanvasCardType, autoSplitAfter?: boolean) => void;
   onUpdateDuckingConfig?: (cardId: string, config: AudioDuckingConfig) => void;
   onUpdateGeneratorConfig?: (cardId: string, config: GeneratorConfig) => void;
   onUpdateSubtitlesConfig?: (cardId: string, config: SubtitlesStyleConfig) => void;
@@ -319,6 +321,9 @@ export function getCardPinPosition(
 
   if (card.cardType === 'splitter') {
     if (side === 'left') {
+      if (pinType === 'exec' || pinId === 'video-in') {
+        return { x, y: card.y + 154 };
+      }
       if (pinType === 'audio' || pinId === 'audio-in') {
         return { x, y: card.y + 124 };
       }
@@ -418,6 +423,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   splitterLinkedFileText,
   splitterLinkedAudioCard,
   isSplitterSplittingAudio,
+  isSplitterTranscribing,
   generatorContextCounts,
   trimSourceCard,
   imagePrepInputCard,
@@ -431,6 +437,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
   onUpdateStyleConfig,
   onUpdateSplitterConfig,
   onSplitScriptWithAudio,
+  onTranscribeSplitter,
   onUpdateDuckingConfig,
   onUpdateGeneratorConfig,
   onUpdateSubtitlesConfig,
@@ -1730,8 +1737,10 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
             linkedFileText={splitterLinkedFileText}
             linkedAudioCard={splitterLinkedAudioCard}
             isSplittingAudio={isSplitterSplittingAudio}
+            isTranscribing={isSplitterTranscribing}
             onUpdateSplitterConfig={onUpdateSplitterConfig}
             onSplitScriptWithAudio={onSplitScriptWithAudio}
+            onTranscribeSplitter={onTranscribeSplitter}
           />
         </div>
       ) : card.cardType === 'ducking' ? (
@@ -2331,6 +2340,7 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
           <>
             {renderTypedPin('data', 'left', 88, 'script-in', 'Script File')}
             {renderTypedPin('audio', 'left', 124, 'audio-in', 'Audio Track')}
+            {renderTypedPin('exec', 'left', 154, 'video-in', 'Video / MP4')}
           </>
         );
       }
@@ -2437,6 +2447,8 @@ const CanvasCardInner: React.FC<CanvasCardProps> = ({
         left: `${card.x}px`,
         top: `${card.y}px`,
         zIndex,
+        contain: 'style',
+        willChange: 'transform',
       }}
       onPointerDownCapture={(e) => {
         onBringToFront?.(card.id);

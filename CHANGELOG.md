@@ -4,6 +4,21 @@ All notable changes to **CRODS STUDIO** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-24
+
+60 FPS direct-DOM canvas pan/zoom architecture, local **`Whisper`** speech-to-text (`whisper.cpp` / `faster-whisper` / `whisper CLI`) with RouterAI cloud fallback in **`Script Splitter`**, video input support on `Script Splitter`, and 1-click Whisper installer inside **`? Quick Start`**.
+
+### Added
+
+- **Local `Whisper` STT + Cloud Fallback (`POST /api/transcribe`):** Extracts audio via FFmpeg and prefers local **`whisper.cpp`** (`bin/whisper/whisper-cli.exe` / `main.exe` + `ggml-base.bin` / `ggml-small.bin`) or system **`faster-whisper`** / **`whisper` CLI** (0 ₽, offline), falling back to RouterAI **`openai/whisper-1`** (`response_format: "verbose_json"`) if no local engine is installed.
+- **Video / `.mp4` Input & Auto-Transcribe on `Script Splitter`:** Connect either `Audio` (orange pin) or `Video / MP4` (white `exec` pin) to **`Script Splitter`**. Clicking **`Split Script`** with empty text or clicking **`🎙️ Transcribe Speech`** automatically transcribes, fills the script, and slices clips by real phrase timestamps.
+- **`Whisper (Local STT)` Row & 1-Click Installer (`POST /api/install-whisper`):** Added a 4th row inside **`? Quick Start`** (`System Check`) showing the detected local engine or a neutral fallback notice with a **`⚡ Install Local Whisper (1-Click)`** button that downloads `whisper.cpp` + multilingual `ggml-base.bin` (~142 MB) into `bin/whisper/`.
+
+### Changed & Fixed
+
+- **60 FPS Zero-Re-Render Canvas Pan & Zoom:** Panning (`pointermove`) and wheel zooming (`onWheel`) now update `worldLayerRef.current.style.transform = translate3d(...) scale(...)` and grid background directly without calling React `setState` per frame. React state commits once on pointer release or after a `150ms` wheel debounce.
+- **GPU Containment:** Added `contain: layout style paint; will-change: transform;` to the canvas world container and every node card while keeping `preload="metadata"` on all `<video>`/`<audio>` tags and zero `backdrop-blur` / wire SVG `drop-shadow` filters on moving elements.
+
 ## [1.2.3] - 2026-12-24
 
 Unified **`Generator`** node with embedded prompt & batch scene pipeline, radical 60 FPS audio/canvas optimizations, active canvas DOM isolation, exact `FFmpeg silencedetect` pause-midpoint audio slicing, flicker-free glass side panels, and guaranteed CSS `@keyframes modalEnter` animations.

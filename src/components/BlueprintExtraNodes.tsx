@@ -668,8 +668,10 @@ export interface ScriptSplitterBodyProps {
   linkedFileText?: string;
   linkedAudioCard?: CanvasCard;
   isSplittingAudio?: boolean;
+  isTranscribing?: boolean;
   onUpdateSplitterConfig?: (cardId: string, next: ScriptSplitterConfig) => void;
   onSplitScriptWithAudio?: (card: CanvasCard, chunks: ScriptSplitterConfig['chunks']) => void;
+  onTranscribeSplitter?: (card: CanvasCard, autoSplitAfter?: boolean) => void;
 }
 
 export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
@@ -678,10 +680,12 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
   linkedFileText,
   linkedAudioCard,
   isSplittingAudio = false,
+  isTranscribing = false,
   onUpdateSplitterConfig,
   onSplitScriptWithAudio,
+  onTranscribeSplitter,
 }) => {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const cfg = card.splitterConfig ?? DEFAULT_SPLITTER_CONFIG;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -729,11 +733,17 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
   );
 
   const sourceText = (cfg.rawText || linkedFileText || '').trim();
-  const canSplit = Boolean(sourceText || linkedAudioCard) && !isSplittingAudio;
+  const isBusy = isSplittingAudio || isTranscribing;
+  const canSplit = Boolean(sourceText || linkedAudioCard) && !isBusy;
 
   const handleSplit = () => {
     if (!canSplit) return;
     stopChunkPreview();
+    // Auto-transcribe via local/cloud Whisper when media is linked and text is empty
+    if (!sourceText && linkedAudioCard && onTranscribeSplitter) {
+      onTranscribeSplitter(card, true);
+      return;
+    }
     if (!sourceText && linkedAudioCard && onSplitScriptWithAudio) {
       onSplitScriptWithAudio(card, []);
       return;
@@ -798,16 +808,50 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
           onClick={handleSplit}
           className="flex h-7 flex-1 items-center justify-center gap-1 rounded-md bg-amber-500/90 px-2.5 text-[11px] font-semibold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-zinc-500"
         >
-          {isSplittingAudio ? (
+          {isBusy ? (
             <Loader2 className="h-3 w-3 animate-spin" />
           ) : (
             <Scissors className="h-3 w-3" />
           )}
           <span className="truncate">
-            {isSplittingAudio ? 'Splitting...' : t.nodeLibrary.extraNodes.splitterSplitBtn}
+            {isTranscribing
+              ? lang === 'ru'
+                ? 'Whisper...'
+                : 'Whisper...'
+              : isSplittingAudio
+                ? 'Splitting...'
+                : t.nodeLibrary.extraNodes.splitterSplitBtn}
           </span>
         </button>
       </div>
+
+      {linkedAudioCard && onTranscribeSplitter && (
+        <button
+          type="button"
+          disabled={isBusy}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => {
+            stopChunkPreview();
+            onTranscribeSplitter(card, true);
+          }}
+          className="mt-1.5 flex h-6 w-full items-center justify-center gap-1.5 rounded-md border border-white/[0.1] bg-white/[0.04] px-2 text-[10px] font-medium text-zinc-200 transition-colors hover:border-amber-400/40 hover:bg-amber-500/10 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {isTranscribing ? (
+            <Loader2 className="h-2.5 w-2.5 animate-spin" />
+          ) : (
+            <span>🎙️</span>
+          )}
+          <span className="truncate">
+            {isTranscribing
+              ? lang === 'ru'
+                ? 'Распознавание речи...'
+                : 'Transcribing...'
+              : lang === 'ru'
+                ? 'Распознать речь'
+                : 'Transcribe Speech'}
+          </span>
+        </button>
+      )}
 
       <div className="mt-2 flex h-[16px] items-center justify-between font-mono text-[9.5px] text-zinc-500">
         <span>
@@ -816,7 +860,9 @@ export const ScriptSplitterNodeBody: React.FC<ScriptSplitterBodyProps> = ({
             : t.nodeLibrary.extraNodes.splitterNoChunks}
         </span>
         <span className={linkedAudioCard ? 'text-orange-300 truncate max-w-[140px]' : ''}>
-          {linkedAudioCard ? `♪ ${linkedAudioCard.title.slice(0, 14)}` : t.nodeLibrary.extraNodes.splitterWordsPerSec}
+          {linkedAudioCard
+            ? `${linkedAudioCard.cardType === 'video' ? '🎬' : '♪'} ${linkedAudioCard.title.slice(0, 14)}`
+            : t.nodeLibrary.extraNodes.splitterWordsPerSec}
         </span>
       </div>
 

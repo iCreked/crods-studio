@@ -66,6 +66,7 @@ import {
   DEFAULT_STYLE_CONFIG,
   DEFAULT_SUBTITLES_CONFIG,
   DEFAULT_TRIM_CONFIG,
+  splitScriptLocally,
 } from './utils/scriptSplitter';
 import { I18nProvider, getTranslations } from './i18n';
 import { estimateSceneDurationSec, extractDurationSecFromPrompt } from './utils/sceneDuration';
@@ -421,6 +422,7 @@ export default function App() {
     Record<string, { current: number; total: number }>
   >({});
   const [splittingAudioCardIds, setSplittingAudioCardIds] = useState<Record<string, boolean>>({});
+  const [transcribingCardIds, setTranscribingCardIds] = useState<Record<string, boolean>>({});
   const [mixerPendingCardId, setMixerPendingCardId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -3921,6 +3923,149 @@ export default function App() {
     [activeLang, cards, connections, showToast]
   );
 
+  const handleTranscribeSplitter = useCallback(
+    async (card: CanvasCard, autoSplitAfter = true) => {
+      const linkedMedia = getSplitterInputAudio(card.id, cards, connections);
+      if (!linkedMedia) return;
+      setTranscribingCardIds((prev) => ({ ...prev, [card.id]: true }));
+      try {
+        const owningProvider = (settings.providers ?? []).find((p) => p.apiKey?.trim());
+        const resp = await fetch('/api/transcribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source: {
+              title: linkedMedia.title,
+              fileName: linkedMedia.fileName,
+              diskPath: linkedMedia.diskPath,
+              workspaceRelPath: linkedMedia.workspaceRelPath,
+              mediaUrl: linkedMedia.mediaUrl,
+              audioUrl: linkedMedia.audioUrl,
+              durationSec: linkedMedia.durationSec,
+            },
+            apiKey: (owningProvider?.apiKey || settings.apiKey || '').trim() || undefined,
+            apiBaseUrl: (owningProvider?.apiBaseUrl || settings.apiBaseUrl || '').trim() || undefined,
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          engine?: string;
+          text?: string;
+          segments?: Array<{ startSec: number; endSec: number; text: string }>;
+          error?: string;
+        };
+        if (!resp.ok || !data.ok) {
+          throw new Error(
+            data.error ||
+              (activeLang === 'ru'
+                ? 'Не удалось распознать речь.'
+                : 'Speech transcription failed.')
+          );
+        }
+
+        const transcript = (data.text || '').trim();
+        const segs = Array.isArray(data.segments) ? data.segments : [];
+        const targetSec = card.splitterConfig?.targetDurationSec ?? 8;
+        const fmtTc = (s: number) => {
+          const clamped = Math.max(0, Math.round(s));
+          return `${String(Math.floor(clamped / 60)).padStart(2, '0')}:${String(clamped % 60).padStart(2, '0')}`;
+        };
+
+        // Group real Whisper segments into scene chunks aligned to targetDurationSec
+        const builtChunks: ScriptSplitterConfig['chunks'] = [];
+        if (segs.length > 0) {
+          let groupStart = segs[0].startSec;
+          let groupEnd = segs[0].endSec;
+          let groupTexts: string[] = [segs[0].text];
+          for (let i = 1; i < segs.length; i++) {
+            const seg = segs[i];
+            const projectedDur = seg.endSec - groupStart;
+            if (projectedDur > targetSec && groupTexts.length > 0) {
+              const idx = builtChunks.length;
+              builtChunks.push({
+                id: `scene-${idx}`,
+                index: idx,
+                label: `Scene ${idx + 1}`,
+                startSec: Number(groupStart.toFixed(2)),
+                endSec: Number(groupEnd.toFixed(2)),
+                timecode: `${fmtTc(groupStart)}–${fmtTc(groupEnd)}`,
+                text: groupTexts.join(' ').trim(),
+                audioDurationSec: Number(Math.max(1, groupEnd - groupStart).toFixed(2)),
+              });
+              groupStart = seg.startSec;
+              groupEnd = seg.endSec;
+              groupTexts = [seg.text];
+            } else {
+              groupEnd = Math.max(groupEnd, seg.endSec);
+              groupTexts.push(seg.text);
+            }
+          }
+          if (groupTexts.length > 0) {
+            const idx = builtChunks.length;
+            builtChunks.push({
+              id: `scene-${idx}`,
+              index: idx,
+              label: `Scene ${idx + 1}`,
+              startSec: Number(groupStart.toFixed(2)),
+              endSec: Number(groupEnd.toFixed(2)),
+              timecode: `${fmtTc(groupStart)}–${fmtTc(groupEnd)}`,
+              text: groupTexts.join(' ').trim(),
+              audioDurationSec: Number(Math.max(1, groupEnd - groupStart).toFixed(2)),
+            });
+          }
+        }
+
+        const nextChunks =
+          builtChunks.length > 0
+            ? builtChunks
+            : transcript
+              ? splitScriptLocally(transcript, targetSec)
+              : [];
+
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === card.id && c.cardType === 'splitter'
+              ? {
+                  ...c,
+                  splitterConfig: {
+                    ...(c.splitterConfig ?? DEFAULT_SPLITTER_CONFIG),
+                    rawText: transcript || (c.splitterConfig?.rawText ?? ''),
+                    chunks: nextChunks,
+                  },
+                }
+              : c
+          )
+        );
+
+        showToast(
+          activeLang === 'ru'
+            ? `Речь распознана (${data.engine || 'Whisper'}) · ${nextChunks.length} сцен.`
+            : `Speech transcribed (${data.engine || 'Whisper'}) · ${nextChunks.length} scenes.`
+        );
+
+        if (autoSplitAfter && nextChunks.length > 0) {
+          void handleSplitScriptWithAudio(card, nextChunks);
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : activeLang === 'ru'
+              ? 'Ошибка распознавания речи.'
+              : 'Speech transcription error.'
+        );
+      } finally {
+        setTranscribingCardIds((prev) => {
+          if (!prev[card.id]) return prev;
+          const next = { ...prev };
+          delete next[card.id];
+          return next;
+        });
+      }
+    },
+    [activeLang, cards, connections, handleSplitScriptWithAudio, settings.apiBaseUrl, settings.apiKey, settings.providers, showToast]
+  );
+
   const handleLoadExampleGraph = useCallback(
     (preset: ExampleGraphPreset = 'shorts') => {
       const isRu = activeLang === 'ru';
@@ -6643,7 +6788,9 @@ export default function App() {
           onGeneratePremiereXml={(card) => void handleGeneratePremiereXml(card)}
           onRenderSequence={(card) => void handleRenderSequence(card)}
           splittingAudioCardIds={splittingAudioCardIds}
+          transcribingCardIds={transcribingCardIds}
           onSplitScriptWithAudio={(card, chunks) => void handleSplitScriptWithAudio(card, chunks)}
+          onTranscribeSplitter={(card, autoSplitAfter) => void handleTranscribeSplitter(card, autoSplitAfter)}
           onRenderVideo={(card) => void handleRenderVideo(card)}
           onCancelRender={handleCancelRender}
           onOpenFolderCard={(card) => void handleOpenFolder(card)}
